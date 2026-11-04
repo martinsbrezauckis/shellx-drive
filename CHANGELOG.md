@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.15
+
+Bugfixes.
+
 ## 0.1.14
 
 - Multiple independent desktop server connections, including distinct accounts
