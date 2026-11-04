@@ -826,6 +826,9 @@ impl<'a, T: TransparentType + 'a> ToGlibPtr<'a, *mut T::GlibType> for Slice<T> {
 
     #[inline]
     fn to_glib_container(&'a self) -> Stash<'a, *mut T::GlibType, Self> {
+        if self.is_empty() {
+            return Stash(ptr::null_mut(), PhantomData);
+        }
         unsafe {
             let ptr = ffi::g_malloc(mem::size_of::<T>().checked_mul(self.len()).unwrap())
                 as *mut T::GlibType;
@@ -928,6 +931,35 @@ mod test {
         items.clear();
         assert!(items.is_empty());
         assert_eq!(*drops.borrow(), [2, 3, 1, 0]);
+    }
+
+    #[test]
+    fn empty_container_export_is_null_and_preserves_source() {
+        for mut source in [Slice::<crate::Date>::new(), Slice::with_capacity(2)] {
+            let exported: *mut ffi::GDate = source.to_glib_container().0;
+            assert!(exported.is_null());
+            source.push(crate::Date::from_dmy(20, crate::DateMonth::November, 2021).unwrap());
+            assert_eq!(source.len(), 1);
+            assert_eq!(source[0].day(), 20);
+        }
+    }
+
+    #[test]
+    fn nonempty_container_export_has_independent_storage() {
+        let source = [20, 21]
+            .into_iter()
+            .map(|day| crate::Date::from_dmy(day, crate::DateMonth::November, 2021).unwrap())
+            .collect::<Slice<_>>();
+        let exported: *mut ffi::GDate = source.to_glib_container().0;
+        assert!(!exported.is_null());
+        assert_ne!(exported as *const _, source.as_ptr());
+        unsafe {
+            let values = std::slice::from_raw_parts(exported as *const crate::Date, source.len());
+            assert_eq!(values, &*source);
+            ffi::g_free(exported.cast());
+        }
+        assert_eq!(source[0].day(), 20);
+        assert_eq!(source[1].day(), 21);
     }
 
     #[test]

@@ -21,13 +21,19 @@ UPSTREAM_COMMIT = "b5a4071"
 SAFE_API_CORRECTIONS = {
     "src/boxed_inline.rs": (".checked_mul(std::cmp::max(t.len(), 1))",),
     "src/collections/strv.rs": ("*new_ptr = ptr::null_mut();", "*self.ptr.as_ptr() = ptr::null_mut();"),
-    "src/gstring.rs": ("as *const u8, *len) };", "as *const u8, *len + 1) };"),
+    "src/gstring.rs": (
+        "as *const u8, *len) };", "as *const u8, *len + 1) };",
+        "let owned = mem::ManuallyDrop::new(self);",
+    ),
+    "src/collections/slice.rs": ("return Stash(ptr::null_mut(), PhantomData);",),
     "src/log.rs": ("pub fn new(key: &'a GStr, value: &'a [u8]) -> Self",),
     "src/collections/list.rs": (
+        "let slot = &mut (*node).data as *mut ffi::gpointer as *mut T;",
         "let item = &*(&(*ptr).data as *const ffi::gpointer as *const T);",
         "self.ptr.unwrap().as_ptr(),", "ffi::g_list_copy(self.as_ptr() as *mut _)",
     ),
     "src/collections/slist.rs": (
+        "let slot = &mut (*node).data as *mut ffi::gpointer as *mut T;",
         "let item = &*(&(*ptr).data as *const ffi::gpointer as *const T);",
         "self.ptr.unwrap().as_ptr(),", "ffi::g_slist_copy(self.as_ptr() as *mut _)",
     ),
@@ -142,17 +148,12 @@ def verify_resolution(root, vendor):
         fail("vendored glib native tests require workspace membership")
     if workspace.get("default-members") != ["mirror-core"]:
         fail("desktop default members must retain product-only scope")
-    if desktop.get("patch", {}).get("crates-io", {}).get("glib") != {
-        "path": "vendor/glib-0.18.5-rustsec-2024-0429"
-    }:
+    if desktop.get("patch", {}).get("crates-io", {}).get("glib") != {"path": VENDOR_WORKSPACE_RELATIVE}:
         fail("desktop Cargo patch does not resolve the reviewed glib vendor path")
 
     package = load_toml(vendor / "Cargo.toml").get("package", {})
-    if (package.get("name"), package.get("version"), package.get("license")) != (
-        "glib",
-        "0.18.5",
-        "MIT",
-    ):
+    identity = (package.get("name"), package.get("version"), package.get("license"))
+    if identity != ("glib", "0.18.5", "MIT"):
         fail("vendored glib package identity changed")
 
     lock = load_toml(root / "desktop/Cargo.lock")

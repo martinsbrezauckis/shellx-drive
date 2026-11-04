@@ -21,8 +21,8 @@ use crate::{
     model::{
         BrowseFile, BulkFileActionRequest, BulkFileActionResponse, ContentWrite, CopyFileRequest,
         CreateFileRequest, FileKind, FileMetadata, FileMutationResponse, FileOperationResponse,
-        FilePreviewResponse, FileTreeResponse, PutContentRequest, SearchResponse,
-        UpdateFileRequest, MAX_BULK_FILE_ACTIONS,
+        FilePreviewResponse, PutContentRequest, SearchResponse, UpdateFileRequest,
+        MAX_BULK_FILE_ACTIONS,
     },
     routes::{
         blob_publication,
@@ -33,11 +33,14 @@ use crate::{
         },
         content_revalidation::AuthenticatedFilePublication,
         metadata_publication::{
-            revalidate_browse_metadata_publication, revalidate_file_id_metadata_publication,
-            revalidate_file_metadata_publication, revalidate_search_metadata_publication,
-            revalidate_workspace_metadata_publication,
+            append_shared_item_roots, revalidate_browse_metadata_publication,
+            revalidate_file_id_metadata_publication, revalidate_file_metadata_publication,
+            revalidate_search_metadata_publication, revalidate_workspace_metadata_publication,
         },
-        metadata_response::{guarded_metadata_json, guarded_metadata_json_with_permit},
+        metadata_response::{
+            guarded_metadata_json_with_limit_and_permit, guarded_metadata_json_with_permit,
+            MAX_TREE_METADATA_RESPONSE_BYTES,
+        },
     },
     server::{request_client_fingerprint, AppState},
     storage::{FileAccessKind, FileBrowseCursor, FileBrowseScope, MAX_WORKSPACE_NAME_BYTES},
@@ -909,8 +912,8 @@ async fn list_files(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
     let (actor, source_credential) = require_drive_actor_with_credential(&state, &headers)?;
     let planning_actor = actor.clone();
     let storage = state.storage.clone();
-    let mut files = state
-        .run_metadata_planning(&actor.email, move || {
+    let (mut files, planning_permit) = state
+        .run_metadata_planning_retained(&actor.email, move || {
             storage.list_files_for_actor_bounded(
                 &planning_actor,
                 crate::storage::MAX_COMPATIBILITY_FILE_LIST,
@@ -924,12 +927,12 @@ async fn list_files(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
         &mut files,
         crate::storage::MAX_COMPATIBILITY_FILE_LIST,
     )?;
-    revalidate_file_metadata_publication(&state.storage, &files, &actor, &source_credential)?;
-    guarded_metadata_json(
+    guarded_metadata_json_with_permit(
         &state,
         &actor.email,
-        &actor.email,
+        planning_permit,
         || serde_json::json!({ "files": files }),
+        || revalidate_file_metadata_publication(&state.storage, &files, &actor, &source_credential),
     )
 }
 
@@ -1211,11 +1214,9 @@ fn encode_browse_cursor(
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-async fn recent_files(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Json<serde_json::Value>> {
+async fn recent_files(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     let (actor, source_credential) = require_drive_actor_with_credential(&state, &headers)?;
+    let planning_permit = state.try_metadata_planning(&actor.email)?;
     let mut files = state.storage.recent_files_for_actor(&actor)?;
     append_shared_item_roots(
         &state,
@@ -1223,17 +1224,18 @@ async fn recent_files(
         &mut files,
         crate::storage::MAX_COMPATIBILITY_FILE_LIST,
     )?;
-    revalidate_file_metadata_publication(&state.storage, &files, &actor, &source_credential)?;
-    Ok(Json(serde_json::json!({
-        "files": files
-    })))
+    guarded_metadata_json_with_permit(
+        &state,
+        &actor.email,
+        planning_permit,
+        || serde_json::json!({ "files": files }),
+        || revalidate_file_metadata_publication(&state.storage, &files, &actor, &source_credential),
+    )
 }
 
-async fn starred_files(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Json<serde_json::Value>> {
+async fn starred_files(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     let (actor, source_credential) = require_drive_actor_with_credential(&state, &headers)?;
+    let planning_permit = state.try_metadata_planning(&actor.email)?;
     let mut files = state.storage.starred_files_for_actor(&actor)?;
     append_shared_item_roots(
         &state,
@@ -1242,17 +1244,18 @@ async fn starred_files(
         crate::storage::MAX_COMPATIBILITY_FILE_LIST,
     )?;
     files.retain(|file| file.starred);
-    revalidate_file_metadata_publication(&state.storage, &files, &actor, &source_credential)?;
-    Ok(Json(serde_json::json!({
-        "files": files
-    })))
+    guarded_metadata_json_with_permit(
+        &state,
+        &actor.email,
+        planning_permit,
+        || serde_json::json!({ "files": files }),
+        || revalidate_file_metadata_publication(&state.storage, &files, &actor, &source_credential),
+    )
 }
 
-async fn shared_files(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Json<serde_json::Value>> {
+async fn shared_files(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     let (actor, source_credential) = require_drive_actor_with_credential(&state, &headers)?;
+    let planning_permit = state.try_metadata_planning(&actor.email)?;
     let mut files = state.storage.shared_files_for_actor(&actor)?;
     append_shared_item_roots(
         &state,
@@ -1260,34 +1263,13 @@ async fn shared_files(
         &mut files,
         crate::storage::MAX_COMPATIBILITY_FILE_LIST,
     )?;
-    revalidate_file_metadata_publication(&state.storage, &files, &actor, &source_credential)?;
-    Ok(Json(serde_json::json!({
-        "files": files
-    })))
-}
-
-pub(super) fn append_shared_item_roots(
-    state: &AppState,
-    actor: &Actor,
-    files: &mut Vec<crate::model::DriveFile>,
-    max_rows: usize,
-) -> ApiResult<()> {
-    // Check shared roots even when workspace rows exactly fill the response.
-    // Otherwise an item-only share disappears without an overflow error.
-    let roots = state
-        .storage
-        .list_shared_item_roots_for_actor(actor, max_rows)?;
-    for root in roots {
-        if !files.iter().any(|file| file.id == root.file.id) {
-            if files.len() >= max_rows {
-                return Err(ApiError::PayloadTooLarge(format!(
-                    "file listing exceeds the {max_rows}-item compatibility limit; use the paginated browser API"
-                )));
-            }
-            files.push(root.file);
-        }
-    }
-    Ok(())
+    guarded_metadata_json_with_permit(
+        &state,
+        &actor.email,
+        planning_permit,
+        || serde_json::json!({ "files": files }),
+        || revalidate_file_metadata_publication(&state.storage, &files, &actor, &source_credential),
+    )
 }
 
 /// `GET /activity` — recent activity feed scoped to the caller's visible
@@ -1322,25 +1304,33 @@ async fn workspace_tree(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(workspace_id): Path<String>,
-) -> ApiResult<Json<FileTreeResponse>> {
+) -> ApiResult<Response> {
     let (actor, source_credential) = require_drive_actor_with_credential(&state, &headers)?;
     state
         .storage
         .ensure_workspace_permission(&workspace_id, &actor, WorkspacePermission::Read)?;
     let planning_workspace_id = workspace_id.clone();
     let storage = state.storage.clone();
-    let tree = state
-        .run_metadata_planning(&actor.email, move || {
+    let (tree, planning_permit) = state
+        .run_metadata_planning_retained(&actor.email, move || {
             storage.file_tree(&planning_workspace_id)
         })
         .await?;
-    revalidate_workspace_metadata_publication(
-        &state.storage,
-        &[workspace_id],
-        &actor,
-        &source_credential,
-    )?;
-    Ok(Json(tree))
+    guarded_metadata_json_with_limit_and_permit(
+        &state,
+        &actor.email,
+        planning_permit,
+        MAX_TREE_METADATA_RESPONSE_BYTES,
+        || tree,
+        || {
+            revalidate_workspace_metadata_publication(
+                &state.storage,
+                &[workspace_id],
+                &actor,
+                &source_credential,
+            )
+        },
+    )
 }
 
 async fn bulk_file_action(

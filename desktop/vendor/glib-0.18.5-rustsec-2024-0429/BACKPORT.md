@@ -160,4 +160,25 @@ require the documented unsafe contract. Invalid names, numeric parameters,
 indefinite types and nonoptional null wrappers are rejected. No upstream patch,
 advisory ID or remote Drive attack path is claimed for these local corrections.
 
+Container-only `List` and `SList` imports now clone each element pointer into
+its list node's data slot. The old foreach callbacks instead wrote the pointer
+into the borrowed foreign object's memory. The correction preserves the
+original container nodes and leaves borrowed pointees unchanged. An unwind
+guard retires the borrowed container suffix and owned cloned prefix separately
+if an element clone panics. Bounded regressions use inert foreign headers and
+count clones and drops; they cover the original overwrite and first/later clone
+failures without invalid teardown.
+
+Empty `Slice` container exports now return null before allocation or copying;
+Rust requires non-null pointers even for a zero-length `copy_nonoverlapping`.
+Consuming `GStringPtr` transfer now retains the allocation for its caller using
+`ManuallyDrop`, matching the nearby `GString` ownership conversion. Tests cover
+empty and ordinary container exports, source reuse, pointer identity, string
+content, and caller-owned release. A private allocation-event probe confirmed
+the old string conversion freed the allocation before returning, without ever
+dereferencing or freeing the stale result.
+
+These are local vendored-library corrections; no shipping Drive caller or
+remote attack path to these four operations has been demonstrated.
+
 `LICENSE` and `COPYRIGHT` remain from the upstream MIT-licensed source archive.

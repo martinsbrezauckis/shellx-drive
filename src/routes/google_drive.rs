@@ -16,9 +16,8 @@ use crate::{
         blob_publication,
         blob_response::{serve_blob_file_with_guard_after_open, Disposition},
         content_revalidation::AuthenticatedFilePublication,
-        files::append_shared_item_roots,
-        metadata_publication::revalidate_file_metadata_publication,
-        metadata_response::guarded_metadata_json,
+        metadata_publication::{append_shared_item_roots, revalidate_file_metadata_publication},
+        metadata_response::guarded_metadata_json_with_permit,
     },
     server::AppState,
     storage::FileAccessKind,
@@ -81,8 +80,8 @@ async fn list_files(
     let (actor, source_credential) = require_drive_actor_with_credential(&state, &headers)?;
     let planning_actor = actor.clone();
     let storage = state.storage.clone();
-    let mut files = state
-        .run_metadata_planning(&actor.email, move || {
+    let (mut files, planning_permit) = state
+        .run_metadata_planning_retained(&actor.email, move || {
             storage.list_files_for_actor_bounded(
                 &planning_actor,
                 crate::storage::MAX_COMPATIBILITY_FILE_LIST,
@@ -96,10 +95,15 @@ async fn list_files(
         &mut files,
         crate::storage::MAX_COMPATIBILITY_FILE_LIST,
     )?;
-    revalidate_file_metadata_publication(&state.storage, &files, &actor, &source_credential)?;
-    guarded_metadata_json(&state, &actor.email, &actor.email, || DriveFilesResponse {
-        files: files.into_iter().map(|file| metadata(&file)).collect(),
-    })
+    guarded_metadata_json_with_permit(
+        &state,
+        &actor.email,
+        planning_permit,
+        || DriveFilesResponse {
+            files: files.iter().map(metadata).collect(),
+        },
+        || revalidate_file_metadata_publication(&state.storage, &files, &actor, &source_credential),
+    )
 }
 
 async fn create_file(

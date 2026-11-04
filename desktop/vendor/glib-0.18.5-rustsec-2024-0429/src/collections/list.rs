@@ -61,15 +61,47 @@ impl<T: TransparentPtrType> List<T> {
     pub unsafe fn from_glib_container(list: *mut ffi::GList) -> List<T> {
         // Need to copy all items as we only own the container
         if mem::needs_drop::<T>() {
-            unsafe extern "C" fn copy_item<T: TransparentPtrType>(
-                ptr: ffi::gpointer,
-                _user_data: ffi::gpointer,
-            ) {
-                let item = (*(&ptr as *const ffi::gpointer as *const T)).clone();
-                ptr::write(ptr as *mut T, item);
+            // Completed nodes own cloned elements; remaining nodes still
+            // borrow theirs. Keep those ownership states separate on unwind.
+            struct CloneGuard<T: TransparentPtrType> {
+                head: *mut ffi::GList,
+                last: *mut ffi::GList,
+                remaining: *mut ffi::GList,
+                phantom: PhantomData<T>,
             }
-
-            ffi::g_list_foreach(list, Some(copy_item::<T>), ptr::null_mut());
+            impl<T: TransparentPtrType> Drop for CloneGuard<T> {
+                fn drop(&mut self) {
+                    unsafe {
+                        if !self.last.is_null() {
+                            (*self.last).next = ptr::null_mut();
+                        }
+                        if !self.remaining.is_null() {
+                            (*self.remaining).prev = ptr::null_mut();
+                        }
+                        ffi::g_list_free(self.remaining);
+                        if !self.last.is_null() {
+                            drop(List::<T>::from_glib_full(self.head));
+                        }
+                    }
+                }
+            }
+            let mut guard = CloneGuard::<T> {
+                head: list,
+                last: ptr::null_mut(),
+                remaining: list,
+                phantom: PhantomData,
+            };
+            while !guard.remaining.is_null() {
+                let node = guard.remaining;
+                let slot = &mut (*node).data as *mut ffi::gpointer as *mut T;
+                let item = (*slot).clone();
+                // Own the cloned pointer in the node, without writing into
+                // the borrowed foreign object that its old data points to.
+                ptr::write(slot, item);
+                guard.last = node;
+                guard.remaining = (*node).next;
+            }
+            mem::forget(guard);
         }
 
         List {
@@ -890,6 +922,95 @@ mod test {
 
         let list = unsafe { List::<crate::DateTime>::from_glib_full(ptr::null_mut()) };
         assert!(list.is_empty());
+    }
+
+    fn check_container_import(panic_at: Option<usize>) {
+        use std::cell::Cell;
+
+        #[repr(C)]
+        struct Probe {
+            header: *mut Probe,
+            clones: Cell<usize>,
+            drops: Cell<usize>,
+            panic_on_clone: bool,
+        }
+        #[repr(transparent)]
+        struct ProbePtr(*mut Probe);
+        impl Clone for ProbePtr {
+            fn clone(&self) -> Self {
+                let probe = unsafe { &*self.0 };
+                assert!(!probe.panic_on_clone, "clone failed");
+                probe.clones.set(probe.clones.get() + 1);
+                Self(self.0)
+            }
+        }
+        impl Drop for ProbePtr {
+            fn drop(&mut self) {
+                let probe = unsafe { &*self.0 };
+                probe.drops.set(probe.drops.get() + 1);
+            }
+        }
+        impl GlibPtrDefault for ProbePtr {
+            type GlibType = *mut Probe;
+        }
+        // The wrapper is a pointer; the separately owned pointee outlives it.
+        unsafe impl TransparentPtrType for ProbePtr {}
+
+        let mut probes = [0, 1].map(|index| {
+            Box::new(Probe {
+                header: ptr::null_mut(),
+                clones: Cell::new(0),
+                drops: Cell::new(0),
+                panic_on_clone: panic_at == Some(index),
+            })
+        });
+        let originals = probes.each_mut().map(|probe| ProbePtr(&mut **probe));
+        let raw = unsafe {
+            let first = ffi::g_list_append(ptr::null_mut(), originals[0].0.cast());
+            ffi::g_list_append(first, originals[1].0.cast())
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            List::<ProbePtr>::from_glib_container(raw)
+        }));
+        if let Some(failed) = panic_at {
+            assert!(result.is_err());
+            for (index, probe) in probes.iter().enumerate() {
+                assert!(probe.header.is_null());
+                let completed = usize::from(index < failed);
+                assert_eq!(probe.clones.get(), completed);
+                assert_eq!(probe.drops.get(), completed);
+            }
+            drop(originals);
+            for (index, probe) in probes.iter().enumerate() {
+                assert_eq!(probe.drops.get(), usize::from(index < failed) + 1);
+            }
+            return;
+        }
+        let list = result.unwrap();
+        assert_eq!(list.as_ptr(), raw);
+        for probe in &probes {
+            // A broken implementation only corrupts this inert pointer field;
+            // ProbePtr never frees its pointee, so failure teardown stays safe.
+            assert!(probe.header.is_null(), "borrowed pointee was overwritten");
+            assert_eq!(probe.clones.get(), 1);
+            assert_eq!(probe.drops.get(), 0);
+        }
+        drop(list);
+        assert!(probes.iter().all(|probe| probe.drops.get() == 1));
+        drop(originals);
+        assert!(probes.iter().all(|probe| probe.drops.get() == 2));
+    }
+
+    #[test]
+    fn from_glib_container_preserves_borrowed_pointees() {
+        check_container_import(None);
+    }
+
+    #[test]
+    fn from_glib_container_clone_panic_releases_completed_clones() {
+        for failed in [0, 1] {
+            check_container_import(Some(failed));
+        }
     }
 
     #[test]

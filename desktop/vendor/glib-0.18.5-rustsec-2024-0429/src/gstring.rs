@@ -744,7 +744,8 @@ impl Deref for GStringPtr {
 impl IntoGlibPtr<*mut c_char> for GStringPtr {
     #[inline]
     unsafe fn into_glib_ptr(self) -> *mut c_char {
-        self.0.as_ptr()
+        let owned = mem::ManuallyDrop::new(self);
+        owned.0.as_ptr()
     }
 }
 
@@ -2386,6 +2387,21 @@ impl<S: IntoGStr> IntoOptionalGStr for Option<S> {
 #[cfg(test)]
 #[allow(clippy::disallowed_names)]
 mod tests {
+    #[test]
+    fn gstring_ptr_transfer_keeps_owned_bytes_until_caller_release() {
+        use crate::translate::{FromGlibPtrFull, IntoGlibPtr};
+        let file = crate::KeyFile::new();
+        file.set_string("transfer-check", "key", "value");
+        let string = file.groups().pop().unwrap();
+        let original = string.as_ptr();
+        let transferred: *mut std::ffi::c_char = unsafe { string.into_glib_ptr() };
+        assert_eq!(transferred as *const _, original);
+        let received = unsafe { super::GString::from_glib_full(transferred) };
+        assert_eq!(received.as_str(), "transfer-check");
+        drop(received);
+        assert_eq!(file.groups()[0].as_str(), "transfer-check");
+    }
+
     #[test]
     fn boxed_string_vector_owns_inline_native_and_foreign_strings() {
         let long = "a long native string that does not fit the inline representation";

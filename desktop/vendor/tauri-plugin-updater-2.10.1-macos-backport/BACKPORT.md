@@ -38,6 +38,17 @@ The package changes beyond the complete upstream archive are exactly:
 - fixed-origin release transport in `src/updater/release_url_policy.rs`, with
   native unit tests and desktop static wiring tests.
 
+The Windows ZIP dependency now requires 9.0.5 or later to include the fixes for
+RUSTSEC-2026-0367, RUSTSEC-2026-0368, RUSTSEC-2026-0369, RUSTSEC-2026-0429,
+and GHSA-m665-v7pm-7grj. The latter concerns inconsistent local and central ZIP
+headers; this updater uses one `ZipArchive` parser for extraction and does not
+mix central-directory inspection with `ZipStreamReader` extraction. Strict
+header consistency remains an upstream opt-in, not an added updater policy.
+Its Rust minimum is 1.88, below the desktop workspace's existing 1.89 minimum.
+Signature and release-identity verification still run before ZIP extraction.
+Supported builds resolve `desktop/Cargo.lock`; the retained upstream package
+`Cargo.lock` is provenance material, excluded from dependency SBOM resolution.
+
 The direct macOS `libc` declaration supports atomic `RENAME_EXCL` moves;
 the Linux declaration supports sealed in-memory package descriptors.
 `libc` was already present in the locked dependency graph, so this adds no new

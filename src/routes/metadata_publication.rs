@@ -8,10 +8,35 @@
 
 use crate::{
     auth::{Actor, DriveCredential},
-    error::ApiResult,
+    error::{ApiError, ApiResult},
     model::{BrowseFile, DriveFile, SearchResult},
+    server::AppState,
     storage::Storage,
 };
+
+pub(super) fn append_shared_item_roots(
+    state: &AppState,
+    actor: &Actor,
+    files: &mut Vec<crate::model::DriveFile>,
+    max_rows: usize,
+) -> ApiResult<()> {
+    // Check shared roots even when workspace rows exactly fill the response.
+    // Otherwise an item-only share disappears without an overflow error.
+    let roots = state
+        .storage
+        .list_shared_item_roots_for_actor(actor, max_rows)?;
+    for root in roots {
+        if !files.iter().any(|file| file.id == root.file.id) {
+            if files.len() >= max_rows {
+                return Err(ApiError::PayloadTooLarge(format!(
+                    "file listing exceeds the {max_rows}-item compatibility limit; use the paginated browser API"
+                )));
+            }
+            files.push(root.file);
+        }
+    }
+    Ok(())
+}
 
 pub(crate) fn revalidate_file_metadata_publication(
     storage: &Storage,

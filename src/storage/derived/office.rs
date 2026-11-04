@@ -67,7 +67,10 @@ pub(super) fn extract_office_text(
     let mut expanded_bytes = 0u64;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
-        let name = entry.name().to_ascii_lowercase();
+        let name = entry
+            .name()
+            .map_err(|error| error.to_string())?
+            .to_ascii_lowercase();
         if !format.includes_entry(&name) {
             continue;
         }
