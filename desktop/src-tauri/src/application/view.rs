@@ -21,6 +21,9 @@ pub(crate) struct SyncLocationView {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DesktopView {
     pub(crate) status: &'static str,
+    /// Something runs right now. Between passes the status is Syncing too
+    /// while work is left, and then Sync now and Pause stay available.
+    pub(crate) sync_running: bool,
     /// Credential recovery keeps sync blocked while same-identity sign-in is
     /// available before a durable Disconnect begins.
     pub(crate) credential_recovery_pending: bool,
@@ -61,5 +64,7 @@ pub(crate) struct DesktopView {
     pub(crate) launch_at_login: bool,
     pub(crate) desktop_agent_enabled: bool,
     pub(crate) desktop_agent_ready: bool,
+    /// Read only while a removal is pending, to offer the way that is left.
+    pub(crate) desktop_agent_credential_missing: bool,
     pub(crate) error: Option<String>,
 }

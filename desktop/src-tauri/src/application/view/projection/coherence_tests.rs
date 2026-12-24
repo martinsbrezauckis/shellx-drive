@@ -151,3 +151,36 @@ fn retained_candidate_and_revocation_without_a_pair_offer_normal_disconnect() {
         assert!(!runtime.coordinator.snapshot().uninstall_cleanup_ready());
     }
 }
+
+#[test]
+fn a_pending_removal_shows_that_the_agent_credential_is_lost() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut state = DesktopState::default();
+    state.configure_pair(pair()).unwrap();
+    let fingerprint = shellx_drive_desktop_core::desktop_agent_enrollment_fingerprint(
+        &pair().server_url,
+        &pair().account_email,
+    );
+    state
+        .desktop_agent_control
+        .enroll("device-1".to_string(), None, fingerprint)
+        .unwrap();
+    let key = state.desktop_agent_control.credential_key.clone().unwrap();
+    let shown = |state: &DesktopState, credentials: FakeCredentialStore| {
+        Runtime::from_loaded_state(
+            Box::new(TestPlatform(credentials)),
+            StateStore::new(directory.path().join("state.json")),
+            state.clone(),
+        )
+        .view()
+        .desktop_agent_credential_missing
+    };
+    assert!(!shown(&state, FakeCredentialStore::default()));
+
+    let intent = DisconnectCleanupIntent::for_disconnect_pairs(vec![pair()], Vec::new()).unwrap();
+    state.begin_disconnect_cleanup(intent).unwrap();
+    assert!(shown(&state, FakeCredentialStore::default()));
+    let present = FakeCredentialStore::default();
+    shellx_drive_desktop_core::CredentialStore::set(&present, &key, "sxdad_present").unwrap();
+    assert!(!shown(&state, present));
+}

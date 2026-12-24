@@ -1,4 +1,5 @@
 use super::*;
+use crate::application::review::take_review_confirmation;
 
 pub(crate) async fn choose_review_action_impl(
     app: &AppHandle,
@@ -13,19 +14,7 @@ pub(crate) async fn choose_review_action_impl(
     runtime
         .ensure_disconnect_cleanup_complete()
         .map_err(present_error)?;
-    let confirmation = runtime
-        .pending_review_confirmation
-        .lock()
-        .expect("review confirmation lock")
-        .take()
-        .ok_or_else(|| "Review that exact action once more before confirming.".to_string())?;
-    if confirmation.id != confirmation_id
-        || confirmation.review_id != review_id
-        || confirmation.action != action
-        || confirmation.expires_at <= Utc::now()
-    {
-        return Err("The review confirmation expired or did not match this action.".to_string());
-    }
+    let confirmation = take_review_confirmation(runtime, &review_id, action, &confirmation_id)?;
     if let Err(error) = roots::refresh_authorized_roots(runtime).await {
         if matches!(error, DesktopError::NeedsReconnect) {
             update_tray(app, runtime);

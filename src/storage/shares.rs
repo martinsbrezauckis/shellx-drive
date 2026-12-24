@@ -322,9 +322,9 @@ pub(super) fn row_to_share_record(row: &Row<'_>) -> rusqlite::Result<ShareRecord
             recipient_note: row.get(11)?,
             max_uses,
             uses_remaining: max_uses.map(|limit| (limit - access_count).max(0)),
+            password_required: row.get::<_, i64>(13)? != 0,
         },
         password_hash: row.get(2)?,
-        password_required: row.get::<_, i64>(13)? != 0,
     })
 }
 

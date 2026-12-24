@@ -1,8 +1,7 @@
-use std::{collections::HashSet, fs::File, io::BufReader, path::Path};
+use std::{collections::HashSet, path::Path};
 
 use chrono::Utc;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
-use serde_json::Value;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
 use crate::{
@@ -35,8 +34,10 @@ mod restore_file_metadata;
 mod restore_human_item_sharing;
 mod restore_jobs;
 mod restore_legacy;
+mod restore_rehearsal;
 mod restore_support;
 mod restore_topology;
+mod restore_v2;
 mod restore_validation;
 mod security_continuity;
 struct BackupBlobInstallGuard {
@@ -634,26 +635,6 @@ impl Storage {
         )
     }
 
-    /// Count the complete legacy export before allocating its row graph. The
-    /// exact snapshot is counted again after export because ordinary writes may
-    /// land between these two separately locked reads.
-    pub fn backup_row_count(&self) -> ApiResult<u64> {
-        let conn = self.conn.lock().unwrap();
-        BACKUP_TABLES.iter().try_fold(0u64, |total, table| {
-            let count: i64 = conn.query_row(
-                &format!("SELECT COUNT(*) FROM {}", quote_identifier(table)),
-                [],
-                |row| row.get(0),
-            )?;
-            let count = u64::try_from(count).map_err(|_| {
-                ApiError::Validation(format!("backup table {table} has a negative row count"))
-            })?;
-            total
-                .checked_add(count)
-                .ok_or_else(|| ApiError::Validation("backup row count overflow".to_string()))
-        })
-    }
-
     /// Validate a backup's database shape before any restore mutates live state.
     pub fn validate_backup_tables(&self, tables: &[BackupTable]) -> ApiResult<()> {
         restore_desktop_agent::reject_backup_table_names(
@@ -737,35 +718,12 @@ impl Storage {
         limits: V2Limits,
         job_id: &str,
     ) -> ApiResult<()> {
-        let archived_table_names = snapshot
-            .manifest
-            .tables
-            .iter()
-            .map(|table| table.name.as_str())
-            .collect::<Vec<_>>();
-        restore_desktop_agent::reject_backup_table_names(archived_table_names.iter().copied())?;
-        let sharing_tables_omitted =
-            crate::backup_schema_compatibility::omits_historical_human_item_sharing_tables(
-                &archived_table_names,
-                BACKUP_TABLES,
-            );
-        if (!sharing_tables_omitted && snapshot.manifest.tables.len() != BACKUP_TABLES.len())
-            || snapshot.table_paths.len() != snapshot.manifest.tables.len()
-            || snapshot.blob_paths.len() != snapshot.manifest.blobs.len()
-        {
+        restore_v2::table_shape(snapshot)?;
+        if snapshot.blob_paths.len() != snapshot.manifest.blobs.len() {
             return Err(ApiError::Validation(
                 "backup v2 extracted snapshot shape is incomplete".to_string(),
             ));
         }
-        let expected_tables = BACKUP_TABLES
-            .iter()
-            .copied()
-            .filter(|table| {
-                !sharing_tables_omitted
-                    || !crate::backup_schema_compatibility::HISTORICALLY_OMITTED_HUMAN_ITEM_SHARING_TABLES
-                        .contains(table)
-            })
-            .collect::<Vec<_>>();
 
         backup_v2::ensure_restore_free_space(
             data_dir,
@@ -799,147 +757,10 @@ impl Storage {
             job_id,
             self.operator_credential_generation.as_ref(),
         )?;
-        let live_access_generation = restore_human_item_sharing::current_access_generation(&tx)?;
-        security_continuity::capture(&tx)?;
-        for table in BACKUP_TABLES.iter().rev() {
-            tx.execute(&format!("DELETE FROM {}", quote_identifier(table)), [])?;
-        }
-        restore_delegated_agent::purge_sso_parent_bindings_in_tx(&tx)?;
-        restore_desktop_agent::purge_local_state_in_tx(&tx)?;
+        let live_access_generation = restore_v2::clear_tables_in_tx(&tx)?;
         #[cfg(test)]
         restore_support::fail_after_reverse_deletes(data_dir)?;
-
-        let mut total_rows = 0u64;
-        let mut archived_access_generation = None;
-        for (index, ((expected_name, descriptor), path)) in expected_tables
-            .iter()
-            .zip(snapshot.manifest.tables.iter())
-            .zip(snapshot.table_paths.iter())
-            .enumerate()
-        {
-            let expected_columns = table_columns(&tx, expected_name)?;
-            if descriptor.order != index as u64
-                || descriptor.name != *expected_name
-                || !backup_columns_are_compatible(
-                    expected_name,
-                    &descriptor.columns,
-                    &expected_columns,
-                )
-            {
-                return Err(ApiError::Validation(format!(
-                    "backup v2 table {} no longer matches the running schema",
-                    descriptor.name
-                )));
-            }
-            let mut reader = BufReader::with_capacity(16 * 1024, File::open(path)?);
-            let header = read_backup_v2_line(&mut reader, limits.max_line_bytes)?
-                .ok_or_else(|| ApiError::Validation("backup v2 table is empty".to_string()))?;
-            let header: BackupV2TableHeader = serde_json::from_slice(&header).map_err(|error| {
-                ApiError::Validation(format!(
-                    "backup v2 table {} has an invalid header: {error}",
-                    descriptor.name
-                ))
-            })?;
-            if header.columns != descriptor.columns {
-                return Err(ApiError::Validation(format!(
-                    "backup v2 table {} header columns do not match manifest",
-                    descriptor.name
-                )));
-            }
-
-            let columns = descriptor
-                .columns
-                .iter()
-                .map(|column| quote_identifier(column))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let placeholders = std::iter::repeat_n("?", descriptor.columns.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "INSERT INTO {} ({columns}) VALUES ({placeholders})",
-                quote_identifier(&descriptor.name)
-            );
-            // Never import extracted text without a current revision/hash subject.
-            let mut statement = (descriptor.name != "background_jobs"
-                && (descriptor.name != "file_text_index"
-                    || file_text_index_has_current_subject_columns(&descriptor.columns)))
-            .then(|| tx.prepare(&sql))
-            .transpose()?;
-            let mut table_rows = 0u64;
-            while let Some(line) = read_backup_v2_line(&mut reader, limits.max_line_bytes)? {
-                if line.is_empty() {
-                    return Err(ApiError::Validation(format!(
-                        "backup v2 table {} contains an empty row",
-                        descriptor.name
-                    )));
-                }
-                let row: Vec<Value> = serde_json::from_slice(&line).map_err(|error| {
-                    ApiError::Validation(format!(
-                        "backup v2 table {} contains invalid JSONL: {error}",
-                        descriptor.name
-                    ))
-                })?;
-                if row.len() != descriptor.columns.len() {
-                    return Err(ApiError::Validation(format!(
-                        "backup v2 table {} row has wrong column count",
-                        descriptor.name
-                    )));
-                }
-                let values = row
-                    .iter()
-                    .map(json_to_sql_value)
-                    .collect::<ApiResult<Vec<_>>>()?;
-                if descriptor.name == "human_item_access_generation" {
-                    restore_human_item_sharing::record_v2_access_generation(
-                        &descriptor.columns,
-                        &row,
-                        &mut archived_access_generation,
-                    )?;
-                }
-                if let Some(statement) = statement.as_mut() {
-                    statement.execute(params_from_iter(values))?;
-                } else if descriptor.name == "background_jobs" {
-                    restore_jobs::admit_row(&tx, &descriptor.columns, &row)?;
-                }
-                table_rows = table_rows.checked_add(1).ok_or_else(|| {
-                    ApiError::PayloadTooLarge("backup v2 row count overflow".to_string())
-                })?;
-                total_rows = total_rows.checked_add(1).ok_or_else(|| {
-                    ApiError::PayloadTooLarge("backup v2 total row count overflow".to_string())
-                })?;
-                if table_rows > descriptor.row_count || total_rows > limits.max_rows {
-                    return Err(ApiError::PayloadTooLarge(
-                        "backup v2 restore exceeded its row limit".to_string(),
-                    ));
-                }
-            }
-            if table_rows != descriptor.row_count {
-                return Err(ApiError::Validation(format!(
-                    "backup v2 table {} restored {table_rows} rows; manifest declares {}",
-                    descriptor.name, descriptor.row_count
-                )));
-            }
-        }
-        security_continuity::restore(&tx)?;
-        private_workspace_continuity::reconcile(&tx)?;
-        restore_human_item_sharing::finalize_access_generation(
-            &tx,
-            live_access_generation,
-            archived_access_generation,
-            sharing_tables_omitted,
-        )?;
-        let reconcile_legacy_cover_bytes = snapshot
-            .manifest
-            .tables
-            .iter()
-            .find(|table| table.name == "files")
-            .is_some_and(|table| !table.columns.iter().any(|column| column == "cover_bytes"));
-        restore_validation::validate_in_tx(
-            &tx,
-            &snapshot.manifest.blobs,
-            reconcile_legacy_cover_bytes,
-        )?;
+        restore_v2::import_tables_in_tx(&tx, snapshot, limits, live_access_generation)?;
         let now = Utc::now().to_rfc3339();
         let changed = tx.execute(
             "UPDATE backup_jobs SET phase = 'committed', updated_at = ?1
@@ -949,10 +770,6 @@ impl Storage {
         if changed != 1 {
             return Err(ApiError::Conflict);
         }
-        Storage::backfill_upload_session_quota_reservations_in_tx(&tx)?;
-        restore_validation::validate_upload_session_reservations_in_tx(&tx)?;
-        rebuild_file_search_fts_in_tx(&tx)?;
-        auxiliary_storage::rebuild_workspace_auxiliary_storage_usage_in_tx(&tx)?;
         tx.commit()?;
         drop(conn);
         installed_blobs.disarm();
@@ -966,37 +783,29 @@ impl Storage {
 /// or stale FTS contents.
 fn rebuild_file_search_fts_in_tx(conn: &Connection) -> ApiResult<()> {
     conn.execute("DELETE FROM file_search_fts", [])?;
-    let rows = {
-        let mut statement = conn.prepare(
-            "SELECT files.id,
-                    files.workspace_id,
-                    files.name,
-                    COALESCE(file_metadata.labels_json, '[]'),
-                    COALESCE(file_metadata.custom_json, '{}'),
-                    COALESCE(file_text_index.content_text, '')
-             FROM files
-             LEFT JOIN file_metadata ON file_metadata.file_id = files.id
-             LEFT JOIN file_text_index
-               ON file_text_index.file_id = files.id
-              AND file_text_index.workspace_id = files.workspace_id
-              AND file_text_index.source_revision = files.revision
-              AND file_text_index.source_content_hash IS files.content_hash",
-        )?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows
-    };
-    for (file_id, workspace_id, name, labels_json, custom_json, content) in rows {
+    let mut statement = conn.prepare(
+        "SELECT files.id,
+                files.workspace_id,
+                files.name,
+                COALESCE(file_metadata.labels_json, '[]'),
+                COALESCE(file_metadata.custom_json, '{}'),
+                COALESCE(file_text_index.content_text, '')
+         FROM files
+         LEFT JOIN file_metadata ON file_metadata.file_id = files.id
+         LEFT JOIN file_text_index
+           ON file_text_index.file_id = files.id
+          AND file_text_index.workspace_id = files.workspace_id
+          AND file_text_index.source_revision = files.revision
+          AND file_text_index.source_content_hash IS files.content_hash",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let file_id: String = row.get(0)?;
+        let workspace_id: String = row.get(1)?;
+        let name: String = row.get(2)?;
+        let labels_json: String = row.get(3)?;
+        let custom_json: String = row.get(4)?;
+        let content: String = row.get(5)?;
         let metadata =
             auxiliary_storage::project_persisted_file_metadata_storage(&labels_json, &custom_json)?;
         conn.execute(

@@ -20,12 +20,13 @@ pub(super) async fn disconnect(
     let runtime = manager
         .resolve(connection_id.as_deref())
         .map_err(macos_error)?;
-    disconnect_impl(&app, &runtime).await
+    disconnect_impl(&app, &runtime, false).await
 }
 
 pub(crate) async fn disconnect_impl(
     app: &tauri::AppHandle,
     runtime: &Runtime,
+    leave_session: bool,
 ) -> Result<DesktopView, String> {
     if crate::application::desktop_agent::pending_disconnect_requires_capability_retry(runtime) {
         return crate::application::desktop_agent::retry_pending_disconnect_completion(
@@ -90,12 +91,15 @@ pub(crate) async fn disconnect_impl(
         if let Err(error) = crate::application::unix_uninstall::remote::retire_remote_credentials(
             &runtime.store,
             &mut state,
+            leave_session,
         )
         .await
         {
-            operation.finish_state(state);
-            shell::update_tray(app, runtime);
-            return Err(macos_error(error));
+            if !leave_session || !state.abandon_remote_sessions() {
+                operation.finish_state(state);
+                shell::update_tray(app, runtime);
+                return Err(macos_error(error));
+            }
         }
         state
             .pending_disconnect_cleanup_mut()
@@ -141,17 +145,7 @@ pub(crate) fn complete_local_cleanup_with_finalizer(
         .pending_disconnect_cleanup()
         .and_then(|cleanup| cleanup.marker.clone())
     {
-        let expected = marker.marker.local_root_identity.as_ref().ok_or_else(|| {
-            DesktopError::InvalidState(
-                "Disconnect marker has no macOS root identity; local files were left untouched"
-                    .to_string(),
-            )
-        })?;
-        let guard = crate::platform::unix::filesystem::UnixRootGuard::acquire(
-            &marker.local_root,
-            Some(expected),
-        )?;
-        guard.remove_exact_pair_marker(&marker.marker)?;
+        crate::platform::unix::filesystem::UnixRootGuard::clean_disconnected_folder(&marker)?;
         let mut next = state.clone();
         next.pending_disconnect_cleanup_mut()
             .expect("cleanup remains present")

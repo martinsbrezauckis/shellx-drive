@@ -148,24 +148,6 @@ impl Storage {
         Ok((file, previous, receipt))
     }
 
-    /// Clear a folder's cover image. Returns the updated folder, the *previous*
-    /// cover hash (so the caller can reclaim the now-unreferenced blob), and a
-    /// receipt.
-    pub fn clear_folder_cover(
-        &self,
-        folder_id: &str,
-    ) -> ApiResult<(DriveFile, Option<String>, Receipt)> {
-        self.clear_folder_cover_as(folder_id, "system")
-    }
-
-    pub fn clear_folder_cover_as(
-        &self,
-        folder_id: &str,
-        actor: &str,
-    ) -> ApiResult<(DriveFile, Option<String>, Receipt)> {
-        self.clear_folder_cover_inner(folder_id, actor, None)
-    }
-
     pub(crate) fn clear_folder_cover_authorized(
         &self,
         folder_id: &str,

@@ -164,7 +164,6 @@ use crate::{
 pub struct ShareRecord {
     pub share: ShareLink,
     pub password_hash: String,
-    pub password_required: bool,
 }
 
 impl ShareRecord {
@@ -172,7 +171,7 @@ impl ShareRecord {
     /// share password policy. Argon2 salts make every password rotation change
     /// this value, including replacing a password with the same plaintext.
     pub fn authorization_fingerprint(&self) -> String {
-        Self::authorization_fingerprint_for(self.password_required, &self.password_hash)
+        Self::authorization_fingerprint_for(self.share.password_required, &self.password_hash)
     }
 
     pub(crate) fn authorization_fingerprint_for(
@@ -1191,61 +1190,6 @@ impl Storage {
         Ok((workspace, owner, receipt))
     }
 
-    pub fn create_hosted_tenant(
-        &self,
-        name: &str,
-        owner_email: &str,
-        plan: &str,
-        billing_status: &str,
-        actor: &str,
-    ) -> ApiResult<(HostedTenant, Receipt)> {
-        let name = validate_workspace_name(name)?;
-        let owner_email = normalize_storage_email(owner_email)?;
-        let plan = validate_non_empty_label(plan, "plan")?;
-        let billing_status = validate_non_empty_label(billing_status, "billing_status")?;
-        self.upsert_user(&owner_email)?;
-        let now = Utc::now().to_rfc3339();
-        let tenant = HostedTenant {
-            id: Uuid::now_v7().to_string(),
-            name,
-            owner_email,
-            plan,
-            billing_status,
-            created_at: now.clone(),
-            updated_at: now,
-        };
-        {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "INSERT INTO tenants (id, name, owner_email, plan, billing_status, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    &tenant.id,
-                    &tenant.name,
-                    &tenant.owner_email,
-                    &tenant.plan,
-                    &tenant.billing_status,
-                    &tenant.created_at,
-                    &tenant.updated_at,
-                ],
-            )?;
-        }
-        let receipt = self.insert_receipt("hosted.tenant.create", actor, Some(&tenant.id))?;
-        Ok((tenant, receipt))
-    }
-
-    pub fn get_hosted_tenant(&self, tenant_id: &str) -> ApiResult<Option<HostedTenant>> {
-        let conn = self.conn.lock().unwrap();
-        Ok(conn
-            .query_row(
-                "SELECT id, name, owner_email, plan, billing_status, created_at, updated_at
-                 FROM tenants WHERE id = ?1",
-                params![tenant_id],
-                row_to_hosted_tenant,
-            )
-            .optional()?)
-    }
-
     pub fn list_hosted_tenants(&self) -> ApiResult<Vec<HostedTenant>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1574,23 +1518,9 @@ impl Storage {
             .and_then(|value| value.checked_add(new_content_bytes.max(1)))
             .ok_or_else(|| ApiError::Validation("workspace quota usage overflow".to_string()))?;
         if projected_bytes > quota_bytes {
-            return Err(ApiError::Validation(format!(
-                "quota exceeded: {projected_bytes} bytes would exceed workspace quota {quota_bytes} bytes"
-            )));
+            return Err(ApiError::workspace_full());
         }
         Ok(())
-    }
-
-    pub fn file_content_bytes(&self, file_id: &str) -> ApiResult<i64> {
-        let conn = self.conn.lock().unwrap();
-        Ok(conn
-            .query_row(
-                "SELECT content_bytes FROM files WHERE id = ?1",
-                params![file_id],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?
-            .unwrap_or(0))
     }
 
     pub fn workspace_storage_mode(&self, workspace_id: &str) -> ApiResult<String> {
@@ -1633,66 +1563,6 @@ impl Storage {
         rows.collect()
     }
 
-    pub fn list_workspaces_for_actor(&self, actor: &Actor) -> ApiResult<Vec<Workspace>> {
-        if actor.is_admin {
-            return Ok(self.list_workspaces()?);
-        }
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT w.id, w.name, w.storage_mode, w.created_at, COALESCE(w.updated_at, w.created_at), w.archived_at, w.tenant_id, wm.role
-             FROM workspaces w
-             JOIN workspace_members wm ON wm.workspace_id = w.id
-             JOIN users u ON u.id = wm.user_id
-             WHERE u.email = ?1 AND w.archived_at IS NULL
-               AND (wm.expires_at IS NULL OR wm.expires_at > ?2)
-             UNION ALL
-             SELECT w.id, w.name, w.storage_mode, w.created_at, COALESCE(w.updated_at, w.created_at), w.archived_at, w.tenant_id, wgg.role
-             FROM workspaces w
-             JOIN workspace_group_grants wgg ON wgg.workspace_id = w.id
-             JOIN group_members gm ON gm.group_id = wgg.group_id
-             JOIN users u ON u.id = gm.user_id
-             WHERE u.email = ?1 AND w.archived_at IS NULL
-             ORDER BY name ASC",
-        )?;
-        let rows = stmt.query_map(params![actor.email, Utc::now().to_rfc3339()], |row| {
-            let archived_at: Option<String> = row.get(5)?;
-            Ok(Workspace {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                storage_mode: row.get(2)?,
-                created_at: row.get(3)?,
-                updated_at: row.get(4)?,
-                archived: archived_at.is_some(),
-                archived_at,
-                tenant_id: row.get(6)?,
-                role: Some(row.get(7)?),
-            })
-        })?;
-        let mut by_workspace: HashMap<String, Workspace> = HashMap::new();
-        for row in rows {
-            let workspace = row?;
-            let id = workspace.id.clone();
-            match by_workspace.get_mut(&id) {
-                Some(existing) => {
-                    let existing_role = existing.role.as_deref().unwrap_or("viewer");
-                    let candidate_role = workspace.role.as_deref().unwrap_or("viewer");
-                    if role_rank(candidate_role) > role_rank(existing_role) {
-                        existing.role = workspace.role;
-                    }
-                }
-                None => {
-                    by_workspace.insert(id, workspace);
-                }
-            }
-        }
-        let mut workspaces = by_workspace.into_values().collect::<Vec<_>>();
-        if let Some(allowed_workspace_ids) = actor.allowed_workspace_ids.as_ref() {
-            workspaces.retain(|workspace| allowed_workspace_ids.contains(&workspace.id));
-        }
-        workspaces.sort_by(|left, right| left.name.cmp(&right.name));
-        Ok(workspaces)
-    }
-
     pub fn list_workspace_members(&self, workspace_id: &str) -> ApiResult<Vec<WorkspaceMember>> {
         self.workspace_storage_mode(workspace_id)?;
         let conn = self.conn.lock().unwrap();
@@ -1727,15 +1597,6 @@ impl Storage {
         )?;
         usize::try_from(count)
             .map_err(|_| ApiError::Validation("workspace member count overflow".to_string()))
-    }
-
-    pub fn list_active_workspace_recipient_emails(
-        &self,
-        workspace_id: &str,
-    ) -> ApiResult<Vec<String>> {
-        self.workspace_storage_mode(workspace_id)?;
-        let conn = self.conn.lock().unwrap();
-        notifications::list_active_workspace_notification_recipients_locked(&conn, workspace_id)
     }
 
     pub fn upsert_workspace_member(
@@ -2282,26 +2143,6 @@ impl Storage {
         Ok(self.insert_receipt("workspace.member.leave", &actor.email, Some(workspace_id))?)
     }
 
-    pub fn create_group(&self, name: &str, actor: &str) -> ApiResult<(DriveGroup, Receipt)> {
-        let name = validate_group_name(name)?;
-        let group = DriveGroup {
-            id: Uuid::now_v7().to_string(),
-            name,
-            created_by: actor.to_string(),
-            created_at: Utc::now().to_rfc3339(),
-        };
-        {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
-                r#"INSERT INTO "groups" (id, name, created_by, created_at)
-                   VALUES (?1, ?2, ?3, ?4)"#,
-                params![group.id, group.name, group.created_by, group.created_at],
-            )?;
-        }
-        let receipt = self.insert_receipt("group.create", actor, Some(&group.id))?;
-        Ok((group, receipt))
-    }
-
     pub fn list_groups(&self) -> ApiResult<Vec<DriveGroup>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -2323,50 +2164,6 @@ impl Storage {
         )?;
         let rows = stmt.query_map(params![MAX_DEBUG_LIST_ROWS], row_to_group_member)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    pub fn upsert_group_member(
-        &self,
-        group_id: &str,
-        email: &str,
-        actor: &str,
-    ) -> ApiResult<(GroupMember, Receipt)> {
-        self.get_group(group_id)?.ok_or(ApiError::NotFound)?;
-        let user = self.upsert_user(email)?;
-        let now = Utc::now().to_rfc3339();
-        {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "INSERT INTO group_members (group_id, user_id, created_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(group_id, user_id) DO NOTHING",
-                params![group_id, user.id, now],
-            )?;
-        }
-        let member = self
-            .group_member_by_email(group_id, email)?
-            .ok_or(ApiError::NotFound)?;
-        let receipt = self.insert_receipt("group.member.upsert", actor, Some(group_id))?;
-        Ok((member, receipt))
-    }
-
-    pub fn remove_group_member(
-        &self,
-        group_id: &str,
-        email: &str,
-        actor: &str,
-    ) -> ApiResult<Receipt> {
-        let member = self
-            .group_member_by_email(group_id, email)?
-            .ok_or(ApiError::NotFound)?;
-        {
-            let conn = self.conn.lock().unwrap();
-            conn.execute(
-                "DELETE FROM group_members WHERE group_id = ?1 AND user_id = ?2",
-                params![group_id, member.user_id],
-            )?;
-        }
-        Ok(self.insert_receipt("group.member.remove", actor, Some(group_id))?)
     }
 
     pub fn upsert_workspace_group_grant(
@@ -2629,11 +2426,6 @@ impl Storage {
         Ok((profile, receipt))
     }
 
-    pub fn record_sandbox_apply_intent(&self, actor: &str) -> ApiResult<Receipt> {
-        let profile = self.get_sandbox_profile()?;
-        Ok(self.insert_receipt("sandbox.apply.intent", actor, Some(&profile.id))?)
-    }
-
     fn insert_default_sandbox_profile(&self) -> ApiResult<SandboxProfile> {
         let profile = default_sandbox_profile();
         self.store_sandbox_profile(&profile)?;
@@ -2866,16 +2658,6 @@ impl Storage {
         )
     }
 
-    pub fn create_file_with_content_bytes_as(
-        &self,
-        request: CreateFileRequest,
-        content_hash: Option<String>,
-        content_bytes: i64,
-        actor: &str,
-    ) -> ApiResult<(DriveFile, Receipt)> {
-        self.create_file_with_content_bytes_inner(request, content_hash, content_bytes, None, actor)
-    }
-
     pub(crate) fn create_file_with_content_bytes_authorized(
         &self,
         request: CreateFileRequest,
@@ -3040,28 +2822,6 @@ impl Storage {
         name: &str,
     ) -> ApiResult<Option<DriveFile>> {
         self.get_active_child_file_by_name(workspace_id, parent_id, name)
-    }
-
-    /// Resolve the nested folder chain described by a relative upload `path`
-    /// (e.g. a browser `webkitRelativePath` like `a/b/c.txt`), creating any
-    /// missing intermediate folders idempotently under `parent_id`, and return
-    /// `(deepest_folder_id, leaf_name)` — the parent the leaf file should be
-    /// created under, and its file name.
-    ///
-    /// Every `/`-separated segment (including the leaf) is validated with
-    /// [`validate_file_name`], which rejects `..`, empty segments (so an
-    /// absolute `"/a"`, a trailing `"a/"`, and a doubled `"a//b"` are all
-    /// refused), path separators, control characters, and hidden names — this is
-    /// the traversal defence. An existing folder of the same name is reused; a
-    /// name that already exists as a non-folder is a validation error (a file
-    /// cannot also be a directory).
-    pub fn resolve_relative_upload_path(
-        &self,
-        workspace_id: &str,
-        parent_id: Option<&str>,
-        path: &str,
-    ) -> ApiResult<(Option<String>, String)> {
-        self.resolve_relative_upload_path_inner(workspace_id, parent_id, path, None)
     }
 
     pub(crate) fn resolve_relative_upload_path_authorized(
@@ -6736,9 +6496,7 @@ fn enforce_quota_charge_in_txn(
         .and_then(|value| value.checked_add(additional_quota_bytes))
         .ok_or_else(|| ApiError::Validation("workspace quota usage overflow".to_string()))?;
     if projected_bytes > quota_bytes {
-        return Err(ApiError::Validation(format!(
-            "quota exceeded: {projected_bytes} bytes would exceed workspace quota {quota_bytes} bytes"
-        )));
+        return Err(ApiError::workspace_full());
     }
     Ok(())
 }

@@ -11,6 +11,7 @@ use super::{
     Storage, MAX_DEBUG_LIST_ROWS, MAX_FILE_REVISIONS,
 };
 
+mod dropped_content;
 mod mutations;
 
 pub struct RevisionPruneResult {

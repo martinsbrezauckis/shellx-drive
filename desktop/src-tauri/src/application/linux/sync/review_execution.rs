@@ -145,43 +145,10 @@ async fn execute_review_with_captured_bearer(
         ReviewDecision::RestoreRemote => {
             budget.admit_extra(1, 0, 0, 1)?;
             reconcile::require_write_grant_at_terminal(&current_root)?;
-            if remote
-                .iter()
-                .any(|entry| entry.id == saved.remote_id && !entry.trashed)
-            {
-                return Err(DesktopError::InvalidState(
-                    "Drive already restored this reviewed item; no overwrite was attempted"
-                        .to_string(),
-                ));
-            }
-            let paths = map_remote_paths(&remote, pair.remote_root_id.as_deref())?;
-            if paths.values().any(|path| path == &saved.relative_path) {
-                return Err(DesktopError::InvalidState(
-                    "another live Drive item now occupies this restore path; no overwrite was attempted"
-                        .to_string(),
-                ));
-            }
-            let current = remote
-                .iter()
-                .find(|entry| entry.id == saved.remote_id && entry.trashed)
-                .ok_or_else(|| {
-                    DesktopError::InvalidState(
-                        "Drive item is not in trash for this exact restore.".to_string(),
-                    )
-                })?;
-            let restored = client.restore_file(&token, &current.id).await?;
-            if !restored_remote_response_matches(
-                &restored,
-                &saved.remote_id,
-                &pair.workspace_id,
-                current.revision,
-                current,
-            ) {
-                return Err(DesktopError::InvalidState(
-                    "Drive did not confirm the exact restored file; the review remains pending"
-                        .to_string(),
-                ));
-            }
+            ensure_reviewed_item_is_restorable(saved, pair.remote_root_id.as_deref(), &remote)?;
+            client
+                .restore_reviewed_item(&token, &pair.workspace_id, saved)
+                .await?;
         }
         ReviewDecision::RecoverLocal => {
             if remote

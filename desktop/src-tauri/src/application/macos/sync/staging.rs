@@ -69,9 +69,7 @@ pub(super) async fn download_snapshot(
         let (hash, downloaded) =
             hash_reader_bounded(&destination, LocalScanLimits::default().max_file_bytes)?;
         if downloaded != size || expected_hash != hash {
-            return Err(DesktopError::InvalidState(
-                "Drive download did not match its scoped manifest bytes".to_string(),
-            ));
+            return Err(DesktopError::ChangedDuringSync);
         }
         shellx_drive_desktop_core::validate_private_staging_file(&destination)?;
         drop(destination);

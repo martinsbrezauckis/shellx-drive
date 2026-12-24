@@ -118,10 +118,6 @@ impl Storage {
             .collect())
     }
 
-    pub fn list_all_drops(&self) -> ApiResult<Vec<DropLink>> {
-        self.list_all_drops_bounded(1_000)
-    }
-
     pub fn update_drop(
         &self,
         drop_id: &str,

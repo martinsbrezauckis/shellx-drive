@@ -12,16 +12,6 @@ use crate::{
 use super::{row_to_upload_session, CompletedUpload};
 
 impl Storage {
-    /// Return the immutable terminal outcome for a retried final chunk. No new
-    /// revision, conflict file, or receipt is created on this path.
-    pub fn completed_upload_outcome(&self, upload_id: &str) -> ApiResult<CompletedUpload> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        let outcome = completed_upload_outcome_in_tx(&tx, upload_id, None)?;
-        tx.commit()?;
-        Ok(outcome)
-    }
-
     /// Recheck the current result file and source credential in the same
     /// snapshot that supplies a retried terminal response.
     pub(crate) fn completed_upload_outcome_authorized(

@@ -359,6 +359,85 @@ fn manifest_count_and_size_limits_fail_before_entry_processing() {
 }
 
 #[test]
+fn manifest_limit_carries_the_whole_blob_limit() {
+    let root = tempfile::tempdir().unwrap();
+    // Enough small files to pass the 1 MiB manifest limit of earlier versions.
+    let bodies = (0..6_000)
+        .map(|index| format!("file number {index}").into_bytes())
+        .map(|body| (sha256_bytes(&body), body))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut tables = fixture_tables("");
+    tables[1].rows = bodies
+        .keys()
+        .map(|hash| vec![Value::String(format!("f-{hash}")), json_string(hash)])
+        .collect();
+    let schema = schema_from_tables(&tables);
+    let stage = root.path().join("stage");
+    fs::create_dir(&stage).unwrap();
+    let (staged, _) = stage_tables(&stage, &tables, V2Limits::default()).unwrap();
+    let blobs = bodies
+        .iter()
+        .map(|(hash, body)| PreparedBlob {
+            descriptor: V2BlobDescriptor {
+                hash: hash.clone(),
+                entry_path: blob_entry_path(hash).unwrap(),
+                byte_length: body.len() as u64,
+            },
+            path: PathBuf::new(),
+        })
+        .collect::<Vec<_>>();
+    let identity = V2ArchiveIdentity {
+        backup_id: "many-files",
+        created_at: "2026-12-23T00:00:00Z",
+        source_build: "fixture",
+    };
+    let manifest = build_manifest(identity, &staged, &blobs, V2Limits::default()).unwrap();
+    let encoded = encode_manifest(&manifest, V2Limits::default()).unwrap();
+    assert!(encoded.len() > 1024 * 1024);
+
+    let archive = root.path().join("many-files.sxdbackup");
+    let mut file = File::create(&archive).unwrap();
+    append_bytes_entry(&mut file, MANIFEST_PATH, &encoded).unwrap();
+    let integrity = encode_portable_integrity_envelope(&manifest, &encoded).unwrap();
+    append_bytes_entry(&mut file, PORTABLE_INTEGRITY_PATH, &integrity).unwrap();
+    for table in &staged {
+        let body = fs::read(&table.path).unwrap();
+        append_bytes_entry(&mut file, &table.descriptor.entry_path, &body).unwrap();
+    }
+    for (blob, body) in blobs.iter().zip(bodies.values()) {
+        append_bytes_entry(&mut file, &blob.descriptor.entry_path, body).unwrap();
+    }
+    file.write_all(&[0u8; TAR_TRAILER_BYTES as usize]).unwrap();
+    drop(file);
+    let summary = validate_archive(&archive, &schema, V2Limits::default()).unwrap();
+    assert_eq!(summary.manifest.blobs.len(), bodies.len());
+    // The catalog lists the archive on a new server, at its real read cost.
+    assert_eq!(
+        portable_manifest_bytes(&archive, V2Limits::default()),
+        encoded.len() as u64
+    );
+    // One that disappears meanwhile is skipped; it does not fail the listing.
+    let removed = root.path().join("removed.sxdbackup");
+    assert_eq!(portable_manifest_bytes(&removed, V2Limits::default()), 0);
+    assert!(read_portable_metadata(&archive, V2Limits::default())
+        .unwrap()
+        .is_some());
+
+    // The two limits agree: the largest permitted catalog still fits.
+    let largest = V2BlobDescriptor {
+        byte_length: TAR_MAX_ENTRY_BYTES,
+        ..blobs[0].descriptor.clone()
+    };
+    let bytes_per_blob = serde_json::to_vec(&largest).unwrap().len() as u64 + 1;
+    let limits = V2Limits::default();
+    assert!(bytes_per_blob * limits.max_blobs + 1024 * 1024 <= limits.max_manifest_bytes);
+}
+
+fn json_string(value: &str) -> Value {
+    Value::String(value.to_string())
+}
+
+#[test]
 fn wrong_schema_and_oversized_jsonl_lines_are_rejected() {
     let root = tempfile::tempdir().unwrap();
     let (archive, schema, _) = create_fixture(root.path());

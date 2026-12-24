@@ -337,12 +337,6 @@ pub struct SyncChangesResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct DebugSyncChangesResponse {
-    pub service: String,
-    pub changes: Vec<SyncChange>,
-}
-
-#[derive(Debug, Clone, Serialize)]
 pub struct SyncConflict {
     pub workspace_id: String,
     pub file_id: String,
@@ -2621,6 +2615,9 @@ pub struct ShareLink {
     pub recipient_note: Option<String>,
     pub max_uses: Option<i64>,
     pub uses_remaining: Option<i64>,
+    /// Whether guests must enter a password. Owners see this in every share
+    /// response, so nobody has to open the link as a guest to find out.
+    pub password_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2877,18 +2874,4 @@ pub struct DebugDropUploadHealthResponse {
     pub failed_sessions: i64,
     pub active_received_bytes: i64,
     pub sessions: Vec<DebugDropUploadSession>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DebugSharesResponse {
-    pub service: String,
-    pub shares: Vec<DebugShareLink>,
-    pub attempts: Vec<AuthAttemptDebug>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DebugDropsResponse {
-    pub service: String,
-    pub drops: Vec<DropLink>,
-    pub attempts: Vec<AuthAttemptDebug>,
 }

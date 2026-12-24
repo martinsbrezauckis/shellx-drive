@@ -3,8 +3,8 @@
 use crate::{CredentialStore, Result};
 
 use super::{
-    credential_error, delete_all_for_service, delete_exact, get_exact, CredentialRegistry,
-    DESKTOP_AGENT_DEVICE_SERVICE, DESKTOP_AGENT_DISCONNECT_SERVICE,
+    credential_error, delete_exact, get_exact, CredentialRegistry, DESKTOP_AGENT_DEVICE_SERVICE,
+    DESKTOP_AGENT_DISCONNECT_SERVICE,
 };
 
 macro_rules! desktop_agent_store {
@@ -12,10 +12,6 @@ macro_rules! desktop_agent_store {
         impl $name {
             pub fn service_account_keys() -> Result<Vec<String>> {
                 CredentialRegistry::load()?.keys($service)
-            }
-
-            pub fn delete_all_service_credentials() -> Result<()> {
-                delete_all_for_service($service)
             }
 
             fn entry(account_key: &str) -> Result<keyring::Entry> {

@@ -52,7 +52,7 @@ pub(super) async fn scoped_manifest_for_active_run(
     )))
 }
 
-pub(super) fn root_access_was_removed(error: &DesktopError) -> bool {
+fn root_access_was_removed(error: &DesktopError) -> bool {
     matches!(
         error,
         DesktopError::Server {
@@ -76,30 +76,25 @@ pub(super) fn finish_stopped_root(run: &mut SyncRun, pair: &SyncPair) {
     run.record_reviews(review);
 }
 
+/// End a pass. See `SyncRun::finish_pass`.
 pub(super) fn finish_baseline(
     run: &mut SyncRun,
     pair: &SyncPair,
-    state: &DesktopState,
-    remote: &[RemoteEntry],
+    planned: &[RemoteEntry],
+    current: &[RemoteEntry],
     local_read_budget: &mut ReadBudget,
 ) -> CoreResult<()> {
-    match verify_and_build_baseline_with_budget(pair, remote, &state.baseline, local_read_budget)? {
-        BaselineFinalization::Complete(baseline) => {
-            run.append_active_activity(ActivityEntry {
-                at: Utc::now(),
-                direction: "Drive and local".to_string(),
-                relative_path: PathBuf::new(),
-                result: "Mirror completed safely.".to_string(),
-            });
-            run.record_success(baseline, Utc::now());
-        }
-        BaselineFinalization::NeedsReview(review) => {
-            run.append_active_activity(ActivityEntry {
-                at: Utc::now(), direction: "Review".to_string(), relative_path: PathBuf::new(),
-                result: "A folder identity changed after the planned operation; the prior baseline was retained for review.".to_string(),
-            });
-            run.record_reviews(vec![review]);
-        }
+    let local = inspect_local_tree_with_directory_identities_with_budget(
+        &pair.local_root,
+        local_read_budget,
+    )?;
+    if run.finish_pass(planned, current, &local, Utc::now())? {
+        run.append_active_activity(ActivityEntry {
+            at: Utc::now(),
+            direction: "Drive and local".to_string(),
+            relative_path: PathBuf::new(),
+            result: "Mirror completed safely.".to_string(),
+        });
     }
     Ok(())
 }

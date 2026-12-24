@@ -10,6 +10,13 @@ fn actor_workspace_selection_rejects_the_sentinel_before_fanout() {
     let temp = tempfile::tempdir().unwrap();
     let storage = Storage::open(temp.path().join("drive.db")).unwrap();
     storage.migrate().unwrap();
+    // 1,001 separate commits; durability is irrelevant for this fixture.
+    storage
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch("PRAGMA synchronous = OFF")
+        .unwrap();
     let email = "bounded-workspaces@example.test";
     for index in 0..1_001 {
         storage

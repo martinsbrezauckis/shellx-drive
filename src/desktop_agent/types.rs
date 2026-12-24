@@ -38,33 +38,6 @@ impl DesktopAgentCommandKind {
         )
     }
 
-    pub const fn requires_local_gesture(self) -> bool {
-        matches!(self, Self::ContinueLogin | Self::ContinueMfa)
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DesktopView => "desktop_view",
-            Self::SyncNow => "sync_now",
-            Self::RecheckReviews => "recheck_reviews",
-            Self::SetPaused => "set_paused",
-            Self::SetLaunchAtLogin => "set_launch_at_login",
-            Self::PrepareReviewAction => "prepare_review_action",
-            Self::ConfirmReviewAction => "confirm_review_action",
-            Self::CheckDesktopUpdate => "check_desktop_update",
-            Self::InstallDesktopUpdate => "install_desktop_update",
-            Self::Disconnect => "disconnect",
-            Self::OpenLocalFolder => "open_local_folder",
-            Self::OpenDrive => "open_drive",
-            Self::DiscoverRoots => "discover_roots",
-            Self::StartPair => "start_pair",
-            Self::SelectPair => "select_pair",
-            Self::ValidateServer => "validate_server",
-            Self::ContinueLogin => "continue_login",
-            Self::ContinueMfa => "continue_mfa",
-        }
-    }
-
     pub const fn successful_result_code(self) -> Option<DesktopAgentResultCode> {
         match self {
             Self::DesktopView => Some(DesktopAgentResultCode::ViewRead),

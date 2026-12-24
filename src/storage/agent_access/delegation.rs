@@ -427,27 +427,6 @@ impl Storage {
         Ok((agents, next_cursor))
     }
 
-    pub fn rotate_delegated_agent_token(
-        &self,
-        principal_id: &str,
-        token_digest: &str,
-        expires_at: &str,
-        actor: &Actor,
-        source_credential: &DriveCredential,
-    ) -> ApiResult<(DelegatedAgent, Receipt)> {
-        let pending = self.stage_delegated_agent_rotation(
-            principal_id,
-            token_digest,
-            expires_at,
-            actor,
-            source_credential,
-        )?;
-        self.publish_pending_delegated_agent(&pending, actor, source_credential)?;
-        let agent =
-            self.get_current_delegated_agent_for_owner(principal_id, actor, source_credential)?;
-        Ok((agent, pending.receipt))
-    }
-
     /// Authenticate only a deliberately issued account-wide delegation. A
     /// legacy folder token never reaches this path, even if the bearer prefix
     /// is the same.

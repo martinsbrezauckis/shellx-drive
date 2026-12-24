@@ -79,6 +79,12 @@ pub fn inspect_remote_paths(
             {
                 continue;
             }
+            RemoteProjection::Compatible { path, .. }
+            | RemoteProjection::Incompatible { path, .. }
+                if super::is_unsynced_path(&path.join(&entry.name)) =>
+            {
+                continue;
+            }
             RemoteProjection::Compatible { path, .. } => {
                 reserve_remote_output(&mut output_bytes, &entry.id, &path, "")?;
                 candidates.push((entry.id.clone(), path));

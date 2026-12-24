@@ -53,11 +53,8 @@ pub(super) fn unsupported_review(id: &str, path: &Path, _: u64) -> ReviewItem {
     }
 }
 
-pub(super) fn replacement_review(path: &Path, retained_batch: Option<&Path>) -> ReviewItem {
-    let summary = retained_batch.map_or_else(
-        || "Drive or local state changed before publication. The local destination was left untouched; the downloaded body was discarded and sync can retry after recheck.".to_string(),
-        |batch| format!("Drive downloaded and verified a newer body but its local replacement needs review. Inspect the retained private recovery batch at {}.", batch.display()),
-    );
+pub(super) fn replacement_review(path: &Path, retained_batch: &Path) -> ReviewItem {
+    let summary = format!("Drive downloaded and verified a newer body but its local replacement needs review. Inspect the retained private recovery batch at {}.", retained_batch.display());
     ReviewItem {
         id: format!("macos-inbound-replacement:{}", path.display()),
         kind: ReviewKind::ContentConflict,

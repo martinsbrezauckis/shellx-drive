@@ -30,6 +30,7 @@ typically `/var/lib/shellx-drive`):
 | `blobs/` | Content-addressed file bodies, sharded by the first two hex chars of the hash. |
 | `backups/` | V2 `.sxdbackup` archives, optional local metadata sidecars/key used for cataloging legacy/local generations, private staging, and retained v1 JSON bundles. |
 | `uploads/` | Resumable-upload `.part` scratch files (created `0600`). |
+| `drop-uploads/` | Staging for files received through guest upload links. |
 
 Drive uses SQLite's default **rollback-journal** mode. For a filesystem-level
 snapshot, stop or otherwise quiesce the service, then capture the entire
@@ -296,7 +297,9 @@ into `<fresh-data-dir>/backups/` with its original filename, leaving local
 instance, then queue `POST /admin/backups/<id>/validate` and wait for success before
 queueing `POST /admin/backups/<id>/restore`. Validation rejects malformed,
 wrong-format, truncated, and ordinarily corrupted archives before any
-database/blob installation. The portable envelope is not a provenance signature:
+database/blob installation. It also imports the archive's tables into a
+throwaway database with the checks that restore uses, so a backup that passes
+validation is one that restore accepts. The portable envelope is not a provenance signature:
 for attacker-resistant origin/tamper evidence, retain an externally trusted
 signature or checksum and protect the storage path. Older local v2 archives
 remain supported when their original authenticated sidecar and local key are

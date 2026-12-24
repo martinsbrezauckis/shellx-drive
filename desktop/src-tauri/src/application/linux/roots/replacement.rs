@@ -29,11 +29,6 @@ pub(crate) async fn replace_folder_impl(
         .map_err(present_error)?;
     ensure_empty_local_root(&base).map_err(present_error)?;
     let before = runtime.coordinator.snapshot();
-    if before.has_any_reviews() {
-        return Err(
-            "Resolve this server's pending reviews before replacing its folder.".to_string(),
-        );
-    }
     if before.pair.is_none() {
         return Err("Choose Drive content before replacing its folder.".to_string());
     }
@@ -74,12 +69,11 @@ async fn replace_stopped(
     let mut operation = stopped.try_begin().map_err(present_error)?.ok_or_else(|| {
         "Drive sync restarted before its folder could be replaced. Retry the change.".to_string()
     })?;
+    manager
+        .ensure_folder_may_change(runtime)
+        .await
+        .map_err(present_error)?;
     let current = runtime.coordinator.snapshot();
-    if current.has_any_reviews() {
-        return Err(
-            "Resolve this server's pending reviews before replacing its folder.".to_string(),
-        );
-    }
     runtime
         .require_candidate_recovery_complete()
         .map_err(present_error)?;

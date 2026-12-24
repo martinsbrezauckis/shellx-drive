@@ -41,6 +41,7 @@ use crate::{
             guarded_metadata_json_with_limit_and_permit, guarded_metadata_json_with_permit,
             MAX_TREE_METADATA_RESPONSE_BYTES,
         },
+        uploads::ensure_upload_destination_permission,
     },
     server::{request_client_fingerprint, AppState},
     storage::{FileAccessKind, FileBrowseCursor, FileBrowseScope, MAX_WORKSPACE_NAME_BYTES},
@@ -49,6 +50,7 @@ use crate::{
 
 mod browse_filters;
 mod revisions;
+pub(crate) use revisions::free_dropped_version_content;
 mod state_authorization;
 
 use browse_filters::{validate_browse_filters, BrowseQuery};
@@ -232,6 +234,13 @@ async fn create_file(
         (FileKind::File, Some(content)) => content.len() as i64,
         _ => 0,
     };
+    // Access comes first: the checks below describe the workspace.
+    ensure_upload_destination_permission(
+        &state,
+        &request.workspace_id,
+        request.parent_id.as_deref(),
+        &actor,
+    )?;
     if content_bytes > 0 {
         state
             .storage

@@ -8,7 +8,7 @@ use shellx_drive_desktop_core::{
 
 use super::SyncCycleTerminal;
 
-fn pair(workspace_id: &str) -> SyncPair {
+pub(super) fn pair(workspace_id: &str) -> SyncPair {
     SyncPair {
         server_url: "https://drive.example.test".to_string(),
         account_email: "owner@example.test".to_string(),

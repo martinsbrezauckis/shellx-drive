@@ -68,26 +68,33 @@ pub(super) fn guard_configured_pair_roots(
     })
 }
 
+/// None when the exact folder is gone or another one now has its path. Nothing
+/// of the removed connection is left there then, and the path stays untouched.
 pub(super) fn guard_disconnected_pair_root(
     root: &Path,
     marker: &PairMarker,
-) -> CoreResult<PairRootGuard> {
-    let chain = open_identity_chain(root)?;
+) -> CoreResult<Option<PairRootGuard>> {
+    let chain = match open_identity_chain(root) {
+        Err(DesktopError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        chain => chain?,
+    };
     let required_identity = chain
         .identities
         .last()
         .cloned()
         .ok_or_else(|| missing_root_identity("disconnected"))?;
-    verify_expected_identity(
-        root,
-        &required_identity,
-        marker.local_root_identity.as_ref(),
-    )?;
+    let expected = marker.local_root_identity.as_ref();
+    if expected.is_some_and(|expected| expected != &required_identity) {
+        return Ok(None);
+    }
+    verify_expected_identity(root, &required_identity, expected)?;
     pair_marker::require_exact_or_absent(root, marker)?;
-    Ok(PairRootGuard {
+    Ok(Some(PairRootGuard {
         required_identity,
         _chains: vec![chain],
-    })
+    }))
 }
 
 pub(super) fn missing_root_identity(kind: &str) -> DesktopError {

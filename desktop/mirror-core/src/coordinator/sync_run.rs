@@ -1,14 +1,16 @@
 //! Scoped-root state and terminal projections for one serialized sync run.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use chrono::{DateTime, Utc};
 
 use crate::{
     conflicts::stabilize_pending_content_conflicts,
-    mirror::{plan_reconciliation, LocalEntry, ReconcilePlan, RemoteEntry},
+    mirror::{
+        folder_may_be_another, plan_from_shared, LocalTreeInspection, ReconcilePlan, RemoteEntry,
+    },
     sync_pair_id, ActivityEntry, BaselineEntry, DesktopError, DesktopState, Result, ReviewItem,
-    SyncRoot, SyncRootAccessRemovalReason, SyncRootMetadata, SyncRootReconciliation,
+    ReviewKind, SyncRoot, SyncRootAccessRemovalReason, SyncRootMetadata, SyncRootReconciliation,
 };
 
 use super::SyncRun;
@@ -88,6 +90,7 @@ impl SyncRun {
     /// does not affect the coordinator's live display state until `finish_*`.
     pub fn activate_configured_pair(&mut self, pair_id: &str) -> Result<()> {
         self.state.activate_pair(pair_id)?;
+        self.begin_location();
         Ok(())
     }
 
@@ -99,20 +102,73 @@ impl SyncRun {
         self.state.has_any_reviews()
     }
 
+    /// Up to 0.1.15 a folder on Linux was saved with its number only, and Linux
+    /// gives the number of a deleted folder to a new one. So the first plan after
+    /// the update settles which folder each saved one is. At its own path it is
+    /// the same one, and a number that no folder has any more is gone: nothing
+    /// was made at that birth time. At another path nothing proves it, also not
+    /// the clock, so a person has to tell. Returns what to ask before any plan.
+    fn complete_identities(&mut self, local: &LocalTreeInspection) -> Vec<ReviewItem> {
+        let mut numbers = BTreeMap::<_, Vec<_>>::new();
+        for entry in &local.entries {
+            let identity = entry.directory_identity.as_ref();
+            if let Some(whole) = identity.filter(|identity| **identity != identity.number()) {
+                let same = numbers.entry(whole.number()).or_default();
+                same.push((&entry.relative_path, whole));
+            }
+        }
+        let mut unclear = BTreeMap::new();
+        for entry in self.state.baseline.values_mut() {
+            let saved = entry.directory_identity.as_mut();
+            let Some(saved) = saved.filter(|saved| **saved == saved.number()) else {
+                continue;
+            };
+            let found = numbers.get(saved).map_or(&[][..], Vec::as_slice);
+            let own = found.iter().find(|(path, _)| **path == entry.relative_path);
+            match (own, found.first()) {
+                (Some((_, whole)), _) => *saved = (*whole).clone(),
+                (None, Some((path, _))) => {
+                    unclear.insert(entry.relative_path.as_path(), path.as_path());
+                }
+                (None, None) if numbers.is_empty() => {}
+                (None, None) => *saved = saved.clone().born(1),
+            }
+        }
+        // What only came along with its folder is no question of its own.
+        let alone = unclear.iter().filter(|(saved, now)| {
+            let above = saved.parent().and_then(|above| unclear.get(above));
+            above.is_none_or(|above| Some(*above) != now.parent())
+        });
+        alone
+            .map(|(saved, now)| folder_may_be_another(saved, now))
+            .collect()
+    }
+
+    /// Take over what both sides already share, and plan the rest. A pass that
+    /// ends early then still knows these files, and does not take them for new
+    /// ones when Drive has renamed or trashed them by the next pass.
     pub fn plan(
-        &self,
+        &mut self,
         remote: &[RemoteEntry],
-        local: &[LocalEntry],
+        local: &LocalTreeInspection,
         now: DateTime<Utc>,
     ) -> Result<ReconcilePlan> {
+        let reviews = self.complete_identities(local);
+        if !reviews.is_empty() {
+            return Ok(ReconcilePlan {
+                reviews,
+                ..ReconcilePlan::default()
+            });
+        }
         let pair = self.state.pair.as_ref().ok_or(DesktopError::NeedsSetup)?;
-        let mut plan = plan_reconciliation(
+        let (mut plan, baseline) = plan_from_shared(
             &self.state.baseline,
             pair.remote_root_id.as_deref(),
             remote,
             local,
             now,
         )?;
+        self.state.baseline = baseline;
         stabilize_pending_content_conflicts(&mut plan, &self.state.reviews);
         Ok(plan)
     }
@@ -171,8 +227,10 @@ impl SyncRun {
         baseline: BTreeMap<String, BaselineEntry>,
         now: DateTime<Utc>,
     ) {
+        self.forget_unfinished();
         self.state.baseline = baseline;
         self.state.reviews.clear();
+        self.state.work_left = false;
         self.state.last_successful_sync = Some(now);
         self.state.last_error = None;
     }
@@ -180,15 +238,39 @@ impl SyncRun {
     /// Retain root-scoped reviews while continuing the same serialized cycle
     /// with other accessible roots.
     pub fn record_reviews(&mut self, reviews: Vec<ReviewItem>) {
+        self.forget_unfinished();
+        self.state.work_left = true;
         self.state.reviews = reviews;
         self.state.last_error = None;
     }
 
-    pub fn record_recheck_pending(&mut self) {}
-
-    pub fn record_recheck_compatible(&mut self) {
-        self.state.reviews.clear();
-        self.state.last_error = None;
+    /// Adopt a planning-only recheck. The fresh plan decides: reviews it no
+    /// longer contains are settled, the ones it still contains stay. Returns
+    /// true when nothing is left to decide or to transfer, so the caller may
+    /// finish the baseline; pending transfers wait for the next sync.
+    pub fn record_recheck_plan(&mut self, mut plan: ReconcilePlan, now: DateTime<Utc>) -> bool {
+        // Recheck writes no conflict copy, so a conflict it is first to see
+        // stays out until the next sync writes the Drive copy it names.
+        plan.reviews.retain(|review| {
+            review.kind != ReviewKind::ContentConflict || self.state.reviews.contains(review)
+        });
+        let transfers_pending = plan.requires_transfer();
+        let settled = plan.reviews.is_empty();
+        self.record_reviews(plan.reviews);
+        if !settled || transfers_pending {
+            self.append_active_activity(ActivityEntry {
+                at: now,
+                direction: "Review".to_string(),
+                relative_path: PathBuf::new(),
+                result: if settled {
+                    "Nothing is left to decide. Recheck changed no files; the next sync applies the planned work."
+                } else {
+                    "Rechecked current Drive and local state; a decision is still needed."
+                }
+                .to_string(),
+            });
+        }
+        settled && !transfers_pending
     }
 
     /// A root-local failure must not discard or corrupt the independently
@@ -234,14 +316,13 @@ impl SyncRun {
             .inner
             .lock()
             .expect("mirror coordinator lock");
-        state.desktop_agent_control = inner.state.desktop_agent_control.clone();
+        keep_fields_of_others(&mut state, &inner.state);
         inner.state = state;
         inner.offline = false;
         Self::release(&mut inner, &mut self.active, self.generation);
     }
 
     /// Persist and publish a terminal sync image while retaining exclusivity.
-    /// Concurrent agent journal fields are merged before the durable write.
     pub fn finish_persisted_state(
         &mut self,
         mut state: DesktopState,
@@ -252,7 +333,7 @@ impl SyncRun {
             .inner
             .lock()
             .expect("mirror coordinator lock");
-        state.desktop_agent_control = inner.state.desktop_agent_control.clone();
+        keep_fields_of_others(&mut state, &inner.state);
         persist(&state)?;
         inner.state = state;
         inner.offline = false;
@@ -266,57 +347,12 @@ impl SyncRun {
         now: DateTime<Utc>,
     ) {
         self.record_success(baseline, now);
-        let mut inner = self
-            .coordinator
-            .inner
-            .lock()
-            .expect("mirror coordinator lock");
-        inner.state.baseline = self.state.baseline.clone();
-        inner.state.sync_roots = self.state.sync_roots.clone();
-        inner.state.reviews = self.state.reviews.clone();
-        inner.state.last_successful_sync = self.state.last_successful_sync;
-        inner.state.last_error = self.state.last_error.clone();
-        inner.offline = false;
-        Self::release(&mut inner, &mut self.active, self.generation);
+        self.finish_state(self.state.clone());
     }
 
     pub fn finish_with_reviews(&mut self, reviews: Vec<ReviewItem>) {
         self.record_reviews(reviews);
-        let mut inner = self
-            .coordinator
-            .inner
-            .lock()
-            .expect("mirror coordinator lock");
-        inner.state.reviews = self.state.reviews.clone();
-        inner.state.sync_roots = self.state.sync_roots.clone();
-        inner.state.last_error = self.state.last_error.clone();
-        inner.offline = false;
-        Self::release(&mut inner, &mut self.active, self.generation);
-    }
-
-    pub fn finish_recheck_pending(&mut self) {
-        self.record_recheck_pending();
-        let mut inner = self
-            .coordinator
-            .inner
-            .lock()
-            .expect("mirror coordinator lock");
-        inner.state.sync_roots = self.state.sync_roots.clone();
-        Self::release(&mut inner, &mut self.active, self.generation);
-    }
-
-    pub fn finish_recheck_compatible(&mut self) {
-        self.record_recheck_compatible();
-        let mut inner = self
-            .coordinator
-            .inner
-            .lock()
-            .expect("mirror coordinator lock");
-        inner.state.reviews = self.state.reviews.clone();
-        inner.state.sync_roots = self.state.sync_roots.clone();
-        inner.state.last_error = self.state.last_error.clone();
-        inner.offline = false;
-        Self::release(&mut inner, &mut self.active, self.generation);
+        self.finish_state(self.state.clone());
     }
 
     fn release(inner: &mut super::CoordinatorInner, active: &mut bool, generation: u64) {
@@ -329,6 +365,13 @@ impl SyncRun {
             *active = false;
         }
     }
+}
+
+/// The agent journal and the session locator belong to other operations, which
+/// go on during a sync, so what a sync publishes keeps their current values.
+pub(super) fn keep_fields_of_others(state: &mut DesktopState, published: &DesktopState) {
+    state.desktop_agent_control = published.desktop_agent_control.clone();
+    state.active_remote_session = published.active_remote_session.clone();
 }
 
 impl Drop for SyncRun {

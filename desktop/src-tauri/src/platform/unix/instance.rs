@@ -7,6 +7,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use shellx_drive_desktop_core::{
@@ -14,6 +15,8 @@ use shellx_drive_desktop_core::{
 };
 
 const INSTANCE_LEASE_FILE: &str = "desktop-instance-v1.lock";
+/// How long a starting app waits for another one that is closing.
+const CLOSING_APP_WAIT: Duration = Duration::from_secs(10);
 
 pub(crate) struct UnixDesktopInstanceLease {
     _file: fs::File,
@@ -23,6 +26,26 @@ impl UnixDesktopInstanceLease {
     /// `Ok(None)` means another process owns the current user's lease.
     pub(crate) fn acquire() -> CoreResult<Option<Self>> {
         Self::acquire_at(&lease_file_path(&private_state_directory()?))
+    }
+
+    /// For the start of the app. After an update the new app starts while the
+    /// old one is still closing, and is not a second copy because of that.
+    pub(crate) fn acquire_at_start() -> CoreResult<Option<Self>> {
+        Self::acquire_within(
+            &lease_file_path(&private_state_directory()?),
+            CLOSING_APP_WAIT,
+        )
+    }
+
+    fn acquire_within(path: &Path, wait: Duration) -> CoreResult<Option<Self>> {
+        let end = Instant::now() + wait;
+        loop {
+            let lease = Self::acquire_at(path)?;
+            if lease.is_some() || Instant::now() >= end {
+                return Ok(lease);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn acquire_at(path: &Path) -> CoreResult<Option<Self>> {
@@ -79,6 +102,31 @@ mod tests {
         assert!(UnixDesktopInstanceLease::acquire_at(&path)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn a_starting_app_waits_for_the_one_that_is_closing() {
+        let directory = tempfile::tempdir().unwrap();
+        let private = directory.path().join("private");
+        shellx_drive_desktop_core::ensure_private_staging_directory(&private).unwrap();
+        let path = lease_file_path(&private);
+        let closing = UnixDesktopInstanceLease::acquire_at(&path)
+            .unwrap()
+            .unwrap();
+        let short = Duration::from_millis(120);
+        assert!(UnixDesktopInstanceLease::acquire_within(&path, short)
+            .unwrap()
+            .is_none());
+        let closed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(closing);
+        });
+        assert!(
+            UnixDesktopInstanceLease::acquire_within(&path, CLOSING_APP_WAIT)
+                .unwrap()
+                .is_some()
+        );
+        closed.join().unwrap();
     }
 
     #[test]

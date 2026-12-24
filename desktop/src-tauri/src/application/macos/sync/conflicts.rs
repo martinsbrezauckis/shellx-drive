@@ -1,5 +1,6 @@
 //! Safe materialization of planner-owned macOS content-conflict copies.
 
+use chrono::Utc;
 use shellx_drive_desktop_core::{
     DesktopError, DriveHttpClient, ReconcilePlan, RemoteEntry, Result as CoreResult, ReviewAction,
     ReviewKind, SyncAction, SyncPair, SyncPassLimits, SyncRoot, SyncRun,
@@ -9,27 +10,37 @@ use super::executor;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn materialize_conflict_copies(
-    run: &SyncRun,
+    run: &mut SyncRun,
     guard: &crate::platform::unix::filesystem::UnixRootGuard,
     client: &DriveHttpClient,
     token: &str,
     pair: &SyncPair,
     root: &SyncRoot,
     remote: &[RemoteEntry],
-    plan: &ReconcilePlan,
+    plan: &mut ReconcilePlan,
 ) -> CoreResult<()> {
     let actions = content_conflict_copy_actions(plan)?;
     if actions.is_empty() {
         return Ok(());
     }
     shellx_drive_desktop_core::validate_sync_pass(remote, &actions, SyncPassLimits::default())?;
-    let reviews =
-        executor::execute_actions(run, guard, client, token, pair, root, remote, &actions).await?;
-    if let Some(review) = reviews.first() {
-        return Err(DesktopError::InvalidState(format!(
-            "Drive could not safely create the planned conflict copy at {}; no local file was overwritten",
-            review.relative_path.display()
-        )));
+    for action in &actions {
+        let copy = std::slice::from_ref(action);
+        let result =
+            executor::execute_actions(run, guard, client, token, pair, root, remote, copy).await;
+        let reviews = match result {
+            Err(error) if run.record_refused_item(&error, remote, Utc::now()) => {
+                plan.drop_unwritten_conflict(action);
+                continue;
+            }
+            result => result?,
+        };
+        if let Some(review) = reviews.first() {
+            return Err(DesktopError::InvalidState(format!(
+                "Drive could not safely create the planned conflict copy at {}; no local file was overwritten",
+                review.relative_path.display()
+            )));
+        }
     }
     Ok(())
 }

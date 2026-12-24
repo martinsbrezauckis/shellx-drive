@@ -59,6 +59,10 @@
   --drive-amber-soft: #2a2010; --drive-blue: #7fa8e6; --drive-blue-soft: #141d2b;
 }
 
+/* Fields drawn by the system follow the chosen theme, not only the system's. */
+:root[data-theme="dark"] { color-scheme: dark; }
+:root[data-theme="light"] { color-scheme: light; }
+
 * { box-sizing: border-box; }
 body { margin: 0; min-width: 320px; background: var(--drive-bg); }
 button, input, select { font: inherit; }

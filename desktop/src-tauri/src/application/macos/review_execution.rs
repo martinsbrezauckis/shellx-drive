@@ -5,7 +5,9 @@
 //! restore verifies its full saved subtree before admitting any local write.
 
 use super::*;
-use crate::application::sync_terminal::session::admit_user_session_response;
+use crate::application::{
+    review::take_review_confirmation, sync_terminal::session::admit_user_session_response,
+};
 use chrono::Utc;
 use shellx_drive_desktop_core::{
     resolve_review_decision, review_confirmation_fingerprint, DesktopError, DriveHttpClient,
@@ -24,7 +26,8 @@ pub(crate) async fn choose_review_action_impl(
     action: ReviewAction,
     confirmation_id: String,
 ) -> Result<DesktopView, String> {
-    sync::validate_connection_folders(app, runtime)
+    app.state::<ConnectionManager>()
+        .validate_connection_folders(runtime)
         .await
         .map_err(macos_error)?;
     let manager = app.state::<ConnectionManager>();
@@ -38,19 +41,7 @@ pub(crate) async fn choose_review_action_impl(
     runtime
         .ensure_disconnect_cleanup_complete()
         .map_err(macos_error)?;
-    let confirmation = runtime
-        .pending_review_confirmation
-        .lock()
-        .expect("review confirmation lock")
-        .take()
-        .ok_or_else(|| "Review that exact action once more before confirming.".to_string())?;
-    if confirmation.id != confirmation_id
-        || confirmation.review_id != review_id
-        || confirmation.action != action
-        || confirmation.expires_at <= Utc::now()
-    {
-        return Err("The review confirmation expired or did not match this action.".to_string());
-    }
+    let confirmation = take_review_confirmation(runtime, &review_id, action, &confirmation_id)?;
     // Access-removed root retirement is deliberately local-only. It must not
     // require a still-valid server session or contact Drive before the
     // explicitly confirmed recovery move.

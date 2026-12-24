@@ -20,6 +20,7 @@ support_sources=(
   "README.md"
   "LICENSE"
   "NOTICE"
+  "THIRD-PARTY-NOTICES.txt"
   "docs/public/DEBUG_API.md"
   "docs/public/DEBUG_SURFACES.json"
   "docs/public/CONFIG.md"

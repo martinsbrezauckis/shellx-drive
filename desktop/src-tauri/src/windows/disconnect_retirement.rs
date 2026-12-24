@@ -11,13 +11,6 @@ pub(super) async fn retire_stored_credentials_for_disconnect(
     fallback: Option<&SessionIdentity>,
 ) -> CoreResult<()> {
     let stored = stored_session_credentials(runtime, state, fallback)?;
-    if stored.is_empty() && fallback.is_some() {
-        return Err(DesktopError::Credential(
-            "the saved Drive session has no retrievable credential; pair was kept for retry"
-                .to_string(),
-        ));
-    }
-
     let direct_retirements = direct_retirement_records(state, &stored);
     let direct_records = direct_retirements
         .iter()

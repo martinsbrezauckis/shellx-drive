@@ -3,6 +3,11 @@
 Use the signed Linux x86_64 desktop package from ShellX Drive's authenticated
 release channel. Choose either the Debian package or the AppImage.
 
+Both need glibc 2.39 or newer: Ubuntu 24.04, Debian 13, or a newer system. On an
+older one, such as Ubuntu 22.04 or Debian 12, the Debian package refuses to
+install and the AppImage says so and stops. Version 0.1.15 stays available for
+those systems on the releases page.
+
 The desktop requires GTK 3, WebKitGTK 4.1, an Ayatana or compatible AppIndicator
 tray runtime, and an ordinary-user graphical session with Secret Service for
 saved credentials. The selected package must support your host's runtime
@@ -66,6 +71,8 @@ to open the same local Drive folder, containing its managed root folders. Use
 connection.
 The current root's status details summarize that root; all configured roots
 continue syncing. Viewer roots download only, and local changes stay for review.
+Files and folders whose name begins with a dot, and Office owner files whose
+name begins with `~$`, are not synced: Drive leaves them where they are.
 
 ## Manage connections
 
@@ -80,6 +87,8 @@ server password to renew its session and keep its folder and settings. To
 replace the folder, resolve pending file reviews, choose a new separate empty
 folder with **Browse…**, confirm the fresh sync, and choose **Save server**.
 Your old files stay in place while Drive starts syncing in the new folder.
+If the old folder is missing, you can replace it with reviews still open; they
+end with that change.
 
 Upgrading an existing setup retains its sign-in, local paths, history, pause
 state, launch preference, and remote-agent enrollment.
@@ -93,11 +102,25 @@ app default** follow later default changes; explicit overrides retain their
 value. The interval is the delay between checks after a pass finishes. Offline
 retries wait at least one minute.
 
-The third tab, **History**, combines activity with connection/account and
-time-frame filters, search, and paging. **App settings** also shows the exact
+The third tab, **History**, combines connection activity. Choose a connection
+listed with its friendly name and account, then filter by time frame or search
+and use the page controls. **App settings** also shows the exact
 available desktop update, release notes, signature trust guidance, and progress.
 Select **Download and install** to approve that update. Drive verifies the
 signed package before handing it to the installer and restarting.
+
+## Settle a conflict
+
+When a file changes both on this computer and in Drive, your folder keeps both
+versions: `report.txt` is yours, and `report (Drive conflict <date>).txt` is the
+one from Drive. To keep both, rename yours, give the Drive version the original
+name `report.txt`, and choose **Recheck review**. To keep only the Drive version,
+move yours out of the Drive folder instead of renaming it. To keep only yours,
+first keep only the Drive version, choose **Sync now**, and copy your file over
+`report.txt` once the status is **Synced**. If you only rename, move or delete
+yours, the version from Drive comes back as `report.txt` with the next sync, and
+the conflict copy stays as one more file. Deleting only the conflict copy does
+not settle the conflict.
 
 ## Remove a server and recover safely
 
@@ -112,3 +135,14 @@ Use **Reconnect**, **Update sign-in**, or the file review controls when requeste
 access is revoked, Drive stops remote access and retains local files for review.
 Keep credential-store entries and Drive state intact while using these recovery
 controls.
+
+## Remove the app
+
+1. Choose **Remove server** for each connection.
+2. In **App settings**, turn off **Launch at login**, then quit ShellX Drive
+   from its tray menu.
+3. Remove the package with `sudo apt remove shell-x-drive-desktop`, or delete the
+   AppImage.
+
+Your synced files stay in their folders. The app's preferences stay in your home
+folder and are used again if you install the app later.

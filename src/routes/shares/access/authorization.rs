@@ -21,7 +21,7 @@ pub(in crate::routes::shares) async fn verify_share_password(
     fail_status: ApiError,
     client_fingerprint: &str,
 ) -> ApiResult<()> {
-    if !record.password_required {
+    if !record.share.password_required {
         return Ok(());
     }
     let (verified, attempt) = state

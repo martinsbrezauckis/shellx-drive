@@ -42,6 +42,7 @@ async fn reconcile_all_roots_with_captured_session(
 ) -> CoreResult<()> {
     let selected_pair_id = run.selected_pair_id()?;
     let mut terminal = SyncCycleTerminal::default();
+    run.save_progress_in(&runtime.store);
     let mut cycle_budget = SyncCycleBudget::new(SyncPassLimits::default());
     let mut local_reads =
         ReadBudget::new_cycle(shellx_drive_desktop_core::sync_cycle_local_read_limit());
@@ -53,7 +54,6 @@ async fn reconcile_all_roots_with_captured_session(
         {
             continue;
         }
-        let pair = run.state().pair.clone().ok_or(DesktopError::NeedsSetup)?;
         match reconcile::reconcile(
             run,
             &mut cycle_budget,
@@ -78,9 +78,6 @@ async fn reconcile_all_roots_with_captured_session(
                     error,
                 )
                 .await;
-            }
-            Err(error) if reconcile::root_access_was_removed(&error) => {
-                reconcile::finish_revoked_during_cycle(run, &pair)?;
             }
             Err(error @ DesktopError::SyncCycleBudgetExceeded(_)) => {
                 terminal.record_budget_exhaustion(run, error);

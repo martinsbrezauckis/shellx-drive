@@ -1,4 +1,6 @@
-use std::io::{Cursor, Read};
+use std::io::{self, Read, Seek, SeekFrom};
+
+use zip::read::{ArchiveOffset, Config};
 
 use super::{
     MAX_EXTRACTED_TEXT_BYTES, MAX_OFFICE_ARCHIVE_ENTRIES, MAX_OFFICE_COMPRESSION_RATIO,
@@ -49,20 +51,12 @@ pub(super) fn extract_office_text(
     bytes: &[u8],
     format: OfficeDocumentFormat,
 ) -> Result<String, String> {
-    let declared_entries = preflight_office_archive_entry_count(bytes)?;
-    if declared_entries > MAX_OFFICE_ARCHIVE_ENTRIES as u64 {
-        return Err(format!(
-            "office archive has too many entries: {declared_entries} > {MAX_OFFICE_ARCHIVE_ENTRIES}"
-        ));
-    }
-    let reader = Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(reader).map_err(|error| error.to_string())?;
-    if archive.len() > MAX_OFFICE_ARCHIVE_ENTRIES {
-        return Err(format!(
-            "office archive has too many entries: {} > {MAX_OFFICE_ARCHIVE_ENTRIES}",
-            archive.len()
-        ));
-    }
+    let directory = checked_office_directory(bytes)?;
+    let config = Config {
+        archive_offset: ArchiveOffset::Known(directory.leading_bytes),
+    };
+    let mut archive = zip::ZipArchive::with_config(config, CheckedArchive::new(bytes, &directory))
+        .map_err(|error| error.to_string())?;
     let mut output = String::new();
     let mut expanded_bytes = 0u64;
     for index in 0..archive.len() {
@@ -114,7 +108,105 @@ pub(super) fn extract_office_text(
     Ok(output)
 }
 
-fn preflight_office_archive_entry_count(bytes: &[u8]) -> Result<u64, String> {
+/// The central directory named by the archive's last end record.
+struct OfficeDirectory {
+    entries: u16,
+    size: u32,
+    offset: u32,
+    /// Bytes in front of the archive that its own offsets do not count.
+    leading_bytes: u64,
+}
+
+impl OfficeDirectory {
+    /// `limit` is where the end records start; the directory lies before it.
+    fn checked(
+        bytes: &[u8],
+        entries: u64,
+        size: u64,
+        offset: u64,
+        limit: usize,
+    ) -> Result<Self, String> {
+        const HEADER_SIGNATURE: &[u8; 4] = b"PK\x01\x02";
+
+        if entries > MAX_OFFICE_ARCHIVE_ENTRIES as u64 {
+            return Err(format!(
+                "office archive has too many entries: {entries} > {MAX_OFFICE_ARCHIVE_ENTRIES}"
+            ));
+        }
+        let invalid = || "office archive has an invalid central directory".to_string();
+        let gap = offset
+            .checked_add(size)
+            .and_then(|end| (limit as u64).checked_sub(end))
+            .ok_or_else(invalid)?;
+        let leading_bytes = [0, gap]
+            .into_iter()
+            .find(|leading| zip_slice_equals(bytes, (offset + leading) as usize, HEADER_SIGNATURE))
+            .unwrap_or(0);
+        Ok(Self {
+            entries: u16::try_from(entries).map_err(|_| invalid())?,
+            size: u32::try_from(size).map_err(|_| invalid())?,
+            offset: u32::try_from(offset).map_err(|_| invalid())?,
+            leading_bytes,
+        })
+    }
+}
+
+/// The archive followed by one end record written from the checked directory.
+///
+/// The ZIP reader looks for end records itself, in the last 64 KiB. Padding
+/// fills that range, so it finds this record and opens the checked directory.
+struct CheckedArchive<'a> {
+    bytes: &'a [u8],
+    tail: Vec<u8>,
+    position: u64,
+}
+
+impl<'a> CheckedArchive<'a> {
+    fn new(bytes: &'a [u8], directory: &OfficeDirectory) -> Self {
+        const READER_SEARCH_PADDING: usize = 128 * 1024;
+
+        let mut tail = vec![0; READER_SEARCH_PADDING];
+        tail.extend(b"PK\x05\x06\0\0\0\0");
+        tail.extend(directory.entries.to_le_bytes());
+        tail.extend(directory.entries.to_le_bytes());
+        tail.extend(directory.size.to_le_bytes());
+        tail.extend(directory.offset.to_le_bytes());
+        tail.extend([0, 0]);
+        Self {
+            bytes,
+            tail,
+            position: 0,
+        }
+    }
+}
+
+impl Read for CheckedArchive<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let position = usize::try_from(self.position).unwrap_or(usize::MAX);
+        let mut remaining = match position.checked_sub(self.bytes.len()) {
+            None => &self.bytes[position..],
+            Some(in_tail) => self.tail.get(in_tail..).unwrap_or_default(),
+        };
+        let read = remaining.read(buffer)?;
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+impl Seek for CheckedArchive<'_> {
+    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
+        let length = (self.bytes.len() + self.tail.len()) as u64;
+        self.position = match target {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::End(offset) => length.checked_add_signed(offset),
+            SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
+        }
+        .ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.position)
+    }
+}
+
+fn checked_office_directory(bytes: &[u8]) -> Result<OfficeDirectory, String> {
     const EOCD_SIGNATURE: &[u8; 4] = b"PK\x05\x06";
     const ZIP64_LOCATOR_SIGNATURE: &[u8; 4] = b"PK\x06\x07";
     const ZIP64_EOCD_SIGNATURE: &[u8; 4] = b"PK\x06\x06";
@@ -149,12 +241,16 @@ fn preflight_office_archive_entry_count(bytes: &[u8]) -> Result<u64, String> {
         || directory_bytes == u32::MAX
         || directory_offset == u32::MAX;
     if !zip64 {
-        if disk_entries != total_entries
-            || u64::from(directory_offset).saturating_add(u64::from(directory_bytes)) > eocd as u64
-        {
+        if disk_entries != total_entries {
             return Err("office archive has an invalid central directory".to_string());
         }
-        return Ok(u64::from(total_entries));
+        return OfficeDirectory::checked(
+            bytes,
+            u64::from(total_entries),
+            u64::from(directory_bytes),
+            u64::from(directory_offset),
+            eocd,
+        );
     }
 
     let locator = eocd
@@ -193,7 +289,17 @@ fn preflight_office_archive_entry_count(bytes: &[u8]) -> Result<u64, String> {
     if disk_entries != total_entries {
         return Err("invalid ZIP64 central directory count".to_string());
     }
-    Ok(total_entries)
+    let directory_bytes = read_zip_u64(bytes, zip64_offset + 40)
+        .ok_or_else(|| "invalid ZIP64 end record".to_string())?;
+    let directory_offset = read_zip_u64(bytes, zip64_offset + 48)
+        .ok_or_else(|| "invalid ZIP64 end record".to_string())?;
+    OfficeDirectory::checked(
+        bytes,
+        total_entries,
+        directory_bytes,
+        directory_offset,
+        zip64_offset,
+    )
 }
 
 fn read_zip_u16(bytes: &[u8], offset: usize) -> Option<u16> {

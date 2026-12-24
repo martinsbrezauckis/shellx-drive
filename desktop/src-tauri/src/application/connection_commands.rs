@@ -152,7 +152,7 @@ pub(crate) async fn cancel_connection(
     manager: State<'_, ConnectionManager>,
     connection_id: String,
 ) -> Result<ConnectionsView, String> {
-    retire_connection(&app, &manager, &connection_id, true)
+    retire_connection(&app, &manager, &connection_id, true, false)
         .await
         .map_err(present_error)
 }
@@ -162,17 +162,22 @@ pub(crate) async fn remove_connection(
     app: AppHandle,
     manager: State<'_, ConnectionManager>,
     connection_id: String,
+    leave_session: Option<bool>,
 ) -> Result<ConnectionsView, String> {
-    retire_connection(&app, &manager, &connection_id, false)
+    let leave_session = leave_session.unwrap_or(false);
+    retire_connection(&app, &manager, &connection_id, false, leave_session)
         .await
         .map_err(present_error)
 }
 
+/// `leave_session` finishes a removal that Drive could not sign out. The person
+/// was told that the session may stay active and where to revoke it.
 async fn retire_connection(
     app: &AppHandle,
     manager: &ConnectionManager,
     id: &str,
     only_preparing: bool,
+    leave_session: bool,
 ) -> CoreResult<ConnectionsView> {
     let runtime = manager.resolve(Some(id))?;
     if only_preparing {
@@ -182,15 +187,15 @@ async fn retire_connection(
     }
     *runtime.pending_login.lock().expect("pending login lock") = None;
     #[cfg(target_os = "windows")]
-    super::windows::disconnect_cleanup::disconnect_impl(app, &runtime)
+    super::windows::disconnect_cleanup::disconnect_impl(app, &runtime, leave_session)
         .await
         .map_err(DesktopError::InvalidState)?;
     #[cfg(target_os = "linux")]
-    super::linux::disconnect::disconnect_impl(app, &runtime)
+    super::linux::disconnect::disconnect_impl(app, &runtime, leave_session)
         .await
         .map_err(DesktopError::InvalidState)?;
     #[cfg(target_os = "macos")]
-    super::macos::offboarding::disconnect_impl(app, &runtime)
+    super::macos::offboarding::disconnect_impl(app, &runtime, leave_session)
         .await
         .map_err(DesktopError::InvalidState)?;
     let state = runtime.coordinator.snapshot();
@@ -217,6 +222,10 @@ pub(crate) async fn replace_connection_folder(
     manager.ensure_mutation_allowed().map_err(present_error)?;
     let runtime = manager
         .resolve(Some(&connection_id))
+        .map_err(present_error)?;
+    manager
+        .ensure_folder_may_change(&runtime)
+        .await
         .map_err(present_error)?;
     #[cfg(target_os = "windows")]
     super::windows::root_sync::replace_folder_impl(&app, &runtime, &manager, local_root).await?;

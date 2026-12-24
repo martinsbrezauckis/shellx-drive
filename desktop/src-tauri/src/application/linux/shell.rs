@@ -31,7 +31,8 @@ pub(crate) fn run_from_args() -> i32 {
         eprintln!("ShellX Drive Desktop does not accept command-line arguments on Linux.");
         return 2;
     }
-    let lease = match crate::platform::unix::instance::UnixDesktopInstanceLease::acquire() {
+    let lease = match crate::platform::unix::instance::UnixDesktopInstanceLease::acquire_at_start()
+    {
         Ok(Some(lease)) => lease,
         Ok(None) => {
             eprintln!("ShellX Drive Desktop is already running for this Linux user.");

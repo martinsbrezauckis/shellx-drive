@@ -249,6 +249,8 @@ The primary write model is optimistic revision control:
 - Restoring an older content revision creates a new current revision rather
   than rewriting history.
 - Revision pinning protects selected historical rows from retention cleanup.
+- Drive keeps up to 512 versions of a file and then drops the oldest unpinned
+  one with each new save.
 - Historical revision downloads use short-lived one-use capabilities. Explicit
   delete and policy prune refuse current or pinned rows and report stored plus
   reclaimable bytes before and after mutation.

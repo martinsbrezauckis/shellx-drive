@@ -84,46 +84,6 @@ impl Storage {
         Ok((session, receipt))
     }
 
-    pub fn revoke_auth_session_for_actor(
-        &self,
-        id: &str,
-        actor_email: &str,
-        receipt_kind: &str,
-    ) -> ApiResult<(AuthSession, Receipt)> {
-        let revoked_at = Utc::now().to_rfc3339();
-        let session = {
-            let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute(
-                "UPDATE auth_sessions
-                 SET revoked_at = COALESCE(revoked_at, ?3)
-                 WHERE id = ?1 AND actor_email = ?2",
-                params![id, actor_email, revoked_at],
-            )?;
-            tx.execute(
-                "UPDATE office_edit_sessions
-                 SET used_at = COALESCE(used_at, ?3)
-                 WHERE source_credential_kind = 'user_session'
-                   AND source_credential_id = ?1 AND actor_email = ?2
-                   AND used_at IS NULL",
-                params![id, actor_email, revoked_at],
-            )?;
-            let session = tx
-                .query_row(
-                    "SELECT id, actor_email, issuer, subject, expires_at, revoked_at, created_at
-                 FROM auth_sessions WHERE id = ?1 AND actor_email = ?2",
-                    params![id, actor_email],
-                    row_to_auth_session,
-                )
-                .optional()?;
-            tx.commit()?;
-            session
-        }
-        .ok_or(ApiError::NotFound)?;
-        let receipt = self.insert_receipt(receipt_kind, actor_email, Some(id))?;
-        Ok((session, receipt))
-    }
-
     pub fn revoke_auth_sessions_for_actor(&self, actor_email: &str) -> ApiResult<usize> {
         let revoked_at = Utc::now().to_rfc3339();
         let mut conn = self.conn.lock().unwrap();

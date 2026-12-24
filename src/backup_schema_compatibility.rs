@@ -69,6 +69,13 @@ pub(crate) fn columns_are_compatible(
     incoming: &[String],
     expected: &[String],
 ) -> bool {
+    // Rows are imported by column name, so the order says nothing. It differs between servers: an
+    // upgrade adds a column at the end of a table, a new database has it where the schema names it.
+    let [incoming, expected] = &[incoming, expected].map(|columns| {
+        let mut columns = columns.to_vec();
+        columns.sort_unstable();
+        columns
+    });
     incoming == expected
         || delegated_agent::agent_principal_columns_are_compatible(table, incoming, expected)
         || COMPATIBLE_OMISSIONS
@@ -119,6 +126,28 @@ mod tests {
             &expected
         ));
         assert!(!columns_are_compatible("files", &[], &expected));
+        let columns = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(columns_are_compatible(
+            "workspaces",
+            &columns(&["cover_bytes", "id"]),
+            &expected
+        ));
+        for wrong in [
+            &["id", "id"][..],
+            &["id", "cover_bytes", "id"],
+            &["id", "other"],
+        ] {
+            assert!(!columns_are_compatible(
+                "workspaces",
+                &columns(wrong),
+                &expected
+            ));
+        }
         assert!(!columns_are_compatible(
             "workspaces",
             &["id".to_string()],

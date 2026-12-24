@@ -2,8 +2,11 @@
 
 use super::super::*;
 
+/// Rename or move here what Drive renamed or moved. When either side is not as
+/// planned any more, the next pass plans from what is there then.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_local(
+    run: &mut SyncRun,
     client: &DriveHttpClient,
     token: &str,
     pair: &SyncPair,
@@ -15,7 +18,7 @@ pub(super) async fn execute_local(
     to: &Path,
     precondition: &DownloadPrecondition,
     folder: Option<&shellx_drive_desktop_core::FolderMovePrecondition>,
-) -> CoreResult<Option<ReviewItem>> {
+) -> CoreResult<()> {
     let remote_file = remote
         .iter()
         .find(|file| file.id == remote_id && !file.trashed)
@@ -25,82 +28,38 @@ pub(super) async fn execute_local(
             )
         })?;
     let is_directory = remote_file.kind == RemoteEntryKind::Folder;
-    let descendants = descendant_count(folder);
-    if is_directory != folder.is_some() {
-        return Ok(Some(review(
-            to,
-            "Drive changed the tracked item's kind before this local rename.",
-            is_directory,
-            descendants,
-        )));
-    }
-    if !local_move_matches(guard, pair, from, precondition, folder).unwrap_or(false) {
-        return Ok(Some(review(
-            to,
-            "The local source changed after Drive planned this rename.",
-            is_directory,
-            descendants,
-        )));
-    }
-    if !guard
-        .compatible_destination_is_absent(to, Some(from))
-        .unwrap_or(false)
+    let as_planned = || -> CoreResult<bool> {
+        Ok(is_directory == folder.is_some()
+            && local_move_matches(guard, pair, from, precondition, folder)?
+            && guard.compatible_destination_is_absent(to, Some(from))?)
+    };
+    if !as_planned().unwrap_or(false)
+        || !inbound_remote_matches(client, token, pair, root, remote_file, to, folder).await?
     {
-        return Ok(Some(review(
-            to,
-            "The Drive rename destination is occupied locally, including by a case-only alias.",
-            is_directory,
-            descendants,
-        )));
-    }
-    if !inbound_remote_matches(client, token, pair, root, remote_file, to, folder).await? {
-        return Ok(Some(review(
-            to,
-            "Drive changed the tracked item or folder subtree before the local rename.",
-            is_directory,
-            descendants,
-        )));
+        return Err(DesktopError::ChangedDuringSync);
     }
     require_pair_marker(guard, pair)?;
     let moved = guard.move_entry_noreplace(from, to, is_directory, || {
         require_pair_marker(guard, pair)?;
-        if !local_move_matches(guard, pair, from, precondition, folder)?
-            || !guard.compatible_destination_is_absent(to, Some(from))?
-        {
-            return Err(DesktopError::UnsafePath(
-                "local rename inputs changed before the native no-replace move".to_string(),
-            ));
+        if as_planned()? {
+            Ok(())
+        } else {
+            Err(DesktopError::ChangedDuringSync)
         }
-        Ok(())
     });
     if moved.is_err() {
-        return Ok(Some(review(
-            to,
-            "Linux could not confirm the native no-replace rename; no later action or baseline update was attempted.",
-            is_directory,
-            descendants,
-        )));
+        return Err(DesktopError::ChangedDuringSync);
     }
+    // Whatever the next request answers.
+    run.record_moved(remote);
     if !guard
         .compatible_destination_is_absent(to, Some(to))
         .unwrap_or(false)
+        || !inbound_remote_matches(client, token, pair, root, remote_file, to, folder).await?
     {
-        return Ok(Some(review(
-            to,
-            "A case-only local destination collision appeared while the rename completed; the moved bytes were retained for review.",
-            is_directory,
-            descendants,
-        )));
+        return Err(DesktopError::ChangedDuringSync);
     }
-    if !inbound_remote_matches(client, token, pair, root, remote_file, to, folder).await? {
-        return Ok(Some(review(
-            to,
-            "Drive changed while its local rename completed; the moved local bytes were retained for review.",
-            is_directory,
-            descendants,
-        )));
-    }
-    Ok(None)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -382,10 +341,6 @@ pub(in crate::application::linux::reconcile) fn moved_folder_precondition(
     }
     witness.root_path = destination.to_path_buf();
     Some(expected)
-}
-
-fn descendant_count(folder: Option<&shellx_drive_desktop_core::FolderMovePrecondition>) -> usize {
-    folder.map_or(0, |witness| witness.entries.len().saturating_sub(1))
 }
 
 fn review(path: &Path, summary: &str, is_directory: bool, descendants: usize) -> ReviewItem {

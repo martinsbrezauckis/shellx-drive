@@ -47,6 +47,40 @@ fn root_identity_revalidation_rejects_a_replaced_configured_path() {
     assert!(guard.ensure_identity("test replacement").is_err());
 }
 
+/// Linux gives the number of a deleted folder to the next new one. A folder
+/// keeps its identity when it is renamed, and never leaves it to another one.
+#[test]
+fn a_new_folder_never_gets_the_identity_of_a_deleted_one() {
+    let directory = test_fixture_directory();
+    let root = directory.path().join("Drive");
+    fs::create_dir(&root).unwrap();
+    let guard = UnixRootGuard::acquire(&root, None).unwrap();
+    let identity = |name: &str| guard.local_directory_identity(name.as_ref()).unwrap();
+    let mut same_number = 0;
+    for _ in 0..6 {
+        fs::create_dir(root.join("shared")).unwrap();
+        let shared = identity("shared");
+        fs::rename(root.join("shared"), root.join("renamed")).unwrap();
+        assert_eq!(identity("renamed"), shared);
+        // Longer than a file system needs for the next step of its clock.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        fs::remove_dir(root.join("renamed")).unwrap();
+        fs::create_dir(root.join("private")).unwrap();
+        let private = identity("private");
+        same_number += usize::from(private.file_id[..8] == shared.file_id[..8]);
+        // A file system without birth times has nothing but the number.
+        if cfg!(target_os = "macos") || shared.file_id[8..] != [0; 8] {
+            assert_ne!(private, shared);
+        }
+        fs::remove_dir(root.join("private")).unwrap();
+    }
+    println!("the number was given again {same_number} of 6 times");
+    // The root is saved and compared since 0.1.15, so it stays as it was.
+    assert_eq!(guard.identity().file_id[8..], [0; 8]);
+    assert_eq!(&identity(""), guard.identity());
+}
+
 #[test]
 fn no_replace_move_rejects_a_hardlinked_source() {
     let directory = test_fixture_directory();

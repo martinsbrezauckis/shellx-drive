@@ -253,15 +253,6 @@ impl Storage {
         attach_folder_template_items(&conn, templates)
     }
 
-    pub fn delete_folder_template(
-        &self,
-        workspace_id: &str,
-        template_id: &str,
-        actor: &str,
-    ) -> ApiResult<Receipt> {
-        self.delete_folder_template_inner(workspace_id, template_id, actor, None)
-    }
-
     pub(crate) fn delete_folder_template_authorized(
         &self,
         workspace_id: &str,

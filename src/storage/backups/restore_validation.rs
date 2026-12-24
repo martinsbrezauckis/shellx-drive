@@ -96,7 +96,11 @@ pub(super) fn validate_upload_session_reservations_in_tx(tx: &Transaction<'_>) -
     Ok(())
 }
 
+/// Reject corrupt upload sessions. Leave out the ones that were valid when the
+/// server stored them but can never finish: a refused relative path, or a
+/// replacement whose file is gone. They hold no file content.
 fn validate_upload_sessions_in_tx(tx: &Transaction<'_>) -> ApiResult<()> {
+    let mut unusable = Vec::new();
     let mut statement = tx.prepare(
         "SELECT id, workspace_id, name, total_size, received_bytes, completed, canceled,
                 file_id, created_at, updated_at, canceled_at, path, target_file_id,
@@ -142,9 +146,9 @@ fn validate_upload_sessions_in_tx(tx: &Transaction<'_>) -> ApiResult<()> {
             quota_reservation_bytes,
         ) = row?;
         crate::storage::validate_file_name(&name)?;
-        if let Some(path) = path.as_deref() {
-            crate::storage::normalize_relative_upload_path(path)?;
-        }
+        let path_refused = path
+            .as_deref()
+            .is_some_and(|path| crate::storage::normalize_relative_upload_path(path).is_err());
         if !matches!(completed, 0 | 1)
             || !matches!(canceled, 0 | 1)
             || (completed == 1 && canceled == 1)
@@ -163,6 +167,10 @@ fn validate_upload_sessions_in_tx(tx: &Transaction<'_>) -> ApiResult<()> {
             .with_timezone(&Utc);
         if updated_at < created_at {
             return Err(invalid_upload_session(&id));
+        }
+        if path_refused {
+            unusable.push(id);
+            continue;
         }
         let active = completed == 0 && canceled == 0;
         if active {
@@ -183,10 +191,19 @@ fn validate_upload_sessions_in_tx(tx: &Transaction<'_>) -> ApiResult<()> {
                     |target| target.get::<_, bool>(0),
                 )?;
                 if !target_exists {
-                    return Err(invalid_upload_session(&id));
+                    unusable.push(id);
                 }
             }
         }
+    }
+    for id in &unusable {
+        tx.execute("DELETE FROM upload_sessions WHERE id = ?1", [id])?;
+    }
+    if !unusable.is_empty() {
+        tracing::info!(
+            sessions = unusable.len(),
+            "left out upload sessions that can no longer finish"
+        );
     }
     Ok(())
 }

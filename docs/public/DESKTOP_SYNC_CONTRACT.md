@@ -304,6 +304,10 @@ Other session routes: `GET /uploads/resumable/{upload_id}` (inspect),
 `POST /uploads/resumable/{upload_id}/cancel`,
 `GET /workspaces/{workspace_id}/uploads` (list the caller's sessions; administrators can list all sessions).
 
+An account can have 8 open sessions; a further one gets `429`. When there is no
+room, a session that received nothing for 15 minutes is cancelled to make some.
+An open session is cancelled after 24 hours without a chunk in any case.
+
 ### 7.3 Update an existing file's content — simple path
 
 ```
@@ -545,8 +549,8 @@ Both `target_file_id` and `base_revision` are required together. The server
 derives workspace, parent, and name from the live target, verifies actor and
 credential authority when the session is created and again at terminal
 publication, enforces the 2 GiB resumable ceiling, and completes through the
-optimistic existing-file writer. A stale revision produces the same preserved
-conflict outcome as §7.5 rather than overwriting either copy.
+optimistic existing-file writer. A stale revision keeps both copies as in §7.5,
+but the terminal chunk returns `200` with a non-null `conflict` object, not `409`.
 
 The bundled desktop client chooses the transfer as follows:
 

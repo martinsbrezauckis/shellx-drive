@@ -60,7 +60,7 @@ pub(super) async fn retire_pending_remote_sessions(
                 )),
             },
             None => Err(DesktopError::Credential(
-                "pending remote session has no matching saved credential; credentials were kept for retry"
+                "This computer's saved sign-in is missing, so Drive could not be told to end its session."
                     .to_string(),
             )),
         };

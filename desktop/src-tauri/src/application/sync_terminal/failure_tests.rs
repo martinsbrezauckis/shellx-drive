@@ -198,3 +198,33 @@ fn root_discovery_admission_errors_leave_reconnect_ready_without_a_stale_error()
     drop(active_operation);
     assert!(runtime.coordinator.begin_run().is_ok());
 }
+
+/// Syncing means that work is left, not only that a pass runs, so it must not
+/// stop the checks that finish the work.
+#[test]
+fn scheduled_checks_go_on_while_work_is_left() {
+    let directory = tempfile::tempdir().unwrap();
+    let credentials = Arc::new(FakeCredentialStore::default());
+    let state_path = directory.path().join("state.json");
+    let (runtime, pair) = runtime(state_path, Arc::clone(&credentials), &pair().server_url);
+    assert!(!runtime.may_start_scheduled_check(), "signed out");
+    let key = Runtime::credential_key(&pair.server_url, &pair.account_email);
+    credentials.set(&key, "test-bearer").unwrap();
+
+    let mut run = runtime.coordinator.begin_run().unwrap();
+    assert!(!runtime.may_start_scheduled_check(), "a pass runs");
+    run.record_reviews(Vec::new());
+    let state = run.state().clone();
+    run.finish_state(state);
+    assert_eq!(runtime.status(), SyncStatus::Syncing);
+    assert!(runtime.may_start_scheduled_check());
+    let view = runtime.view();
+    assert!(view.status == "syncing" && !view.sync_running);
+    assert_eq!(view.sync_locations[0].sync_status, "syncing");
+
+    let mut state = runtime.coordinator.snapshot();
+    state.set_all_pairs_paused(true);
+    let mut operation = runtime.coordinator.begin_lifecycle_operation().unwrap();
+    operation.finish_state(state);
+    assert!(!runtime.may_start_scheduled_check(), "paused");
+}

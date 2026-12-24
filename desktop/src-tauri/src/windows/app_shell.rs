@@ -136,7 +136,7 @@ pub(super) fn run_from_args() -> i32 {
         return if uninstall_offboarding::verify_disconnected_and_remove_startup().is_ok() {
             0
         } else {
-            eprintln!("Open ShellX Drive, finish Disconnect and any pending recovery, then retry uninstall. Synced files and saved credentials were kept.");
+            eprintln!("Open ShellX Drive and choose Remove server for each server, then retry uninstall. Synced files and saved sign-ins were kept.");
             1
         };
     }
@@ -270,7 +270,7 @@ fn run(_instance_lease: instance_lock::DesktopInstanceLease) -> i32 {
                         let result = if state.reviews.is_empty() {
                             sync_now_impl(&startup, &runtime).await
                         } else {
-                            recheck_reviews_impl(&startup, &runtime, false).await
+                            recheck_reviews_impl(&startup, &runtime).await
                         };
                         if let Err(error) = result {
                             eprintln!(

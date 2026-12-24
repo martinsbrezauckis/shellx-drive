@@ -2,11 +2,11 @@
 
 use shellx_drive_desktop_core::{
     created_remote_response_matches, updated_remote_response_matches, DriveHttpClient,
-    ExistingFileTransfer, RemoteEntryKind, RemoteFileKind, Result as CoreResult, SyncPair,
-    SyncRoot,
+    ExistingFileTransfer, LocalEntry, RemoteEntryKind, RemoteFileKind, Result as CoreResult,
+    SyncPair, SyncRoot,
 };
 
-use super::super::staging::upload_snapshot;
+use super::super::staging::{remote_entry_for_review, upload_snapshot};
 use super::operations::ActionOutcome;
 use super::{presentation, remote};
 
@@ -67,7 +67,10 @@ pub(super) async fn new(
                 RemoteFileKind::Folder,
                 None,
             ) {
-                ActionOutcome::Continue
+                ActionOutcome::Synced(
+                    remote_entry_for_review(created)?,
+                    LocalEntry::directory(path, actual),
+                )
             } else {
                 ActionOutcome::Review(presentation::move_review(
                     path,
@@ -102,7 +105,7 @@ pub(super) async fn new(
             RemoteFileKind::File,
             local.content_hash.as_deref(),
         ) {
-            ActionOutcome::Continue
+            ActionOutcome::Synced(remote_entry_for_review(created)?, local)
         } else {
             ActionOutcome::Review(presentation::move_review(
                 path,
@@ -158,7 +161,7 @@ pub(super) async fn existing(
                 local.size_bytes,
             ) =>
         {
-            ActionOutcome::Continue
+            ActionOutcome::Synced(remote_entry_for_review(updated)?, local)
         }
         ExistingFileTransfer::Updated(_) | ExistingFileTransfer::Conflict => {
             ActionOutcome::Review(presentation::conflict_review(remote_id, path))

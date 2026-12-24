@@ -1,4 +1,4 @@
-import { deletionReviewChoices, mayRecheckReviews, mayRunSync, reviewActionLabel, reviewConfirmationCopy, } from "./ui-state.mjs";
+import { deletionReviewChoices, mayRecheckReviews, mayRunSync, reviewActionLabel, reviewConfirmationCopy, reviewGuidance, } from "./ui-state.mjs";
 import { frontendMode, routeDesktopInvoke } from "./bootstrap-state.mjs";
 import { applyLoginReply, beginWorkspaceDiscovery, driveLocationChoices, emptySetupState, failWorkspaceDiscovery, pairSelectionReady, selectLocalRoot } from "./setup-state.mjs";
 import { completeWorkspacePage, selectDiscoveredRoot } from "./setup-pages.mjs";
@@ -66,6 +66,7 @@ function normalizeView(raw) {
   const localRoot = raw.localRoot ?? raw.local_root ?? "";
   return {
     status: raw.status ?? "needs_setup",
+    syncRunning: raw.syncRunning ?? raw.sync_running ?? raw.status === "syncing",
     appVersion: raw.appVersion ?? raw.app_version ?? "",
     account: raw.account ?? raw.account_email ?? "",
     serverHost: raw.serverHost ?? raw.server_host ?? "",
@@ -93,6 +94,7 @@ function normalizeView(raw) {
     launchAtLogin: raw.launchAtLogin ?? raw.launch_at_login ?? true,
     desktopAgentEnabled: raw.desktopAgentEnabled ?? raw.desktop_agent_enabled ?? false,
     desktopAgentReady: raw.desktopAgentReady ?? raw.desktop_agent_ready ?? false,
+    desktopAgentCredentialMissing: raw.desktopAgentCredentialMissing ?? raw.desktop_agent_credential_missing ?? false,
     updateRecoveryTargetVersion: raw.updateRecoveryTargetVersion ?? raw.update_recovery_target_version ?? "",
     error: raw.error ?? raw.last_error ?? null,
   };
@@ -126,6 +128,10 @@ function applyConnectionsView(raw) {
     actionError = "This server's saved identity changed. Review its current details before continuing.";
     connectionErrors.set(next.id, actionError);
   }
+  // A failed action repeats the server's own error; both end together.
+  const endedError = next && !next.view.error ? previous?.view.error : "";
+  if (endedError && connectionErrors.get(next.id) === endedError) connectionErrors.delete(next.id);
+  if (endedError && actionError === endedError) actionError = "";
   const theme = appModel.preferences.theme;
   if (theme === "system") document.documentElement.removeAttribute("data-theme");
   else document.documentElement.dataset.theme = theme;
@@ -167,7 +173,18 @@ function disconnectRecoveryCopy(view) {
 
 function disconnectCleanupRecoveryView(view) {
   const copy = disconnectRecoveryCopy(view);
-  return `<section class="section-divider cleanup-recovery" aria-label="${escape(copy.heading)}"><h2>${escape(copy.heading)}</h2><p class="context-note" role="status">${escape(cleanupRetryState === "running" ? "Retiring only this connection. Keep this window open." : copy.idle)}</p>${view.error ? `<p class="notice error" role="alert">${escape(view.error)}</p>` : ""}${cleanupRetryError ? `<p class="notice error" role="alert">${escape(cleanupRetryError)}</p>` : ""}<div class="actions"><button class="button primary" data-action="finish-disconnect-cleanup" ${cleanupRetryState === "running" ? "disabled aria-busy=\"true\"" : ""}>${escape(copy.action)}</button></div></section>`;
+  const busy = cleanupRetryState === "running" ? "disabled aria-busy=\"true\"" : "";
+  return `<section class="section-divider cleanup-recovery" aria-label="${escape(copy.heading)}"><h2>${escape(copy.heading)}</h2><p class="context-note" role="status">${escape(cleanupRetryState === "running" ? "Retiring only this connection. Keep this window open." : copy.idle)}</p>${view.error ? `<p class="notice error" role="alert">${escape(view.error)}</p>` : ""}${cleanupRetryError ? `<p class="notice error" role="alert">${escape(cleanupRetryError)}</p>` : ""}<div class="actions"><button class="button primary" data-action="finish-disconnect-cleanup" ${busy}>${escape(copy.action)}</button></div>${view.disconnectRemoteRetirementConfirmed ? "" : leaveSessionChoice(view, busy)}</section>`;
+}
+
+// Drive could not sign this computer out, for example because its saved
+// sign-in is gone. The person may still finish, knowing what stays behind.
+function leaveSessionChoice(view, busy) {
+  if (view.desktopAgentEnabled && !view.desktopAgentCredentialMissing) return `<p class="context-note">Remote agent control is still on for this computer and has to be turned off first. Connect to Drive, unlock this computer's credential store if it is locked, then retry.</p>`;
+  const left = view.desktopAgentEnabled
+    ? "This computer lost its credential for remote agent control, so it cannot turn it off. Its session and remote agent control may then stay active in Drive until that session expires or is revoked. To end both"
+    : "This computer's session may then stay active in Drive until it expires. To end it";
+  return `<p class="context-note">You can also remove this server without signing out. ${left}, open Drive at ${escape(view.serverHost || view.serverUrl)}, go to Settings, then Signed-in browsers, and choose Revoke.</p><div class="actions"><button class="button danger" data-action="remove-without-signout" ${busy}>Remove without signing out</button></div>`;
 }
 
 function reviews(view) {
@@ -182,9 +199,9 @@ function reviews(view) {
     const descendants = item.descendantCount ?? item.descendant_count ?? 0;
     const buttons = choices.map((action) => `<button class="button" data-action="review-choice" data-review-id="${escape(item.id)}" data-review-action="${escape(action)}">${escape(reviewActionLabel(action))}</button>`).join("");
     const confirmation = pending ? `<div class="review-confirmation" role="alert"><p>${escape(reviewConfirmationCopy(item, pendingReviewConfirmation.action))}</p><div class="action-row"><button class="button danger" data-action="review-cancel">Cancel</button><button class="button primary" data-action="review-confirm">Confirm ${escape(reviewActionLabel(pendingReviewConfirmation.action))}</button></div></div>` : "";
-    const unavailable = choices.length ? "" : "<small>Use Open folder to inspect or safely rename the item, then choose Recheck review. Drive will not guess a destructive resolution.</small>";
+    const unavailable = choices.length ? "" : `<small>${escape(reviewGuidance(item))}</small>`;
     return `<article class="review">
-      <div><strong>${escape(item.relativePath ?? item.relative_path ?? "")}</strong><p>${escape(item.summary)}</p>${descendants ? `<small>${descendants} descendants affected</small>` : ""}${unavailable}${confirmation}</div>
+      <div><strong>${escape(item.relativePath ?? item.relative_path ?? "")}</strong><p>${escape(item.summary)}</p>${descendants ? `<small>${descendants} ${descendants === 1 ? "item" : "items"} in it affected. </small>` : ""}${unavailable}${confirmation}</div>
       ${choices.length && !pending ? `<div class="action-row">${buttons}</div>` : ""}
     </article>`;
   }).join("");
@@ -206,13 +223,13 @@ function detailView(connection) {
   const hasIdentity = Boolean(view.account && view.serverUrl);
   const signinRequired = view.status === "needs_reconnect" || view.credentialRecoveryPending;
   const canResumeSetup = recovering && Boolean(view.activePairId) && !blocked && !signinRequired;
-  const canSync = connection.lifecycle === "active" && !blocked && !signinRequired && (recheck || mayRunSync(view.status));
+  const canSync = connection.lifecycle === "active" && !blocked && !signinRequired && (recheck || mayRunSync(view.status, view.syncRunning));
   const syncAction = recheck ? "recheck-reviews" : "sync-now";
-  const syncLabel = recheck ? "Recheck review" : view.status === "offline" ? "Retry connection" : view.status === "syncing" ? "Syncing…" : "Sync now";
+  const syncLabel = recheck ? "Recheck review" : view.status === "offline" ? "Retry connection" : view.syncRunning ? "Syncing…" : "Sync now";
   const agentControl = pendingDesktopAgentControl === null
     ? `<button class="button small" data-action="desktop-agent-control">${view.desktopAgentEnabled ? "Disable" : "Enable"} remote agent control</button>`
     : `<div class="review-confirmation" role="alert"><p>${pendingDesktopAgentControl ? "Allow remote agent control from this paired desktop? An authenticated account owner or delegate can request sync and exact signed updates." : "Disable remote agent control for this connection?"}</p><div class="actions"><button class="button" data-action="desktop-agent-cancel">Cancel</button><button class="button" data-action="desktop-agent-confirm">Confirm</button></div></div>`;
-  return `<button class="button text back" data-action="back-to-servers">${icon("arrow")}Servers</button><div class="detail-heading"><div><h1 id="page-heading" tabindex="-1">${escape(connection.name)}</h1><p class="host">${escape(view.serverHost || view.serverUrl)} · ${escape(view.account)}</p></div>${!blocked ? `<button class="button small" data-action="edit-server">Edit server</button>` : ""}</div><section class="detail-state"><h2 id="status-title" tabindex="-1"><span class="status-label ${view.status.replaceAll("_", "-")}">${icon(view.status === "synced" ? "check" : view.status === "syncing" ? "refresh" : "alert")}${escape(copy.label)}</span></h2><p>${escape(copy.detail)}</p>${view.error && !blocked ? `<p class="notice error" data-backend-error role="alert">${escape(view.error)}</p>` : ""}${view.disconnectRequested || disconnectRequestInFlight ? `<p class="notice warning" data-disconnect-requested role="status">Stopping synchronization before removing this server. Saved credentials and device access stay in place until the active operation finishes safely.</p>` : ""}</section>${pendingRemoteRevocationNotice(view)}${blocked ? disconnectCleanupRecoveryView(view) : `<div class="actions">${signinRequired && hasIdentity ? `<button class="button primary" data-action="update-signin">Reconnect</button>` : canResumeSetup ? `<button class="button primary" data-action="resume-setup">Resume setup</button>` : view.paused && !recovering ? `<button class="button primary" data-action="pause-resume">Resume sync</button>` : `<button class="button ${view.status === "offline" ? "primary" : ""}" data-action="${syncAction}" ${canSync ? "" : "disabled"}>${syncLabel}</button>`}<button class="button" data-action="open-local-folder" ${view.localRoot ? "" : "disabled"}>Open folder</button>${hasIdentity ? `<button class="button" data-action="open-drive">Open Drive</button>` : ""}${!recovering && !signinRequired && !view.paused ? `<button class="button" data-action="pause-resume" ${view.status === "syncing" ? "disabled" : ""}>Pause sync</button>` : ""}</div><dl class="properties"><div><dt>Local folder</dt><dd>${escape(connectionFolder(connection) || "No folder paired")}</dd></div><div><dt>Sync check interval</dt><dd>${escape(intervalLabel(connection.effectiveIntervalSeconds))}${connection.intervalSeconds === null ? " · app default" : ""}</dd></div><div><dt>Saved session</dt><dd>Protected by this operating system’s credential store</dd></div><div><dt>Local disk usage (all locations)</dt><dd>${escape(formatByteSize(view.localUsageBytes))}</dd></div><div><dt>Last completed sync</dt><dd>${escape(displayTime(view.lastSuccessfulSync))}</dd></div></dl>${view.rootDiscoveryOverflow ? `<p class="notice warning" data-root-discovery-overflow role="status">Configured Drive roots continue syncing. Browse the available roots in pages to add another.</p>` : ""}${view.credentialRecoveryPending && !hasIdentity ? `<p class="notice warning" role="alert">Unlock this operating system's credential store, then close and reopen ShellX Drive to retry. Drive cannot safely identify this interrupted sign-in.</p>` : ""}${showReviews || view.status === "needs_review" ? `<section class="section-divider"><div class="activity-head"><h2 id="daily-section-title" tabindex="-1">Needs review</h2><span>${view.reviewCount} awaiting a decision</span></div>${reviews(view)}</section>` : ""}${renderSyncLocations(view, escape, syncLocationsFilter)}<div class="actions">${hasIdentity && !signinRequired && !recovering ? `<button class="button" data-action="open-add-root" ${view.status === "syncing" ? "disabled" : ""}>Add Drive root</button>` : ""}<button class="button text" data-action="view-history">View history</button></div>${renderAddRootPicker(view)}${view.activePairId && !recovering ? `<section class="section-divider"><h2>Remote agent control</h2><p class="context-note">${view.desktopAgentEnabled ? view.desktopAgentReady ? "Enabled for this connection." : "Enabled; enrollment needs attention." : "Disabled for this connection."}</p>${agentControl}</section>` : ""}<section class="section-divider management"><button class="button danger" data-action="disconnect">Remove server</button><span class="small-copy muted">Local files stay in their folders.</span></section>${removalConfirmation(connection)}`}`;
+  return `<button class="button text back" data-action="back-to-servers">${icon("arrow")}Servers</button><div class="detail-heading"><div><h1 id="page-heading" tabindex="-1">${escape(connection.name)}</h1><p class="host">${escape(view.serverHost || view.serverUrl)} · ${escape(view.account)}</p></div>${!blocked ? `<button class="button small" data-action="edit-server">Edit server</button>` : ""}</div><section class="detail-state"><h2 id="status-title" tabindex="-1"><span class="status-label ${view.status.replaceAll("_", "-")}">${icon(view.status === "synced" ? "check" : view.status === "syncing" ? "refresh" : "alert")}${escape(copy.label)}</span></h2><p>${escape(copy.detail)}</p>${view.error && !blocked ? `<p class="notice error" data-backend-error role="alert">${escape(view.error)}</p>` : ""}${view.disconnectRequested || disconnectRequestInFlight ? `<p class="notice warning" data-disconnect-requested role="status">Stopping synchronization before removing this server. Saved credentials and device access stay in place until the active operation finishes safely.</p>` : ""}</section>${pendingRemoteRevocationNotice(view)}${blocked ? disconnectCleanupRecoveryView(view) : `<div class="actions">${signinRequired && hasIdentity ? `<button class="button primary" data-action="update-signin">Reconnect</button>` : canResumeSetup ? `<button class="button primary" data-action="resume-setup">Resume setup</button>` : view.paused && !recovering ? `<button class="button primary" data-action="pause-resume">Resume sync</button>` : `<button class="button ${view.status === "offline" ? "primary" : ""}" data-action="${syncAction}" ${canSync ? "" : "disabled"}>${syncLabel}</button>`}<button class="button" data-action="open-local-folder" ${view.localRoot ? "" : "disabled"}>Open folder</button>${hasIdentity ? `<button class="button" data-action="open-drive">Open Drive</button>` : ""}${!recovering && !signinRequired && !view.paused ? `<button class="button" data-action="pause-resume" ${view.syncRunning ? "disabled" : ""}>Pause sync</button>` : ""}</div><dl class="properties"><div><dt>Local folder</dt><dd>${escape(connectionFolder(connection) || "No folder paired")}</dd></div><div><dt>Sync check interval</dt><dd>${escape(intervalLabel(connection.effectiveIntervalSeconds))}${connection.intervalSeconds === null ? " · app default" : ""}</dd></div><div><dt>Saved session</dt><dd>Protected by this operating system’s credential store</dd></div><div><dt>Local disk usage (all locations)</dt><dd>${escape(formatByteSize(view.localUsageBytes))}</dd></div><div><dt>Last completed sync</dt><dd>${escape(displayTime(view.lastSuccessfulSync))}</dd></div></dl>${view.rootDiscoveryOverflow ? `<p class="notice warning" data-root-discovery-overflow role="status">Configured Drive roots continue syncing. Browse the available roots in pages to add another.</p>` : ""}${view.credentialRecoveryPending && !hasIdentity ? `<p class="notice warning" role="alert">Unlock this operating system's credential store, then close and reopen ShellX Drive to retry. Drive cannot safely identify this interrupted sign-in.</p>` : ""}${showReviews || view.status === "needs_review" ? `<section class="section-divider"><div class="activity-head"><h2 id="daily-section-title" tabindex="-1">Needs review</h2><span>${view.reviewCount} awaiting a decision</span></div>${reviews(view)}</section>` : ""}${renderSyncLocations(view, escape, syncLocationsFilter)}<div class="actions">${hasIdentity && !signinRequired && !recovering ? `<button class="button" data-action="open-add-root" ${view.syncRunning ? "disabled" : ""}>Add Drive root</button>` : ""}<button class="button text" data-action="view-history">View history</button></div>${renderAddRootPicker(view)}${view.activePairId && !recovering ? `<section class="section-divider"><h2>Remote agent control</h2><p class="context-note">${view.desktopAgentEnabled ? view.desktopAgentReady ? "Enabled for this connection." : "Enabled; enrollment needs attention." : "Disabled for this connection."}</p>${agentControl}</section>` : ""}<section class="section-divider management"><button class="button danger" data-action="disconnect">Remove server</button><span class="small-copy muted">Local files stay in their folders.</span></section>${removalConfirmation(connection)}`}`;
 }
 
 function setupView() {
@@ -619,6 +636,7 @@ function bind(view) {
   app.querySelector("[data-action='disconnect-cancel']")?.addEventListener("click", () => { pendingDisconnectConfirmation = false; pendingFocusSelector = "[data-action='disconnect']"; render(); });
   app.querySelector("[data-action='disconnect-confirm']")?.addEventListener("click", () => { pendingDisconnectConfirmation = false; runDisconnect(view, connectionId); });
   app.querySelector("[data-action='finish-disconnect-cleanup']")?.addEventListener("click", () => finishDisconnectCleanup(view, connectionId));
+  app.querySelector("[data-action='remove-without-signout']")?.addEventListener("click", () => runDisconnect(view, connectionId, { leaveSession: true }));
   app.querySelector("[data-action='desktop-agent-control']")?.addEventListener("click", () => { pendingDesktopAgentControl = !view.desktopAgentEnabled; render(); });
   app.querySelector("[data-action='desktop-agent-cancel']")?.addEventListener("click", () => { pendingDesktopAgentControl = null; render(); });
   app.querySelector("[data-action='desktop-agent-confirm']")?.addEventListener("click", () => { const enabled = pendingDesktopAgentControl; pendingDesktopAgentControl = null; run("set_desktop_agent_control", { enabled }, "[data-action='desktop-agent-control']", connectionId); });
@@ -912,14 +930,14 @@ async function finishDisconnectCleanup(view, connectionId = selectedConnectionId
   return runDisconnect(view, connectionId);
 }
 
-async function runDisconnect(view, connectionId) {
+async function runDisconnect(view, connectionId, args = {}) {
   await foreground(async () => {
     disconnectRequestInFlight = true;
     cleanupRetryState = "running";
     cleanupRetryError = null;
     render(view);
     try {
-      await invokeConnection("remove_connection", connectionId);
+      await invokeConnection("remove_connection", connectionId, args);
       await reloadConnections({ renderResult: false });
       if (appModel.connections.some((connection) => connection.id === connectionId)) {
         cleanupRetryState = "failed";

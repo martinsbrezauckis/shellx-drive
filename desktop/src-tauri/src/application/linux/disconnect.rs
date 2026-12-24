@@ -45,12 +45,13 @@ pub(super) async fn disconnect(
     let runtime = manager
         .resolve(connection_id.as_deref())
         .map_err(present_error)?;
-    disconnect_impl(&app, &runtime).await
+    disconnect_impl(&app, &runtime, false).await
 }
 
 pub(crate) async fn disconnect_impl(
     app: &AppHandle,
     runtime: &Runtime,
+    leave_session: bool,
 ) -> Result<DesktopView, String> {
     if crate::application::desktop_agent::pending_disconnect_requires_capability_retry(runtime) {
         return crate::application::desktop_agent::retry_pending_disconnect_completion(
@@ -104,12 +105,15 @@ pub(crate) async fn disconnect_impl(
         if let Err(error) = crate::application::unix_uninstall::remote::retire_remote_credentials(
             &runtime.store,
             &mut state,
+            leave_session,
         )
         .await
         {
-            operation.finish_state(state);
-            update_tray(app, runtime);
-            return Err(present_error(error));
+            if !leave_session || !state.abandon_remote_sessions() {
+                operation.finish_state(state);
+                update_tray(app, runtime);
+                return Err(present_error(error));
+            }
         }
         let mut disconnected = state.clone();
         disconnected
@@ -225,11 +229,7 @@ pub(crate) fn complete_local_cleanup_with_slot_cleanup(
         .pending_disconnect_cleanup()
         .and_then(|cleanup| cleanup.marker.clone())
     {
-        let guard = UnixRootGuard::acquire(
-            &marker.local_root,
-            marker.marker.local_root_identity.as_ref(),
-        )?;
-        guard.remove_exact_pair_marker(&marker.marker)?;
+        UnixRootGuard::clean_disconnected_folder(&marker)?;
         save_progress(store, state, |cleanup| {
             cleanup.acknowledge_marker();
             Ok(())
@@ -273,3 +273,6 @@ fn save_progress(
 fn present_error(error: DesktopError) -> String {
     error.to_string()
 }
+
+#[cfg(test)]
+mod tests;

@@ -59,10 +59,6 @@ const RESET_ALL_SQL: &str = r#"
 "#;
 
 impl Storage {
-    pub fn reset_all(&self) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute_batch(RESET_ALL_SQL)
-    }
-
     pub(crate) fn reset_all_authorized(
         &self,
         actor: &Actor,

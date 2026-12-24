@@ -29,7 +29,7 @@ fn native_prompt_binds_the_pending_action_and_escapes_the_reviewed_path() {
             reviews: vec![ReviewItem {
                 id: "review".to_string(),
                 kind: ReviewKind::RemoteDeletion,
-                relative_path: "Reports/quarterly\nplan.txt".into(),
+                relative_path: "Reports\\Pa\u{304}rskats\\Q1's\nplan\u{202e}.txt".into(),
                 descendant_count: 0,
                 is_directory: false,
                 summary: "Drive removed this file".to_string(),
@@ -53,8 +53,12 @@ fn native_prompt_binds_the_pending_action_and_escapes_the_reviewed_path() {
     .expect("matching pending action has a native prompt");
     assert!(prompt.contains("Move this local copy to recovery"));
     assert!(prompt.contains("Drive location: \"Reports\""));
-    assert!(prompt.contains("quarterly\\nplan.txt"));
-    assert!(!prompt.contains("quarterly\nplan.txt"));
+    // The path reads as in the file manager; only the line break is escaped.
+    assert!(
+        prompt.contains("Item: \"Reports\\Pa\u{304}rskats\\Q1's\\nplan\\u{202e}.txt\"\n"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("Q1's\nplan.txt"));
     assert!(native_review_prompt(
         &runtime,
         "review",

@@ -1,6 +1,6 @@
 //! Cross-connection folder ownership checked before native admission.
 
-use shellx_drive_desktop_core::{DesktopError, Result as CoreResult};
+use shellx_drive_desktop_core::{missing_local_folder, DesktopError, Result as CoreResult};
 use std::path::{Path, PathBuf};
 
 /// Existing sync roots retain their native recorded identity and marker.
@@ -10,6 +10,9 @@ pub(crate) fn ensure_existing_folder_separate(
     candidate: &Path,
     reservations: &[(String, PathBuf)],
 ) -> CoreResult<()> {
+    if !candidate.is_dir() {
+        return Err(missing_local_folder(candidate));
+    }
     for (owner, reserved) in reservations {
         if lexical_overlap(candidate, reserved) {
             return Err(folder_conflict(owner));

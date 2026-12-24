@@ -46,7 +46,7 @@ fn incompatible_local_path_blocks_upload_until_a_later_sync() {
     assert!(pending_transfer.requires_transfer());
 
     let mut recheck = coordinator.begin_run().expect("recheck reservation");
-    assert!(clear_resolved_path_review(&mut recheck, &pending_transfer));
+    assert!(!recheck.record_recheck_plan(pending_transfer, Utc::now()));
     assert!(recheck.state().reviews.is_empty());
     assert!(recheck.state().baseline.is_empty());
     assert!(recheck.state().last_successful_sync.is_none());

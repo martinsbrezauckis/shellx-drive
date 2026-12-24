@@ -631,3 +631,61 @@ fn referenced_hash_equality_queries_use_partial_indexes() {
         );
     }
 }
+
+#[test]
+fn versions_of_one_file_are_found_without_reading_all_versions() {
+    let data = tempfile::tempdir().unwrap();
+    let storage = Storage::open(data.path().join("drive.db")).unwrap();
+    storage.migrate().unwrap();
+    let conn = storage.conn.lock().unwrap();
+    // The version-limit trigger counts them on every save and restored row.
+    let plan: String = conn
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT COUNT(*) FROM file_revisions WHERE file_id = 'file'",
+            [],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(plan.starts_with("SEARCH file_revisions"), "{plan}");
+}
+
+#[test]
+fn content_dropped_again_during_a_cleanup_stays_queued() {
+    let data = tempfile::tempdir().unwrap();
+    let storage = Storage::open(data.path().join("drive.db")).unwrap();
+    storage.migrate().unwrap();
+    let save = |revision: i64, content_hash: &str| {
+        let conn = storage.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO file_revisions
+                (id, file_id, revision, content_hash, content_bytes, created_at, pinned)
+             VALUES (?1, 'file', ?2, ?3, 1, '2026-01-01T00:00:00+00:00', 0)",
+            rusqlite::params![format!("version-{revision}"), revision, content_hash],
+        )
+        .unwrap();
+    };
+    storage
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch("PRAGMA foreign_keys = OFF")
+        .unwrap();
+    let limit = i64::try_from(super::MAX_FILE_REVISIONS).unwrap();
+    for revision in 1..=limit {
+        save(revision, if revision <= 2 { "reused" } else { "current" });
+    }
+    let queued = || {
+        let queue = storage.dropped_version_content().unwrap();
+        queue.into_iter().map(|(_, hash)| hash).collect::<Vec<_>>()
+    };
+
+    save(limit + 1, "current");
+    let seen_by_cleanup = storage.dropped_version_content().unwrap();
+    // The clean-up keeps "reused": version 2 still has it. Now that goes too.
+    save(limit + 2, "current");
+    assert_eq!(queued(), ["reused"]);
+    storage
+        .forget_dropped_version_content(seen_by_cleanup.last().unwrap().0)
+        .unwrap();
+    assert_eq!(queued(), ["reused"], "the next clean-up must see it again");
+}

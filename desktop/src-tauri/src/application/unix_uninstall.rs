@@ -30,7 +30,7 @@ pub(crate) fn run_uninstall_cleanup_with_lease() -> i32 {
         Ok(()) => 0,
         Err(_) => {
             eprintln!(
-                "Open ShellX Drive, finish Disconnect and any pending recovery, then retry uninstall. Synced files and saved credentials were kept."
+                "Open ShellX Drive and choose Remove server for each server, then retry uninstall. Synced files and saved sign-ins were kept."
             );
             1
         }

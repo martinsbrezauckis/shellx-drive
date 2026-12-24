@@ -139,6 +139,7 @@ fn captured_connection_view_keeps_folder_history_and_status_from_one_coordinator
 
     let (view, folder) = project_connection_snapshot(&runtime, captured);
     assert_eq!(view.status, "syncing");
+    assert!(view.sync_running);
     assert_eq!(folder.as_deref(), Some(old_base.to_str().unwrap()));
     assert_eq!(view.local_root, old_root.local_root.display().to_string());
     assert_eq!(view.active_pair_id, Some(sync_pair_id(&old_root)));

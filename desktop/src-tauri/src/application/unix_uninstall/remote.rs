@@ -13,17 +13,22 @@ use shellx_drive_desktop_core::{
 
 #[cfg(target_os = "linux")]
 use shellx_drive_desktop_core::{
-    LinuxCredentialStore as CanonicalStore, PendingLinuxCredentialStore as PendingStore,
+    LinuxCredentialStore as CanonicalStore, LinuxDesktopAgentCredentialStore as DeviceStore,
+    PendingLinuxCredentialStore as PendingStore,
 };
 #[cfg(target_os = "macos")]
 use shellx_drive_desktop_core::{
-    MacOsCredentialStore as CanonicalStore, PendingMacOsCredentialStore as PendingStore,
+    MacOsCredentialStore as CanonicalStore, MacOsDesktopAgentCredentialStore as DeviceStore,
+    PendingMacOsCredentialStore as PendingStore,
 };
 
+use crate::application::desktop_agent::turn_off_for_pending_disconnect;
 use crate::session_identity::{
     canonical_credential_identity, pending_credential_slot, SessionIdentity,
 };
 
+#[cfg(all(test, target_os = "linux"))]
+mod ended_session_tests;
 #[cfg(test)]
 mod identity_tests;
 mod retirement;
@@ -35,6 +40,7 @@ use retirement::retire_stored_sessions;
 pub(crate) async fn retire_remote_credentials(
     store: &StateStore,
     state: &mut DesktopState,
+    leave_session: bool,
 ) -> CoreResult<()> {
     if state
         .pending_disconnect_cleanup()
@@ -43,19 +49,7 @@ pub(crate) async fn retire_remote_credentials(
         return Ok(());
     }
     let stored = load_stored_credentials(state)?;
-    if stored.is_empty()
-        && (state.pair.is_some()
-            || state.active_remote_session.is_some()
-            || state.pending_candidate_session.is_some()
-            || !state.pending_remote_revocations.is_empty())
-    {
-        return Err(DesktopError::Credential(
-            "a saved Drive session has no retrievable credential; credentials were kept for retry"
-                .to_string(),
-        ));
-    }
-
-    revoke_desktop_agent_device(store, state, &stored).await?;
+    revoke_desktop_agent_device(store, state, &stored, leave_session).await?;
     retire_stored_sessions(
         store,
         state,
@@ -83,43 +77,27 @@ async fn revoke_desktop_agent_device(
     store: &StateStore,
     state: &mut DesktopState,
     stored: &[StoredCredential],
+    leave_session: bool,
 ) -> CoreResult<()> {
     if !state.desktop_agent_control.enabled {
         return Ok(());
     }
-    let device_id = state
-        .desktop_agent_control
-        .device_id
-        .as_deref()
-        .ok_or_else(|| {
-            DesktopError::InvalidState("desktop-agent enrollment has no device ID".to_string())
-        })?;
-    let pair = state.pair.as_ref().ok_or_else(|| {
-        DesktopError::InvalidState(
-            "desktop-agent enrollment has no paired owner identity for remote retirement"
-                .to_string(),
-        )
-    })?;
-    let owner = stored
-        .iter()
-        .find(|credential| {
+    let owner = state.pair.as_ref().and_then(|pair| {
+        stored.iter().find(|credential| {
             credential.identity.server_url == pair.server_url.trim_end_matches('/')
                 && credential
                     .identity
                     .email
                     .eq_ignore_ascii_case(pair.account_email.trim())
         })
-        .ok_or_else(|| {
-            DesktopError::Credential(
-                "desktop-agent retirement has no same-owner Drive bearer; credentials were kept"
-                    .to_string(),
-            )
-        })?;
-    DriveHttpClient::new(&owner.identity.server_url)?
-        .revoke_desktop_agent_device(device_id, &owner.token)
-        .await?;
-    state.clear_desktop_agent_disconnect_retirement_block()?;
-    state.retire_desktop_agent_control();
+    });
+    turn_off_for_pending_disconnect(
+        state,
+        owner.map(|owner| owner.token.as_str()),
+        &DeviceStore,
+        leave_session,
+    )
+    .await?;
     store.save(state)
 }
 

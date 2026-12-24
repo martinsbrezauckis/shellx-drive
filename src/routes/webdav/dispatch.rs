@@ -3,7 +3,7 @@
 use axum::{
     body::{to_bytes, Body},
     extract::{Path, Request, State},
-    http::{header, StatusCode},
+    http::{header, Method, StatusCode},
     response::{IntoResponse, Response},
 };
 
@@ -83,7 +83,9 @@ async fn handle_dav_request(
         }
         "OPTIONS" => options_response(),
         "PROPFIND" => propfind::propfind(state, headers, workspace_id, path).await,
-        "GET" => operations::get_file(state, headers, workspace_id, path).await,
+        "GET" | "HEAD" => {
+            operations::get_file(state, headers, workspace_id, path, method == Method::HEAD).await
+        }
         "MKCOL" => operations::mkcol(state, headers, workspace_id, path).await,
         "DELETE" => operations::delete_path(state, headers, workspace_id, path).await,
         "MOVE" => operations::move_path(state, headers, workspace_id, path).await,
@@ -99,7 +101,7 @@ fn options_response() -> ApiResult<Response> {
         .header("DAV", "1, 2")
         .header(
             header::ALLOW,
-            "OPTIONS, PROPFIND, GET, PUT, MKCOL, DELETE, MOVE, COPY, LOCK, UNLOCK",
+            "OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE, MOVE, COPY, LOCK, UNLOCK",
         )
         .body(Body::empty())
         .unwrap())

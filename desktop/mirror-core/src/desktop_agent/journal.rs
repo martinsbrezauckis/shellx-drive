@@ -179,10 +179,6 @@ impl DesktopAgentControlState {
         })
     }
 
-    pub fn mark_relaunch_pending(&mut self, command_id: &str, now: DateTime<Utc>) -> Result<u64> {
-        self.begin_relaunch_pending(command_id, now)
-    }
-
     /// Reserve the exact re-launch progress request before the updater asks
     /// the OS to restart. A response loss retains this same sequence and phase
     /// for an idempotent retry; no later terminal can skip it.

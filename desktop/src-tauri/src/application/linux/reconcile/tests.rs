@@ -3,7 +3,7 @@
 use super::*;
 
 use chrono::{Duration, Utc};
-use shellx_drive_desktop_core::{SyncRootKind, SyncRootRole};
+use shellx_drive_desktop_core::{DesktopState, MirrorCoordinator, SyncRootKind, SyncRootRole};
 use std::{io::Read, os::unix::fs::MetadataExt};
 
 fn root(role: SyncRootRole, expires_at: Option<chrono::DateTime<Utc>>) -> SyncRoot {
@@ -151,4 +151,77 @@ fn upload_snapshot_keeps_validated_bytes_after_an_in_place_source_edit() {
     assert!(!stale_batch.exists());
     drop(snapshot.file);
     snapshot.area.remove_batch(&snapshot.batch).unwrap();
+}
+
+/// “k” was renamed here after the plan was made. The pass ends there, and makes
+/// no second folder under the old name.
+#[tokio::test]
+async fn nothing_goes_into_a_folder_that_was_renamed_meanwhile() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    std::fs::create_dir(root.join("k-here-name")).unwrap();
+    let pair = SyncPair {
+        server_url: "https://drive.example.test".to_string(),
+        account_email: "owner@example.test".to_string(),
+        workspace_id: "workspace".to_string(),
+        workspace_name: "Workspace".to_string(),
+        remote_root_id: None,
+        remote_root_name: None,
+        local_root: root.clone(),
+        local_root_identity: None,
+    };
+    let row = |id: &str, kind, parent: Option<&str>, name: &str| RemoteEntry {
+        id: id.to_string(),
+        parent_id: parent.map(str::to_string),
+        name: name.to_string(),
+        kind,
+        revision: 1,
+        content_hash: Some("hash".to_string()),
+        size_bytes: Some(4),
+        trashed: false,
+    };
+    let remote = [
+        row("k", RemoteEntryKind::Folder, None, "k"),
+        row("sub", RemoteEntryKind::Folder, Some("k"), "sub"),
+        row("file", RemoteEntryKind::File, Some("k"), "k3.bin"),
+    ];
+    let folder = SyncAction::EnsureLocalDirectory {
+        remote_id: "sub".to_string(),
+        relative_path: "k/sub".into(),
+    };
+    let file = SyncAction::Download {
+        remote_id: "file".to_string(),
+        relative_path: "k/k3.bin".into(),
+        revision: 1,
+        precondition: DownloadPrecondition::Absent,
+    };
+    let coordinator = MirrorCoordinator::new(DesktopState {
+        pair: Some(pair.clone()),
+        ..DesktopState::default()
+    });
+    // Nothing listens there: both steps end before the first request.
+    let client = DriveHttpClient::new("https://127.0.0.1:9").unwrap();
+    let guard = UnixRootGuard::acquire(&root, None).unwrap();
+    let sync_root = self::root(SyncRootRole::Owner, None);
+    for action in [folder, file] {
+        let mut run = coordinator.begin_run().unwrap();
+        let error = execute_actions(
+            &mut run,
+            &client,
+            "",
+            &pair,
+            &guard,
+            &sync_root,
+            &remote,
+            &[action],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            run.record_refused_item(&error, &remote, Utc::now()),
+            "{error}"
+        );
+        assert_eq!(run.state().last_error, None);
+        assert!(!root.join("k").exists());
+    }
 }

@@ -157,7 +157,8 @@ fn partial_logout_or_final_save_failure_retries_without_reauthorizing_old_sessio
         // A crash after confirmation must skip all native credential reads and
         // network work. There is intentionally no remaining session locator.
         let mut confirmed = store.load().unwrap();
-        tauri::async_runtime::block_on(retire_remote_credentials(&store, &mut confirmed)).unwrap();
+        tauri::async_runtime::block_on(retire_remote_credentials(&store, &mut confirmed, false))
+            .unwrap();
         assert_eq!(confirmed, restored);
         assert!(canonical.get(&canonical_key).unwrap().is_some());
         assert!(pending.get(&pending_key).unwrap().is_some());

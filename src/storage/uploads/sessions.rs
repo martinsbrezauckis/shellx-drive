@@ -126,28 +126,6 @@ impl Storage {
         Ok(session)
     }
 
-    /// Create a session that can replace exactly one live regular file. The
-    /// target row is read inside the admission transaction and supplies every
-    /// identity field persisted on the session; caller-supplied workspace,
-    /// parent, and name never participate in replacement routing.
-    pub fn create_replacement_upload_session(
-        &self,
-        target_file_id: &str,
-        base_revision: i64,
-        actor_email: &str,
-        total_size: i64,
-        policy: UploadAdmissionPolicy,
-    ) -> ApiResult<UploadSession> {
-        self.create_replacement_upload_session_inner(
-            target_file_id,
-            base_revision,
-            actor_email,
-            total_size,
-            policy,
-            None,
-        )
-    }
-
     pub(crate) fn create_replacement_upload_session_authorized(
         &self,
         target_file_id: &str,

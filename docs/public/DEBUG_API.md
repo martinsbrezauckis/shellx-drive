@@ -88,7 +88,7 @@ POST /debug/twin/run
 | Method | Route | Purpose |
 | --- | --- | --- |
 | GET | `/debug/state` | Return service name, redacted data-directory posture, and whether e2e mode is enabled. |
-| GET | `/debug/receipts` | Return mutation receipts in insertion order using opaque receipt, actor, and target references. |
+| GET | `/debug/receipts` | Return the newest 1,000 mutation receipts, newest first, using opaque receipt, actor, and target references. |
 | GET | `/debug/activity` | Return a bounded page of activity rows for audit-trail inspection. |
 | GET | `/debug/agent-access` | Return a bounded agent-principal, current-token, and grant-health page. Principal, token, and actor ids are stable opaque references; names, paths, token values, and token hashes are omitted. Active-grant counts recheck current creator authority. |
 | GET | `/debug/app-tokens` | Return a bounded page of app-token metadata without token values or hashes. |

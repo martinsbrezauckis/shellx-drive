@@ -16,7 +16,10 @@ use crate::{
     },
 };
 
-use super::{row_to_upload_session, TERMINAL_UPLOAD_RETENTION_PER_WORKSPACE};
+use super::{
+    admission::enforce_upload_admission, row_to_upload_session, UploadAdmissionPolicy,
+    TERMINAL_UPLOAD_RETENTION_PER_WORKSPACE,
+};
 const UPLOAD_HISTORY_PAGE_LIMIT: i64 = 500;
 
 impl Storage {
@@ -183,6 +186,74 @@ impl Storage {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         authorization::ensure_admin_authorized(&tx, actor, source_credential)?;
+        let session = reap_stale_upload_session_in_tx(&tx, upload_id, &cutoff, &now)?;
+        tx.commit()?;
+        Ok(session)
+    }
+
+    /// The idle uploads of this account that have to end before a new one of this
+    /// size is admitted, longest idle first; none if that would not be enough.
+    /// A token for some workspaces ends nothing in another one.
+    pub(crate) fn idle_uploads_in_the_way(
+        &self,
+        workspace_id: &str,
+        declared_size: i64,
+        idle_seconds: i64,
+        policy: UploadAdmissionPolicy,
+        actor: &Actor,
+    ) -> ApiResult<Vec<String>> {
+        let cutoff = checked_stale_upload_cutoff(idle_seconds)?;
+        let mut conn = self.conn.lock().unwrap();
+        // Only tries it out: this transaction is never committed.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let idle = tx
+            .prepare(
+                "SELECT id, workspace_id FROM upload_sessions
+                 WHERE actor_email = ?1 AND completed = 0 AND canceled = 0
+                   AND julianday(updated_at) <= julianday(?2)
+                 ORDER BY workspace_id != ?3, julianday(updated_at), id",
+            )?
+            .query_map(params![&actor.email, cutoff, workspace_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let size = declared_size;
+        let admitted = || {
+            enforce_upload_admission(&tx, workspace_id, &actor.email, size, size.max(1), policy)
+                .is_ok()
+        };
+        let mut ending = Vec::new();
+        for (id, of_workspace) in idle {
+            let allowed = actor.allowed_workspace_ids.as_ref();
+            if allowed.is_some_and(|allowed| !allowed.contains(&of_workspace)) {
+                continue;
+            }
+            if admitted() {
+                return Ok(ending);
+            }
+            tx.execute(
+                "UPDATE upload_sessions SET canceled = 1 WHERE id = ?1",
+                params![&id],
+            )?;
+            ending.push(id);
+        }
+        Ok(if admitted() { ending } else { Vec::new() })
+    }
+
+    /// End one of these uploads, if it is still idle and the credential still
+    /// works. The caller holds the matching staging-file lock.
+    pub(crate) fn reap_idle_upload_in_the_way(
+        &self,
+        upload_id: &str,
+        idle_seconds: i64,
+        actor: &Actor,
+        source_credential: &DriveCredential,
+    ) -> ApiResult<Option<UploadSession>> {
+        let cutoff = checked_stale_upload_cutoff(idle_seconds)?;
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        authorization::ensure_source_credential_active(&tx, actor, source_credential)?;
         let session = reap_stale_upload_session_in_tx(&tx, upload_id, &cutoff, &now)?;
         tx.commit()?;
         Ok(session)

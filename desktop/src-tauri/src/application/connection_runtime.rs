@@ -2,6 +2,8 @@
 
 use std::time::{Duration, Instant};
 
+use shellx_drive_desktop_core::SyncStatus;
+
 use super::{CoreResult, DesktopError, Runtime, SessionIdentity};
 
 impl Runtime {
@@ -26,6 +28,18 @@ impl Runtime {
             .lock()
             .expect("sync check deadline lock")
             .map_or(interval, |last| interval.saturating_sub(last.elapsed()))
+    }
+
+    /// The status is Syncing between two passes as well while work is left, so
+    /// only a pass that runs right now keeps the next check waiting.
+    pub(crate) fn may_start_scheduled_check(&self) -> bool {
+        let now = self.coordinator.view_snapshot();
+        let status = self.status_for_view_snapshot(&now);
+        !now.active_run
+            && !matches!(
+                status,
+                SyncStatus::NeedsSetup | SyncStatus::NeedsReconnect | SyncStatus::Paused
+            )
     }
 
     pub(crate) fn set_owned_session_identity(&self, identity: SessionIdentity) {

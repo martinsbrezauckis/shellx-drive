@@ -12,7 +12,8 @@ use shellx_drive_desktop_core::{
 };
 
 use super::{
-    device_number, directory_identity, ensure_identity, mkdir_at, open_directory_at, UnixRootGuard,
+    destination_parent, device_number, directory_identity, ensure_identity, mkdir_at,
+    open_directory_at, UnixRootGuard,
 };
 
 #[cfg(target_os = "linux")]
@@ -27,6 +28,15 @@ unsafe fn errno_slot() -> *mut libc::c_int {
 
 pub(crate) fn ensure_directory(guard: &UnixRootGuard, relative: &Path) -> CoreResult<()> {
     open_or_create_directory(guard, relative, false).map(|_| ())
+}
+
+/// Make one folder in its parent, which a plan has made before. A parent that
+/// is gone was renamed or moved meanwhile, and is not made again under its old
+/// name.
+pub(crate) fn create_directory(guard: &UnixRootGuard, relative: &Path) -> CoreResult<()> {
+    ensure_identity(guard, "directory creation")?;
+    let (parent, name) = destination_parent(guard, relative)?;
+    mkdir_at(&parent, &name)
 }
 
 fn open_or_create_directory(

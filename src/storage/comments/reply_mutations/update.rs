@@ -21,15 +21,6 @@ use super::super::{
 };
 
 impl Storage {
-    pub fn update_comment_reply(
-        &self,
-        reply_id: &str,
-        actor_email: &str,
-        body: &str,
-    ) -> ApiResult<(CommentReply, Receipt)> {
-        self.update_comment_reply_inner(reply_id, actor_email, body, None)
-    }
-
     pub(crate) fn update_comment_reply_authorized(
         &self,
         reply_id: &str,

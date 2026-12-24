@@ -214,17 +214,22 @@ fn inspect_local_tree_with_limits_and_budget(
             return Err(error);
         }
         let relative_path = relative_path(root, entry.path())?;
-        if relative_path == Path::new(crate::paths::PAIR_MARKER_FILE) {
-            continue;
-        }
-        if let Err(issue) = validate_windows_compatible_relative(&relative_path) {
-            inspection.issues.push(LocalPathIssue {
-                path: relative_path,
-                reason: issue.reason,
-            });
-            continue;
+        // An unsynced item is never listed, but a link among them still has to
+        // be reported: every later check of the whole folder refuses it.
+        let unsynced = crate::paths::is_unsynced_path(&relative_path);
+        if !unsynced {
+            if let Err(issue) = validate_windows_compatible_relative(&relative_path) {
+                inspection.issues.push(LocalPathIssue {
+                    path: relative_path,
+                    reason: issue.reason,
+                });
+                continue;
+            }
         }
         let metadata = fs::symlink_metadata(entry.path())?;
+        if unsynced && !metadata.is_file() {
+            continue;
+        }
         if metadata.is_dir() {
             inspection.entries.push(LocalEntry {
                 relative_path,
@@ -245,6 +250,9 @@ fn inspect_local_tree_with_limits_and_budget(
                     continue;
                 }
                 return Err(error);
+            }
+            if unsynced {
+                continue;
             }
             let opened = file.metadata()?;
             if !opened.is_file() || opened.len() > limits.max_file_bytes {
@@ -432,6 +440,41 @@ mod tests {
         assert_eq!(inspection.issues.len(), 1);
         assert_eq!(inspection.issues[0].path, PathBuf::from("inside.txt"));
         assert!(inspection.issues[0].reason.contains("hard link"));
+    }
+
+    /// At any moment of the scan. A sync takes this error for a change. Windows
+    /// refuses the rename itself while something in the folder is open.
+    #[test]
+    fn a_folder_renamed_during_the_scan_is_not_found_and_nothing_else() {
+        let mut not_found = 0;
+        for moment in 1.. {
+            let root = tempdir().unwrap();
+            let folder = root.path().join("k");
+            for sub in ["1", "2", "3"] {
+                std::fs::create_dir_all(folder.join(sub)).unwrap();
+                std::fs::write(folder.join(sub).join("file"), sub).unwrap();
+            }
+            let mut checks = 0;
+            let result = inspect_local_tree_with_cancellation(root.path(), || {
+                checks += 1;
+                if checks == moment {
+                    let renamed = std::fs::rename(&folder, root.path().join("mine"));
+                    assert!(renamed.is_ok() || cfg!(windows));
+                }
+                Ok(())
+            });
+            match result {
+                Ok(_) => {}
+                Err(DesktopError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    not_found += 1
+                }
+                Err(error) => panic!("{moment}: {error}"),
+            }
+            if checks < moment {
+                break;
+            }
+        }
+        assert!(not_found > 0 || cfg!(windows));
     }
 
     #[test]

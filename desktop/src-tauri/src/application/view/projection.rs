@@ -48,24 +48,31 @@ impl Runtime {
             .pairs()
             .map(|pair| {
                 let id = sync_pair_id(pair);
-                let (review_count, error) = if active_pair_id.as_deref() == Some(id.as_str()) {
-                    (state.reviews.len(), state.last_error.clone())
+                let selected = active_pair_id.as_deref() == Some(id.as_str());
+                let (review_count, error, completed) = if selected {
+                    let completed = state.last_successful_sync.is_some() && !state.work_left;
+                    (state.reviews.len(), state.last_error.clone(), completed)
                 } else {
                     state
                         .inactive_pairs
                         .iter()
                         .find(|profile| sync_pair_id(&profile.pair) == id)
-                        .map(|profile| (profile.reviews.len(), profile.last_error.clone()))
+                        .map(|other| {
+                            let completed =
+                                other.last_successful_sync.is_some() && !other.work_left;
+                            (other.reviews.len(), other.last_error.clone(), completed)
+                        })
                         .unwrap_or_default()
                 };
                 let sync_status = sync_location_status(
                     review_count,
                     error.as_deref(),
                     state.paused,
-                    active_pair_id.as_deref() == Some(id.as_str()),
+                    completed,
+                    selected,
                 );
                 SyncLocationView {
-                    active: active_pair_id.as_deref() == Some(id.as_str()),
+                    active: selected,
                     id,
                     drive_location: pair_location_label(pair),
                     local_root: pair.local_root.display().to_string(),
@@ -91,6 +98,7 @@ impl Runtime {
             };
         DesktopView {
             status,
+            sync_running: snapshot.active_run,
             credential_recovery_pending,
             app_version: env!("CARGO_PKG_VERSION"),
             update_recovery_target_version,
@@ -125,6 +133,11 @@ impl Runtime {
                 && state.desktop_agent_control.device_id.is_some()
                 && !state.has_pending_disconnect_cleanup()
                 && !self.candidate_recovery_pending(),
+            desktop_agent_credential_missing: state.has_pending_disconnect_cleanup()
+                && crate::application::desktop_agent::device_credential_is_lost(
+                    &state,
+                    self.platform.desktop_agent_credentials(),
+                ),
             error: state.aggregate_error(),
             reviews: state.reviews,
             activity: state.activity,

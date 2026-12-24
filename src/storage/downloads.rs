@@ -8,39 +8,6 @@ use crate::{
 use super::{Storage, MAX_FILE_TREE_DEPTH};
 
 impl Storage {
-    pub fn folder_zip_entries(&self, folder_id: &str) -> ApiResult<Vec<(String, String)>> {
-        let folder = self
-            .get_file_unaggregated(folder_id)?
-            .ok_or(ApiError::NotFound)?;
-        if !matches!(folder.kind, FileKind::Folder) {
-            return Err(ApiError::Validation("file must be a folder".to_string()));
-        }
-        let all = self
-            .descendants_inclusive(folder_id)?
-            .into_iter()
-            .filter(|file| !file.trashed)
-            .collect::<Vec<_>>();
-        let mut paths = crate::path_projection::project_file_paths(
-            &all,
-            None,
-            crate::path_projection::MAX_FILE_TREE_PROJECTED_PATH_BYTES,
-            "folder archive",
-        )?;
-        let mut entries = all
-            .into_iter()
-            .filter(|file| matches!(file.kind, FileKind::File))
-            .filter_map(|file| file.content_hash.clone().map(|hash| (file, hash)))
-            .map(|(file, hash)| {
-                let path = paths.remove(&file.id).ok_or_else(|| {
-                    ApiError::Validation("folder archive path projection is incomplete".to_string())
-                })?;
-                Ok((path, hash))
-            })
-            .collect::<ApiResult<Vec<_>>>()?;
-        entries.sort_by(|left, right| left.0.cmp(&right.0));
-        Ok(entries)
-    }
-
     /// Resolve same-level authenticated selections into archive-relative nodes.
     /// Folder selections expand recursively; file selections remain single
     /// entries. Requiring one workspace and parent matches the Drive browser's

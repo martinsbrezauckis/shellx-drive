@@ -26,13 +26,14 @@ pub(super) use credentials::{
 mod credential_tests;
 mod dispatcher;
 mod poller;
+mod retirement;
 #[cfg(test)]
 #[path = "desktop_agent/tests.rs"]
 mod tests;
 
-pub(crate) use poller::{
-    freeze_for_pending_disconnect, resume_agent_disconnect_completion,
-    revoke_for_pending_disconnect, start_polling, stop_polling,
+pub(crate) use poller::{resume_agent_disconnect_completion, start_polling, stop_polling};
+pub(crate) use retirement::{
+    device_credential_is_lost, freeze_for_pending_disconnect, turn_off_for_pending_disconnect,
 };
 
 fn update_agent_state<T>(

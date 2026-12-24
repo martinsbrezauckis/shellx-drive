@@ -2,6 +2,13 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
+/**
+ * The text that the installed app shows beside "Download and install". An AppImage cannot refuse its own replacement
+ * (0.1.15 does not look at the system first), so the minimum system has to be said here, before the person agrees.
+ */
+export const updateNotes = (version) =>
+  `ShellX Drive Desktop ${version}. Linux only: it needs Ubuntu 24.04, Debian 13 or newer. On an older system do not install it; keep the version you have.`;
+
 export const PLATFORM_SPECS = Object.freeze({
   "windows-x86_64": { target: "x86_64-pc-windows-msvc", identity: "authenticode" },
   "darwin-aarch64": { target: "aarch64-apple-darwin", identity: "developer-id-notarized" },
@@ -256,7 +263,7 @@ export function generateManifest(arguments_) {
     url: `https://github.com/${repository}/releases/download/${tag}/${encodeURIComponent(candidate.artifact)}`,
   }]));
   const platforms = Object.fromEntries(wanted.map((platform) => [platform, byPlatform[platform]]));
-  writeFileSync(output, `${JSON.stringify({ version: expected.version, notes: `ShellX Drive Desktop ${expected.version}`, pub_date: pubDate, platforms }, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  writeFileSync(output, `${JSON.stringify({ version: expected.version, notes: updateNotes(expected.version), pub_date: pubDate, platforms }, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
 }
 
 if (process.argv[1]?.startsWith("/dev/fd/")) {

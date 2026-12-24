@@ -106,43 +106,6 @@ impl WindowsCredentialStore {
         entry_for_service(WINDOWS_CREDENTIAL_SERVICE, account_key)
     }
 
-    /// Removes every generic Credential Manager record that this app's
-    /// `keyring` service can have created for the current Windows user.
-    ///
-    /// The Windows-native keyring backend stores `Entry::new(service, user)`
-    /// at the exact target name `{user}.{service}` and also stores `user` in
-    /// the credential metadata. We require both values to agree before a
-    /// delete, never inspect `CredentialBlob`, and re-enumerate afterwards.
-    /// A malformed record claiming our suffix causes an error rather than a
-    /// broad deletion, so the NSIS hook can leave the installed cleanup mode
-    /// available for a safe retry.
-    pub fn delete_all_service_credentials() -> Result<()> {
-        delete_all_service_credentials_for(WINDOWS_CREDENTIAL_SERVICE)
-    }
-
-    /// Removes exact service records other than the newly published session.
-    /// The retained key is still exact service metadata, not a prefix or a
-    /// caller-controlled deletion pattern.
-    pub fn delete_service_credentials_except(account_key: &str) -> Result<()> {
-        let targets = enumerate_service_credential_targets(WINDOWS_CREDENTIAL_SERVICE)?;
-        for target in targets
-            .iter()
-            .filter(|target| target.account_key != account_key)
-        {
-            delete_service_credential(&target.target_name)?;
-        }
-
-        if enumerate_service_credential_targets(WINDOWS_CREDENTIAL_SERVICE)?
-            .iter()
-            .any(|target| target.account_key != account_key)
-        {
-            return Err(credential_cleanup_error(
-                "credential removal was not complete",
-            ));
-        }
-        Ok(())
-    }
-
     /// Enumerates only the non-secret account keys attached to this app's exact
     /// fixed-service records. Callers may use those keys with [`CredentialStore`]
     /// to retire superseded sessions without reading arbitrary Credential
@@ -163,10 +126,6 @@ impl PendingWindowsCredentialStore {
     pub fn service_account_keys() -> Result<Vec<String>> {
         service_account_keys_for(WINDOWS_PENDING_CREDENTIAL_SERVICE)
     }
-
-    pub fn delete_all_service_credentials() -> Result<()> {
-        delete_all_service_credentials_for(WINDOWS_PENDING_CREDENTIAL_SERVICE)
-    }
 }
 
 #[cfg(target_os = "windows")]
@@ -184,20 +143,6 @@ fn service_account_keys_for(service: &str) -> Result<Vec<String>> {
     keys.sort();
     keys.dedup();
     Ok(keys)
-}
-
-#[cfg(target_os = "windows")]
-fn delete_all_service_credentials_for(service: &str) -> Result<()> {
-    let targets = enumerate_service_credential_targets(service)?;
-    for target in targets {
-        delete_service_credential(&target.target_name)?;
-    }
-    if !enumerate_service_credential_targets(service)?.is_empty() {
-        return Err(credential_cleanup_error(
-            "credential removal was not complete",
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(target_os = "windows")]

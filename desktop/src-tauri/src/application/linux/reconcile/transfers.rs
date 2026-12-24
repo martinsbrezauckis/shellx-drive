@@ -112,12 +112,7 @@ pub(crate) async fn download_file(
     let recovery_bytes = replacement_recovery_bytes(precondition);
     let mut space = DownloadSpaceBudget::new(size, recovery_bytes);
     space.check_path(&pair.local_root)?;
-    if let Some(parent) = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        guard.ensure_directory(parent)?;
-    }
+    guard.require_parent(destination)?;
     let area = initialize_owned_staging_root(
         &pair.local_root,
         &download_staging_root(&pair.local_root)?,
@@ -138,15 +133,11 @@ pub(crate) async fn download_file(
         let hash =
             shellx_drive_desktop_core::hash_reader_bounded(fs::File::open(&staged)?, size)?.0;
         if hash != expected_hash {
-            return Err(DesktopError::InvalidState(
-                "Drive download hash did not match its manifest".to_string(),
-            ));
+            return Err(DesktopError::ChangedDuringSync);
         }
         area.validate_for_publication(&batch)?;
-        if !fresh_remote_file_matches(client, token, pair, sync_root, remote, source_path).await? {
-            return Ok(ReplacingPublication::NeedsReview {
-                recovery_leaf: None,
-            });
+        if !download_is_still_current(client, token, pair, sync_root, remote, source_path).await? {
+            return Err(DesktopError::ChangedDuringSync);
         }
         require_pair_marker(guard, pair)?;
         if !download_precondition_matches_now(guard, destination, precondition)? {
@@ -183,12 +174,10 @@ pub(crate) async fn download_file(
                         recovery_leaf: None,
                     });
                 };
-                if !fresh_remote_file_matches(client, token, pair, sync_root, remote, source_path)
+                if !download_is_still_current(client, token, pair, sync_root, remote, source_path)
                     .await?
                 {
-                    return Ok(ReplacingPublication::NeedsReview {
-                        recovery_leaf: None,
-                    });
+                    return Err(DesktopError::ChangedDuringSync);
                 }
                 prepared.publish(guard, || require_pair_marker(guard, pair))
             }
@@ -203,10 +192,10 @@ pub(crate) async fn download_file(
         Ok(ReplacingPublication::NeedsReview { recovery_leaf }) => {
             let exchange_completed = recovery_leaf.is_some();
             finish_failed_download(&area, &batch, exchange_completed)?;
-            Ok(Some(replacement_review(
-                destination,
-                exchange_completed.then_some(batch.as_path()),
-            )))
+            if !exchange_completed {
+                return Err(DesktopError::ChangedDuringSync);
+            }
+            Ok(Some(replacement_review(destination, &batch)))
         }
         Err(error) => {
             finish_failed_download(&area, &batch, false)?;
@@ -252,6 +241,20 @@ pub(in crate::application::linux) async fn fresh_remote_manifest(
         .map(remote_entry)
         .collect::<CoreResult<Vec<_>>>()?;
     Ok((root, files))
+}
+
+/// See `download_is_current`.
+async fn download_is_still_current(
+    client: &DriveHttpClient,
+    token: &str,
+    pair: &SyncPair,
+    sync_root: &SyncRoot,
+    remote: &RemoteEntry,
+    path: &Path,
+) -> CoreResult<bool> {
+    let current = fresh_remote_entries(client, token, sync_root).await?;
+    let root = pair.remote_root_id.as_deref();
+    Ok(download_is_current(&current, root, remote, path))
 }
 
 pub(super) async fn fresh_remote_file_matches(

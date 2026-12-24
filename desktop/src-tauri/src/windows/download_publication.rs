@@ -11,67 +11,30 @@ use super::{
     verified_staging::{move_verified_staged_file, VerifiedStagedFile},
 };
 
-pub(super) fn download_race_review(path: &Path) -> ReviewItem {
-    ReviewItem {
-        id: format!("download-race:{}", path.display()),
-        kind: ReviewKind::ContentConflict,
-        relative_path: path.to_path_buf(),
-        descendant_count: 0,
-        is_directory: false,
-        summary: "Local state changed while the Drive body was downloading. Local bytes and the remote Drive body were preserved; no overwrite was attempted.".to_string(),
-        actions: vec![ReviewAction::OpenConflictCopies],
-    }
-}
-
-fn planned_conflict_copy_review_index(
-    reviews: &[ReviewItem],
-    conflict_path: &Path,
-) -> CoreResult<usize> {
-    reviews
-        .iter()
-        .position(|review| {
-            review.kind == ReviewKind::ContentConflict
-                && review.relative_path == conflict_path
-                && review.actions == [ReviewAction::OpenConflictCopies]
-        })
-        .ok_or_else(|| {
-            DesktopError::InvalidState(format!(
-                "conflict-copy action has no matching visible content-conflict review: {}",
-                conflict_path.display()
-            ))
-        })
-}
-
 /// Do this before transferring a conflict copy so an unbound future planner
 /// action cannot publish bytes without the review that explains the copy.
 pub(super) fn validate_planned_conflict_copy_review(
     reviews: &[ReviewItem],
     conflict_path: &Path,
 ) -> CoreResult<()> {
-    planned_conflict_copy_review_index(reviews, conflict_path).map(|_| ())
+    let explained = reviews.iter().any(|review| {
+        review.kind == ReviewKind::ContentConflict
+            && review.relative_path == conflict_path
+            && review.actions == [ReviewAction::OpenConflictCopies]
+    });
+    if explained {
+        Ok(())
+    } else {
+        Err(DesktopError::InvalidState(format!(
+            "conflict-copy action has no matching visible content-conflict review: {}",
+            conflict_path.display()
+        )))
+    }
 }
 
-/// Keep the planner's stable content-conflict identity, but replace its
-/// optimistic keep-both text with the outcome observed at publication time.
-/// A race cannot leave a review claiming the conflict copy was written.
-pub(super) fn merge_conflict_copy_publication_review(
-    reviews: &mut [ReviewItem],
-    conflict_path: &Path,
-    publication: DownloadPublication,
-) -> CoreResult<()> {
-    let index = planned_conflict_copy_review_index(reviews, conflict_path)?;
-    let DownloadPublication::NeedsReview { mut review } = publication else {
-        return Ok(());
-    };
-    review.id = reviews[index].id.clone();
-    reviews[index] = review;
-    Ok(())
-}
-
-fn inbound_replacement_review(path: &Path, recovery_leaf: Option<&str>) -> ReviewItem {
-    let recovery = recovery_leaf
-        .map(|leaf| format!(" The prior local body remains beside it as {leaf}."))
-        .unwrap_or_default();
+/// The person's bytes could not go back to their place, so this names where
+/// they are. Any other failed publication left them alone.
+fn inbound_replacement_review(path: &Path, recovery_leaf: &str) -> ReviewItem {
     ReviewItem {
         id: format!("inbound-replacement-race:{}", path.display()),
         kind: ReviewKind::ContentConflict,
@@ -79,7 +42,7 @@ fn inbound_replacement_review(path: &Path, recovery_leaf: Option<&str>) -> Revie
         descendant_count: 0,
         is_directory: false,
         summary: format!(
-            "Drive downloaded and hash-verified a newer body, but could not safely complete its replacement. No further overwrite was attempted.{recovery} Inspect the local path and recheck before resolving this review."
+            "Drive downloaded and hash-verified a newer body, but could not safely complete its replacement. No further overwrite was attempted. The prior local body remains beside it as {recovery_leaf}. Inspect the local path and recheck before resolving this review."
         ),
         actions: vec![ReviewAction::OpenConflictCopies],
     }
@@ -133,17 +96,13 @@ pub(super) fn publish_staged_download_with_budget(
     local_read_budget: &mut ReadBudget,
     staging: Option<(&OwnedStagingRoot, &Path)>,
 ) -> CoreResult<DownloadPublication> {
+    // The body is here, but its place changed meanwhile. That is no conflict by
+    // itself: the next pass plans from what is there then, and finds one if
+    // there is one.
     if verify_local_operation_boundary(destination_boundary).is_err() {
-        return Ok(DownloadPublication::NeedsReview {
-            review: download_race_review(relative_path),
-        });
+        return Err(DesktopError::ChangedDuringSync);
     }
     let current = current_local_entry_with_budget(root, relative_path, local_read_budget)?;
-    if !download_precondition_matches(precondition, current.as_ref()) {
-        return Ok(DownloadPublication::NeedsReview {
-            review: download_race_review(relative_path),
-        });
-    }
     ensure_local_operation_boundary(root, destination)?;
     ensure_tree_has_no_links(staged.parent().ok_or_else(|| {
         DesktopError::UnsafePath("staged download has no private batch parent".to_string())
@@ -154,9 +113,7 @@ pub(super) fn publish_staged_download_with_budget(
         disposition,
         DownloadPublicationDisposition::NeedsReviewWithoutMutation
     ) {
-        return Ok(DownloadPublication::NeedsReview {
-            review: download_race_review(relative_path),
-        });
+        return Err(DesktopError::ChangedDuringSync);
     }
 
     if matches!(
@@ -168,11 +125,7 @@ pub(super) fn publish_staged_download_with_budget(
                 Ok(frozen) if download_precondition_matches(precondition, Some(frozen.entry())) => {
                     frozen
                 }
-                Ok(_) | Err(_) => {
-                    return Ok(DownloadPublication::NeedsReview {
-                        review: inbound_replacement_review(relative_path, None),
-                    });
-                }
+                Ok(_) | Err(_) => return Err(DesktopError::ChangedDuringSync),
             };
         return match publish_replacing_staged_file(
             root,
@@ -185,14 +138,12 @@ pub(super) fn publish_staged_download_with_budget(
             || Ok(()),
         ) {
             Ok(ReplacementOutcome::Published) => Ok(DownloadPublication::Published),
-            Ok(ReplacementOutcome::NeedsReview { recovery_leaf }) => {
-                Ok(DownloadPublication::NeedsReview {
-                    review: inbound_replacement_review(relative_path, recovery_leaf.as_deref()),
-                })
-            }
-            Err(_) => Ok(DownloadPublication::NeedsReview {
-                review: inbound_replacement_review(relative_path, None),
+            Ok(ReplacementOutcome::NeedsReview {
+                recovery_leaf: Some(leaf),
+            }) => Ok(DownloadPublication::NeedsReview {
+                review: inbound_replacement_review(relative_path, &leaf),
             }),
+            Ok(_) | Err(_) => Err(DesktopError::ChangedDuringSync),
         };
     }
 
@@ -218,8 +169,6 @@ pub(super) fn publish_staged_download_with_budget(
         publish,
     ) {
         Ok(()) => Ok(DownloadPublication::Published),
-        Err(_) => Ok(DownloadPublication::NeedsReview {
-            review: download_race_review(relative_path),
-        }),
+        Err(_) => Err(DesktopError::ChangedDuringSync),
     }
 }

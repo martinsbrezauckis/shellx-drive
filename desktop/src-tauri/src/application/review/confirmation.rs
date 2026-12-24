@@ -91,9 +91,8 @@ pub(crate) fn ensure_review_confirmation_pair(
     confirmation_id: &str,
     fingerprint: &str,
 ) -> CoreResult<()> {
-    let active_pair_id = runtime
-        .coordinator
-        .snapshot()
+    let state = runtime.coordinator.snapshot();
+    let active_pair_id = state
         .pair
         .as_ref()
         .map(sync_pair_id)
@@ -124,5 +123,42 @@ pub(crate) fn ensure_review_confirmation_pair(
                 .to_string(),
         ));
     }
+    // Sync checks leave a waiting confirmation alone. It ends here once its
+    // review is gone or is no longer the one that was shown.
+    let current = state
+        .reviews
+        .iter()
+        .find(|item| item.id == review_id)
+        .map(|item| review_confirmation_fingerprint(&state, item))
+        .transpose()?;
+    if current.as_deref() != Some(fingerprint) {
+        return Err(DesktopError::InvalidState(
+            "The review is gone or has changed. Recheck and confirm the current item.".to_string(),
+        ));
+    }
     Ok(())
+}
+
+/// Hand the confirmation to a platform executor once. The executor compares
+/// its fingerprint again after it has reserved the location.
+pub(crate) fn take_review_confirmation(
+    runtime: &Runtime,
+    review_id: &str,
+    action: ReviewAction,
+    confirmation_id: &str,
+) -> Result<PendingReviewConfirmation, String> {
+    let confirmation = runtime
+        .pending_review_confirmation
+        .lock()
+        .expect("review confirmation lock")
+        .take()
+        .ok_or_else(|| "Review that exact action once more before confirming.".to_string())?;
+    if confirmation.id != confirmation_id
+        || confirmation.review_id != review_id
+        || confirmation.action != action
+        || confirmation.expires_at <= Utc::now()
+    {
+        return Err("The review confirmation expired or did not match this action.".to_string());
+    }
+    Ok(confirmation)
 }

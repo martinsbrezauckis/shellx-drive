@@ -12,6 +12,7 @@ use crate::{
     io_advice::FileCacheDropGuard,
     model::BackupJob,
     server::AppState,
+    storage::Storage,
     version,
 };
 
@@ -309,29 +310,34 @@ fn process_backup_job_once(state: &AppState) -> ApiResult<Option<String>> {
             "unsupported durable backup job kind".to_string(),
         )),
     };
-    if let Err(error) = result {
-        let current = state.storage.get_backup_job(&job.id)?;
-        let committed = current
-            .as_ref()
-            .is_some_and(|current| current.phase == "committed");
-        state.storage.finish_backup_job(
-            &job.id,
-            if committed { "interrupted" } else { "failed" },
-            if committed {
-                "interrupted_committed"
-            } else {
-                "failed"
-            },
-            None,
-            Some(&error.to_string()),
-        )?;
-    }
+    let recorded = match result {
+        Ok(()) => Ok(()),
+        Err(error) => record_failed_backup_job(state, &job.id, &error),
+    };
     if restore_job {
         // The route reserved this drain permit before returning 202. Release it
-        // only after the terminal job row has been recorded on either path.
+        // after the attempt to record the terminal job row, even a failed one:
+        // the restore itself is over, and the server must accept work again.
         state.end_backup_restore(&job.id);
     }
+    recorded?;
     Ok(Some(job_id))
+}
+
+fn record_failed_backup_job(state: &AppState, job_id: &str, error: &ApiError) -> ApiResult<()> {
+    let committed = state
+        .storage
+        .get_backup_job(job_id)?
+        .is_some_and(|current| current.phase == "committed");
+    let (status, phase) = if committed {
+        ("interrupted", "interrupted_committed")
+    } else {
+        ("failed", "failed")
+    };
+    state
+        .storage
+        .finish_backup_job(job_id, status, phase, None, Some(&error.to_string()))?;
+    Ok(())
 }
 
 fn process_v2_create_job(state: &AppState, job: &BackupJob) -> ApiResult<()> {
@@ -399,20 +405,28 @@ fn process_v2_validate_job(state: &AppState, job: &BackupJob) -> ApiResult<()> {
     let _cache_drop = FileCacheDropGuard::for_path(&archive);
     let schema = state.storage.backup_v2_schema()?;
     let limits = v2_limits(state);
-    let summary = backup_v2::validate_archive(&archive, &schema, limits)?;
-    let sidecar = provenance::verify_v2_archive(
-        state,
-        &job.backup_id,
-        &summary.archive_sha256,
-        summary.portable_metadata.is_some(),
-    )?;
-    if let Some(sidecar) = sidecar {
-        if summary.archive_bytes != sidecar.metadata.archive_bytes.unwrap_or_default() {
+    fs_private::create_dir_all_private(&v2_staging_root(&data_dir))?;
+    let stage = restore_stage(&data_dir, &job.id);
+    let result = (|| {
+        let snapshot = backup_v2::extract_tables_validated(&archive, &schema, &stage, limits)?;
+        let sidecar = provenance::verify_v2_archive(
+            state,
+            &job.backup_id,
+            &snapshot.archive_sha256,
+            snapshot.portable_metadata.is_some(),
+        )?;
+        if sidecar.is_some_and(|sidecar| {
+            snapshot.archive_bytes != sidecar.metadata.archive_bytes.unwrap_or_default()
+        }) {
             return Err(ApiError::Validation(
                 "backup v2 archive size does not match authenticated sidecar".to_string(),
             ));
         }
-    }
+        Storage::rehearse_backup_v2_restore(&stage, &snapshot, limits)?;
+        Ok(snapshot.archive_sha256)
+    })();
+    remove_restore_stage(&stage);
+    let archive_sha256 = result?;
     state.storage.ensure_backup_job_authorized(&job.id)?;
     state
         .storage
@@ -421,7 +435,7 @@ fn process_v2_validate_job(state: &AppState, job: &BackupJob) -> ApiResult<()> {
         &job.id,
         "succeeded",
         "complete",
-        Some(&summary.archive_sha256),
+        Some(&archive_sha256),
         None,
     )?;
     Ok(())
@@ -434,7 +448,7 @@ fn process_v2_restore_job(state: &AppState, job: &BackupJob) -> ApiResult<()> {
         .storage
         .ensure_backup_restore_job_authorized(&job.id)?;
     let data_dir = state.data_dir();
-    let stage = v2_staging_root(&data_dir).join(format!(".{}.restore-stage", job.id));
+    let stage = restore_stage(&data_dir, &job.id);
     let limits = v2_limits(state);
     let result: ApiResult<String> = (|| {
         state
@@ -468,11 +482,7 @@ fn process_v2_restore_job(state: &AppState, job: &BackupJob) -> ApiResult<()> {
             .insert_receipt("backup.restore", &job.actor, Some(&job.backup_id))?;
         Ok(snapshot.archive_sha256)
     })();
-    if stage.exists() {
-        if let Err(error) = fs::remove_dir_all(&stage) {
-            tracing::warn!(%error, path = %stage.display(), "could not remove restore staging directory");
-        }
-    }
+    remove_restore_stage(&stage);
     let archive_sha256 = result?;
     state.storage.finish_backup_job(
         &job.id,
@@ -482,6 +492,20 @@ fn process_v2_restore_job(state: &AppState, job: &BackupJob) -> ApiResult<()> {
         None,
     )?;
     Ok(())
+}
+
+/// Private scratch directory of one restore or validation. Startup recovery
+/// removes one that a stopped process left behind.
+pub(super) fn restore_stage(data_dir: &Path, id: &str) -> PathBuf {
+    v2_staging_root(data_dir).join(format!(".{id}.restore-stage"))
+}
+
+pub(super) fn remove_restore_stage(stage: &Path) {
+    if stage.exists() {
+        if let Err(error) = fs::remove_dir_all(stage) {
+            tracing::warn!(%error, path = %stage.display(), "could not remove restore staging directory");
+        }
+    }
 }
 
 fn v2_limits(state: &AppState) -> V2Limits {

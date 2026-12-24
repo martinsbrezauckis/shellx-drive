@@ -3,6 +3,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod folders;
+
+use folders::Sides;
+
 use crate::{
     conflicts::{conflict_copy_path, content_conflict_review_id},
     inspect_local_tree, inspect_remote_paths, map_remote_paths, BaselineEntry, DesktopError,
@@ -44,6 +48,31 @@ pub struct LocalEntry {
     /// Filled by the native shell for directories scanned from a checked,
     /// non-link handle. The core never guesses it from a path or contents.
     pub directory_identity: Option<crate::DirectoryIdentity>,
+}
+
+impl LocalEntry {
+    /// A folder that an action created or found under this name.
+    pub fn directory(path: &Path, identity: crate::DirectoryIdentity) -> Self {
+        Self {
+            relative_path: path.to_path_buf(),
+            content_hash: None,
+            size_bytes: 0,
+            is_directory: true,
+            directory_identity: Some(identity),
+        }
+    }
+
+    /// The published body of `row`. Every download is hashed against its row
+    /// before it is published.
+    pub fn downloaded(row: &RemoteEntry, path: &Path) -> Self {
+        Self {
+            relative_path: path.to_path_buf(),
+            content_hash: row.content_hash.clone(),
+            size_bytes: row.size_bytes.unwrap_or_default(),
+            is_directory: false,
+            directory_identity: None,
+        }
+    }
 }
 
 /// A local item whose name cannot safely participate in a Windows v0.1 sync.
@@ -138,10 +167,10 @@ pub enum DownloadPublicationDisposition {
     NeedsReviewWithoutMutation,
 }
 
-/// The root-only proof carried by a planned folder rename/move. The directory
-/// identity is the sole proof that an outbound directory is the saved object;
-/// the saved subtree rows are a separate execution precondition so a native
-/// inbound move never carries a local edit, omission, or extra child.
+/// The proof carried by a planned folder rename/move. The directory identity
+/// is the sole proof that the directory is the saved object. The entries are
+/// everything in it when the move was planned: a change since then is planned
+/// anew instead of being moved unseen.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FolderMovePrecondition {
     pub identity: crate::DirectoryIdentity,
@@ -156,9 +185,6 @@ pub struct FolderMovePrecondition {
 pub struct FolderMoveEntry {
     pub content_hash: Option<String>,
     pub is_directory: bool,
-    /// Every saved directory must retain its own handle identity. This blocks
-    /// a delete-and-recreate child directory from inheriting an old remote
-    /// child ID merely because the path and empty-folder shape still match.
     pub directory_identity: Option<crate::DirectoryIdentity>,
 }
 
@@ -252,6 +278,40 @@ pub enum SyncAction {
     },
 }
 
+impl SyncAction {
+    /// The item by the name a person knows. A conflict copy gets a new name in
+    /// every pass, so that action is about the file it belongs to.
+    pub fn item(&self) -> &Path {
+        match self {
+            Self::EnsureLocalDirectory { relative_path, .. }
+            | Self::Download { relative_path, .. }
+            | Self::UploadNew { relative_path, .. }
+            | Self::UploadExisting { relative_path, .. } => relative_path,
+            Self::MoveLocal { to, .. } | Self::MoveRemote { to, .. } => to,
+            Self::WriteRemoteConflictCopy { local_path, .. } => local_path,
+        }
+    }
+
+    fn remote_id(&self) -> Option<&str> {
+        match self {
+            Self::UploadNew { .. } => None,
+            Self::EnsureLocalDirectory { remote_id, .. }
+            | Self::Download { remote_id, .. }
+            | Self::UploadExisting { remote_id, .. }
+            | Self::MoveLocal { remote_id, .. }
+            | Self::MoveRemote { remote_id, .. }
+            | Self::WriteRemoteConflictCopy { remote_id, .. } => Some(remote_id),
+        }
+    }
+
+    /// The Drive revision this action was planned from.
+    pub(crate) fn planned_revision(&self, listing: &[RemoteEntry]) -> Option<i64> {
+        let id = self.remote_id()?;
+        let row = listing.iter().find(|entry| entry.id == id)?;
+        Some(row.revision)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ReconcilePlan {
     pub actions: Vec<SyncAction>,
@@ -260,6 +320,15 @@ pub struct ReconcilePlan {
 }
 
 impl ReconcilePlan {
+    /// Drive changed or refused this conflict copy, so nothing was written that
+    /// its review could name. The next pass plans the conflict again.
+    pub fn drop_unwritten_conflict(&mut self, copy: &SyncAction) {
+        if let SyncAction::WriteRemoteConflictCopy { conflict_path, .. } = copy {
+            self.reviews
+                .retain(|review| review.relative_path != *conflict_path);
+        }
+    }
+
     pub fn requires_transfer(&self) -> bool {
         !self.actions.is_empty()
     }
@@ -375,6 +444,13 @@ pub fn scan_local_tree(root: &Path) -> Result<Vec<LocalEntry>> {
     )))
 }
 
+/// What to do when the item to move to recovery is not as it was synced.
+fn changed_here(what: &str) -> DesktopError {
+    DesktopError::InvalidState(format!(
+        "{what} since the last sync, so nothing was moved. To keep the change, choose Restore to Drive. To let it go, delete the item here yourself, then choose Recheck review."
+    ))
+}
+
 /// Ensure the on-disk subtree about to be moved to recovery is still exactly
 /// the reviewed baseline. A recovery move is reversible, but it must never
 /// hide a local edit made after the user first saw the deletion review.
@@ -411,19 +487,13 @@ pub fn reviewed_local_subtree_matches_baseline(
         .map(|entry| (entry.relative_path.clone(), entry))
         .collect::<BTreeMap<_, _>>();
     if actual.len() != expected.len() {
-        return Err(DesktopError::InvalidState(
-            "the reviewed local subtree changed after confirmation; it was left in place"
-                .to_string(),
-        ));
+        return Err(changed_here("Items were added or removed here"));
     }
 
     for (path, saved) in expected {
-        let current = actual.get(&path).ok_or_else(|| {
-            DesktopError::InvalidState(
-                "the reviewed local subtree changed after confirmation; it was left in place"
-                    .to_string(),
-            )
-        })?;
+        let current = actual
+            .get(&path)
+            .ok_or_else(|| changed_here("Items were added or removed here"))?;
         let saved_is_directory = match saved.kind.as_str() {
             "folder" => true,
             "file" => false,
@@ -433,16 +503,8 @@ pub fn reviewed_local_subtree_matches_baseline(
                 ));
             }
         };
-        if current.is_directory != saved_is_directory
-            || (!saved_is_directory && current.content_hash != saved.content_hash)
-            || (saved_is_directory
-                && saved.directory_identity.is_some()
-                && current.directory_identity != saved.directory_identity)
-        {
-            return Err(DesktopError::InvalidState(format!(
-                "the reviewed local item changed after confirmation and was left in place: {}",
-                path.display()
-            )));
+        if current.is_directory != saved_is_directory || !same_baseline_and_local(saved, current) {
+            return Err(changed_here(&format!("{} was changed here", shown(&path))));
         }
     }
     Ok(())
@@ -521,6 +583,34 @@ pub fn reviewed_remote_subtree_matches_baseline(
     Ok(())
 }
 
+/// Check a confirmed Restore to Drive against the current manifest. A manifest
+/// never lists trash, so the trashed item itself cannot be looked up here; the
+/// saved baseline names it and Drive answers whether it can be restored.
+pub fn ensure_reviewed_item_is_restorable(
+    saved: &BaselineEntry,
+    selected_remote_root: Option<&str>,
+    remote: &[RemoteEntry],
+) -> Result<()> {
+    if remote
+        .iter()
+        .any(|entry| entry.id == saved.remote_id && !entry.trashed)
+    {
+        return Err(DesktopError::InvalidState(
+            "Drive already restored this item; choose Recheck review to continue".to_string(),
+        ));
+    }
+    if map_remote_paths(remote, selected_remote_root)?
+        .values()
+        .any(|path| path == &saved.relative_path)
+    {
+        return Err(DesktopError::InvalidState(
+            "another live Drive item now occupies this restore path; no overwrite was attempted"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn hex_digest(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(bytes.len() * 2);
@@ -540,13 +630,32 @@ pub fn plan_reconciliation(
     local_entries: &[LocalEntry],
     now: DateTime<Utc>,
 ) -> Result<ReconcilePlan> {
+    let local = LocalTreeInspection {
+        entries: local_entries.to_vec(),
+        issues: Vec::new(),
+    };
+    let planned = plan_from_shared(baseline, selected_remote_root, remote_entries, &local, now)?;
+    Ok(planned.0)
+}
+
+/// The plan, and the baseline it starts from: what both sides already share is
+/// taken over first, whoever made it equal. An item that is gone here and comes
+/// again from Drive is not in it, because a folder is then another one on the
+/// disk.
+pub(crate) fn plan_from_shared(
+    baseline: &BTreeMap<String, BaselineEntry>,
+    selected_remote_root: Option<&str>,
+    remote_entries: &[RemoteEntry],
+    local: &LocalTreeInspection,
+    now: DateTime<Utc>,
+) -> Result<(ReconcilePlan, BTreeMap<String, BaselineEntry>)> {
     let mapping = inspect_remote_paths(remote_entries, selected_remote_root)?;
     if !mapping.issues.is_empty() {
         // A manifest incompatibility is never partially applied.  Retaining
         // zero actions makes both a new sync and a review recheck pure with
         // respect to the selected local root; the caller persists only the
         // review state and waits for a compatible Drive manifest.
-        return Ok(ReconcilePlan {
+        let plan = ReconcilePlan {
             actions: Vec::new(),
             reviews: mapping
                 .issues
@@ -554,312 +663,403 @@ pub fn plan_reconciliation(
                 .map(remote_path_compatibility_review)
                 .collect(),
             remote_paths: mapping.paths,
-        });
+        };
+        return Ok((plan, baseline.clone()));
     }
     let live_remote_paths = mapping.paths;
-    let remote_by_id = remote_entries
+    let all_live = remote_entries.iter().filter(|entry| !entry.trashed);
+    let all_live = all_live.map(|entry| (entry.id.as_str(), entry));
+    let all_live = all_live.collect::<BTreeMap<_, _>>();
+    // The plan is user-visible, so its order must not depend on a hash map.
+    let rows = all_live
         .iter()
-        .filter(|entry| !entry.trashed && live_remote_paths.contains_key(&entry.id))
-        .map(|entry| (entry.id.as_str(), entry))
-        // The plan is user-visible, so do not let a randomized hash-map
-        // iteration choose which same-hash candidate is considered first.
+        .filter(|(id, _)| live_remote_paths.contains_key(**id))
+        .map(|(id, entry)| (*id, *entry))
         .collect::<BTreeMap<_, _>>();
-    let all_live_remote_by_id = remote_entries
-        .iter()
-        .filter(|entry| !entry.trashed)
-        .map(|entry| (entry.id.as_str(), entry))
-        .collect::<BTreeMap<_, _>>();
-    let mut plan = ReconcilePlan {
-        actions: Vec::new(),
-        reviews: Vec::new(),
-        remote_paths: live_remote_paths.clone(),
-    };
-    let folder_moves = plan_identity_folder_moves(
-        baseline,
-        selected_remote_root,
-        &remote_by_id,
-        &all_live_remote_by_id,
-        &live_remote_paths,
-        local_entries,
-        &mut plan,
-    );
-    let remote_paths = folder_moves.effective_remote_paths;
-    plan.remote_paths = remote_paths.clone();
-    let local_by_path =
-        effective_local_entries(local_entries, &folder_moves.pending_inbound_transforms);
-    let mut claimed_local_paths = folder_moves.claimed_local_paths;
-    let contained_remote_ids = folder_moves.contained_remote_ids;
-    let contained_baseline_ids = folder_moves.contained_baseline_ids;
-    let effective_baseline_paths = folder_moves.effective_baseline_paths;
+    let mut shared =
+        crate::coordinator::already_shared(baseline, selected_remote_root, remote_entries, local)?;
 
-    // Reserve every unchanged exact common ancestor before any rename search.
-    // Without this preclaim, a missing A can bind to unchanged B simply
-    // because B has the same hash (or a folder's `None` hash).
-    for (remote_id, remote) in &remote_by_id {
-        let Some(common) = baseline.get(*remote_id) else {
-            continue;
-        };
-        let common_path = effective_baseline_paths
-            .get(*remote_id)
-            .unwrap_or(&common.relative_path);
-        let path = remote_paths
-            .get(*remote_id)
-            .expect("remote path membership was filtered");
-        let remote_unchanged = remote.revision == common.revision
-            && remote.content_hash == common.content_hash
-            && path == common_path;
-        if remote_unchanged
-            && local_by_path
-                .get(common_path.as_path())
-                .is_some_and(|local| same_baseline_and_local(common, local))
-        {
-            claimed_local_paths.insert(common_path.clone());
+    let mut reviews = Vec::new();
+    let mut sides = Sides::new(
+        &rows,
+        live_remote_paths.clone(),
+        shared.clone(),
+        &local.entries,
+    );
+    let witness = |id: &str, ids: &[String], paths: &BTreeMap<String, PathBuf>| {
+        let ids = ids.iter().map(String::as_str);
+        folder_remote_witness(id, ids, selected_remote_root, &rows, &all_live, paths)
+    };
+    sides.settle_folders(witness, &mut reviews);
+    let gone = find_files(&rows, &mut sides);
+    move_files(&rows, &mut sides);
+
+    let mut actions = std::mem::take(&mut sides.steps);
+    let mut transfers = plan_items(&rows, &mut sides, &gone, &mut reviews, now);
+    // Folders and moves came first, in the order they depend on each other.
+    transfers.sort_by_key(|action| (transfer_rank(action), action.item().components().count()));
+    actions.extend(transfers);
+    let plan = ReconcilePlan {
+        actions,
+        reviews,
+        remote_paths: sides.there,
+    };
+    for id in &sides.forgotten {
+        shared.remove(id);
+    }
+    for (id, entry) in &mut shared {
+        if let Some(known) = sides.known.get(id) {
+            entry.directory_identity = known.directory_identity.clone();
         }
     }
+    Ok((plan, shared))
+}
 
-    for (remote_id, remote) in &remote_by_id {
-        if contained_remote_ids.contains(*remote_id) {
+fn transfer_rank(action: &SyncAction) -> u8 {
+    match action {
+        SyncAction::EnsureLocalDirectory { .. } => 0,
+        SyncAction::Download { .. } => 1,
+        SyncAction::UploadNew {
+            is_directory: true, ..
+        } => 2,
+        SyncAction::UploadNew { .. } => 3,
+        _ => 4,
+    }
+}
+
+/// Known items that are not here. A file that was moved on both sides is found
+/// by its content, and goes from there to its place in Drive.
+fn find_files(rows: &BTreeMap<&str, &RemoteEntry>, sides: &mut Sides) -> HashSet<String> {
+    let gone = sides
+        .known
+        .iter()
+        .filter(|(_, saved)| !sides.here.contains_key(&saved.relative_path));
+    let mut gone = gone.map(|(id, _)| id.clone()).collect::<HashSet<_>>();
+    let unchanged = unchanged_here(rows, sides);
+    let local = sides.here.values().cloned().collect::<Vec<_>>();
+    let mut found = Vec::new();
+    for id in &gone {
+        let saved = &sides.known[id];
+        if sides.held.contains(id)
+            || sides
+                .there
+                .get(id)
+                .is_none_or(|there| *there == saved.relative_path)
+        {
             continue;
         }
-        let path = remote_paths
-            .get(*remote_id)
-            .expect("remote path membership was filtered")
-            .clone();
-        let Some(common) = baseline.get(*remote_id) else {
-            if let Some(existing) = local_by_path.get(path.as_path()).copied() {
-                // A Drive object that predates the local baseline must never
-                // publish over an ordinary local file. Equal object/body pairs
-                // are safe to adopt on the next persisted baseline; every other
-                // collision waits for a named human decision.
-                claimed_local_paths.insert(path.clone());
-                if !same_remote_and_local(remote, existing) {
-                    plan.reviews.push(new_remote_collision_review(&path));
-                }
-            } else if remote.kind == RemoteEntryKind::Folder {
-                plan.actions.push(SyncAction::EnsureLocalDirectory {
-                    remote_id: (*remote_id).to_string(),
-                    relative_path: path,
+        let files = unique_file_rename_candidates(saved, &local, &unchanged, &sides.known, rows);
+        if let [file] = files.as_slice() {
+            found.push((id.clone(), file.relative_path.clone()));
+        }
+    }
+    // Two items with the same content: neither can be told from the other.
+    found.retain({
+        let all = found.clone();
+        move |(id, at)| !all.iter().any(|(other, path)| other != id && path == at)
+    });
+    for (id, at) in found {
+        gone.remove(&id);
+        sides
+            .known
+            .get_mut(&id)
+            .expect("a known file")
+            .relative_path = at;
+    }
+    gone
+}
+
+/// Reserve every unchanged file before any search for a renamed one. Without
+/// this, a missing A can bind to an unchanged B with the same content.
+fn unchanged_here(rows: &BTreeMap<&str, &RemoteEntry>, sides: &Sides) -> HashSet<PathBuf> {
+    let unchanged = sides.known.iter().filter(|(id, saved)| {
+        let local = sides.here.get(&saved.relative_path);
+        rows.contains_key(id.as_str())
+            && local.is_some_and(|local| same_baseline_and_local(saved, local))
+    });
+    unchanged
+        .map(|(_, saved)| saved.relative_path.clone())
+        .collect()
+}
+
+/// Files that Drive renamed or moved follow here. A local edit goes along and
+/// is uploaded at the new place. Only when both bodies changed as well, or when
+/// something else has the name here, the file stays for `plan_items` to ask.
+fn move_files(rows: &BTreeMap<&str, &RemoteEntry>, sides: &mut Sides) {
+    let mut waiting = Vec::new();
+    for (id, row) in rows {
+        let Some(saved) = sides.known.get(*id) else {
+            continue;
+        };
+        let local = sides.here.get(&saved.relative_path);
+        let follows = row.kind == RemoteEntryKind::File
+            && sides.there[*id] != saved.relative_path
+            && !sides.held.contains(*id)
+            && sides.parent_placed(id)
+            && local.is_some_and(|local| {
+                !local.is_directory
+                    && (row.content_hash == saved.content_hash
+                        || same_baseline_and_local(saved, local))
+            });
+        if follows {
+            waiting.push(*id);
+        }
+    }
+    let step = |sides: &mut Sides, id: &str| {
+        let (from, to) = (
+            sides.known[id].relative_path.clone(),
+            sides.there[id].clone(),
+        );
+        let free = sides.free_here(&to, &from);
+        if free {
+            sides.steps.push(SyncAction::MoveLocal {
+                remote_id: id.to_string(),
+                from: from.clone(),
+                to: to.clone(),
+                precondition: DownloadPrecondition::observed(sides.here.get(&from)),
+                folder_precondition: None,
+            });
+            sides.move_file(id, &from, &to);
+        }
+        free
+    };
+    loop {
+        let before = waiting.len();
+        waiting.retain(|id| !step(sides, id));
+        if waiting.len() == before {
+            break;
+        }
+    }
+    // Files that took each other's names. Drive has every body, so an unchanged
+    // file here can be replaced by the one that belongs there.
+    let bodies = |sides: &Sides, id: &str| {
+        let saved = &sides.known[id];
+        let local = sides.here[&saved.relative_path].clone();
+        same_baseline_and_local(saved, &local).then_some(local)
+    };
+    let places = waiting.iter().filter(|id| bodies(sides, id).is_some());
+    let places = places.map(|id| (sides.known[*id].relative_path.clone(), *id));
+    let places = places.collect::<HashMap<_, _>>();
+    let circle = waiting.iter().filter(|id| {
+        let mut at = **id;
+        for _ in 0..places.len() {
+            match places.get(&sides.there[at]) {
+                Some(next) if next == *id => return true,
+                Some(next) => at = next,
+                None => return false,
+            }
+        }
+        false
+    });
+    let circle = circle.copied().collect::<Vec<_>>();
+    let mut replaced = Vec::new();
+    for id in circle {
+        let to = sides.there[id].clone();
+        sides.steps.push(SyncAction::Download {
+            remote_id: id.to_string(),
+            relative_path: to.clone(),
+            revision: rows[id].revision,
+            precondition: DownloadPrecondition::observed(sides.here.get(&to)),
+        });
+        let entry = LocalEntry::downloaded(rows[id], &to);
+        replaced.push((id, to, entry));
+    }
+    for (id, to, entry) in replaced {
+        let saved = sides.known.get_mut(id).expect("a known file");
+        saved.relative_path = to.clone();
+        saved.content_hash = entry.content_hash.clone();
+        sides.here.insert(to, entry);
+    }
+}
+
+/// Everything that is at its place: new items, bodies, deletions. `gone` are
+/// known items that are not here, although another one may have their name now.
+fn plan_items(
+    rows: &BTreeMap<&str, &RemoteEntry>,
+    sides: &mut Sides,
+    gone: &HashSet<String>,
+    reviews: &mut Vec<ReviewItem>,
+    now: DateTime<Utc>,
+) -> Vec<SyncAction> {
+    let mut actions = Vec::new();
+    let mut claimed = std::mem::take(&mut sides.claimed);
+    let sides = &*sides;
+    let local_entries = sides.here.values().cloned().collect::<Vec<_>>();
+    // A decision about an item in a folder that moves waits until it is there.
+    let mut ask = |path: &Path, review: ReviewItem| {
+        if !sides.is_moving(path) {
+            reviews.push(review);
+        }
+    };
+
+    claimed.extend(unchanged_here(rows, sides));
+
+    for (id, remote) in rows {
+        if sides.held.contains(*id) || sides.is_placed(id) || !sides.parent_placed(id) {
+            continue;
+        }
+        let path = &sides.there[*id];
+        let bring = |claimed: &mut HashSet<PathBuf>, actions: &mut Vec<SyncAction>| {
+            // Drive has an item that is not here. Never publish it over another
+            // local one.
+            claimed.insert(path.clone());
+            if let Some(existing) = sides.here.get(path) {
+                // An unchanged file that Drive no longer has here is asked about
+                // for itself.
+                let known = sides.known.values().any(|saved| {
+                    saved.relative_path == *path && same_baseline_and_local(saved, existing)
                 });
+                let equal = same_remote_and_local(remote, existing);
+                return (!equal && !known).then(|| new_remote_collision_review(path));
+            }
+            actions.push(if remote.kind == RemoteEntryKind::Folder {
+                SyncAction::EnsureLocalDirectory {
+                    remote_id: id.to_string(),
+                    relative_path: path.clone(),
+                }
             } else {
-                plan.actions.push(SyncAction::Download {
-                    remote_id: (*remote_id).to_string(),
-                    relative_path: path,
+                SyncAction::Download {
+                    remote_id: id.to_string(),
+                    relative_path: path.clone(),
                     revision: remote.revision,
                     precondition: DownloadPrecondition::Absent,
-                });
+                }
+            });
+            None
+        };
+        let Some(saved) = sides.known.get(*id) else {
+            if let Some(review) = bring(&mut claimed, &mut actions) {
+                ask(path, review);
             }
             continue;
         };
-        let common_path = effective_baseline_paths
-            .get(*remote_id)
-            .unwrap_or(&common.relative_path);
-        claimed_local_paths.insert(common_path.clone());
-        let local = local_by_path.get(common_path.as_path()).copied();
-        let remote_changed = remote.revision != common.revision
-            || remote.content_hash != common.content_hash
-            || path != *common_path;
+        let at = &saved.relative_path;
+        claimed.insert(at.clone());
+        let body_changed = remote.content_hash != saved.content_hash;
 
-        match local {
-            None => {
-                let rename_candidates = unique_file_rename_candidates(
-                    common,
-                    local_entries,
-                    &claimed_local_paths,
-                    baseline,
-                    &remote_by_id,
-                );
-                if rename_candidates.len() == 1 {
-                    let renamed = rename_candidates[0];
-                    claimed_local_paths.insert(renamed.relative_path.clone());
-                    // A prior inbound file move can complete before its body
-                    // download. Its next planning pass still has the old
-                    // baseline, but the exact baseline body now sits at the
-                    // current remote path. Resume the verified body download
-                    // there instead of turning a recoverable interruption into
-                    // a permanent path conflict.
-                    let resumed_inbound_move = common.kind.eq_ignore_ascii_case("file")
-                        && remote.kind == RemoteEntryKind::File
-                        && renamed.relative_path == path
-                        && same_baseline_and_local(common, renamed);
-                    if resumed_inbound_move {
-                        if remote.content_hash != common.content_hash {
-                            plan.actions.push(SyncAction::Download {
-                                remote_id: (*remote_id).to_string(),
-                                relative_path: path,
-                                revision: remote.revision,
-                                precondition: DownloadPrecondition::observed(Some(renamed)),
-                            });
-                        }
-                    } else if remote_changed {
-                        plan.reviews
-                            .push(path_conflict_review(&renamed.relative_path));
-                    } else {
-                        plan.actions.push(SyncAction::MoveRemote {
-                            remote_id: (*remote_id).to_string(),
-                            from: common_path.clone(),
-                            to: renamed.relative_path.clone(),
-                            base_revision: common.revision,
-                            folder_precondition: None,
-                        });
-                    }
-                } else if rename_candidates.len() > 1 {
-                    // The candidate file identity is ambiguous. Reserve all
-                    // candidates so the final untracked pass cannot upload a
-                    // possibly renamed baseline object while its decision is
-                    // still pending.
-                    for candidate in rename_candidates {
-                        claimed_local_paths.insert(candidate.relative_path.clone());
-                    }
-                    plan.reviews.push(path_conflict_review(common_path));
-                } else if remote_changed {
-                    plan.reviews.push(delete_edit_review(
-                        "local deletion raced with a Drive change",
-                        common_path,
-                    ));
-                } else {
-                    plan.reviews.push(local_deletion_review(
-                        common_path,
-                        baseline_descendants(common_path, baseline),
-                        common.kind.eq_ignore_ascii_case("folder"),
-                    ));
-                }
-            }
-            Some(local) => {
-                let local_changed = !same_baseline_and_local(common, local);
-                if path != *common_path {
-                    // Folder rows have no body identity. Do not infer that a
-                    // whole local subtree is unchanged merely because its
-                    // folder row has the same `None` hash.
-                    let is_unchanged_file = !local_changed
-                        && common.kind.eq_ignore_ascii_case("file")
-                        && remote.kind == RemoteEntryKind::File;
-                    if local_by_path.contains_key(path.as_path()) || !is_unchanged_file {
-                        plan.reviews.push(path_conflict_review(common_path));
-                    } else {
-                        plan.actions.push(SyncAction::MoveLocal {
-                            remote_id: (*remote_id).to_string(),
-                            from: common_path.clone(),
-                            to: path.clone(),
-                            precondition: DownloadPrecondition::observed(Some(local)),
-                            folder_precondition: None,
-                        });
-                        // A remote move can arrive with a changed body. Move
-                        // the known baseline file first, then require that
-                        // exact body before the replacement at its new path.
-                        // This preserves a single local copy and keeps both
-                        // mutations independently atomic.
-                        if remote.content_hash != common.content_hash {
-                            plan.actions.push(SyncAction::Download {
-                                remote_id: (*remote_id).to_string(),
-                                relative_path: path,
-                                revision: remote.revision,
-                                precondition: DownloadPrecondition::observed(Some(local)),
-                            });
-                        }
-                    }
-                    continue;
-                }
-                if local_changed && remote_changed {
-                    if local.content_hash == remote.content_hash {
+        let Some(local) = sides.here.get(at).filter(|_| !gone.contains(*id)) else {
+            let candidates =
+                unique_file_rename_candidates(saved, &local_entries, &claimed, &sides.known, rows);
+            let changed = body_changed || path != at || remote.revision != saved.revision;
+            match candidates.as_slice() {
+                [renamed] if path == at => {
+                    let to = renamed.relative_path.clone();
+                    claimed.insert(to.clone());
+                    if !to
+                        .parent()
+                        .is_some_and(|folder| sides.takes_new_items(folder))
+                    {
                         continue;
                     }
-                    let conflict_path = conflict_copy_path(common_path, now);
-                    plan.actions.push(SyncAction::WriteRemoteConflictCopy {
-                        remote_id: (*remote_id).to_string(),
-                        local_path: common_path.clone(),
-                        conflict_path: conflict_path.clone(),
-                    });
-                    plan.reviews
-                        .push(content_conflict_review(common_path, &conflict_path));
-                } else if local_changed {
-                    if !local.is_directory {
-                        plan.actions.push(SyncAction::UploadExisting {
-                            remote_id: (*remote_id).to_string(),
-                            relative_path: common_path.clone(),
-                            base_revision: common.revision,
-                            local: local.clone(),
+                    if body_changed {
+                        actions.push(SyncAction::Download {
+                            remote_id: id.to_string(),
+                            relative_path: to.clone(),
+                            revision: remote.revision,
+                            precondition: DownloadPrecondition::observed(Some(renamed)),
                         });
                     }
-                } else if remote_changed {
-                    if remote.kind == RemoteEntryKind::Folder {
-                        plan.actions.push(SyncAction::EnsureLocalDirectory {
-                            remote_id: (*remote_id).to_string(),
-                            relative_path: common_path.clone(),
-                        });
-                    } else {
-                        plan.actions.push(SyncAction::Download {
-                            remote_id: (*remote_id).to_string(),
-                            relative_path: common_path.clone(),
-                            revision: remote.revision,
-                            precondition: DownloadPrecondition::observed(Some(local)),
-                        });
+                    actions.push(SyncAction::MoveRemote {
+                        remote_id: id.to_string(),
+                        from: at.clone(),
+                        to,
+                        base_revision: remote.revision,
+                        folder_precondition: None,
+                    });
+                }
+                // Gone here and changed in Drive: Drive's version comes back.
+                // Nothing is lost on either side.
+                _ if changed => {
+                    if let Some(review) = bring(&mut claimed, &mut actions) {
+                        ask(path, review);
                     }
                 }
+                // Unchanged in Drive. Several files with this content are no
+                // rename that could be followed either.
+                _ => ask(at, local_deletion_review(at, 0, false)),
             }
+            continue;
+        };
+
+        let local_changed = !same_baseline_and_local(saved, local);
+        if path != at {
+            let reason = if local_changed && body_changed {
+                format!("This file was changed here and in Drive, where it is now {}. Rename the file here, then choose Recheck review. The version in Drive then comes back beside it.", shown(path))
+            } else {
+                name_is_taken(path)
+            };
+            if !sides.is_moving(path) {
+                ask(at, path_conflict_review(at, reason));
+            }
+        } else if local_changed && body_changed {
+            if local.content_hash != remote.content_hash && !sides.is_moving(at) {
+                let conflict_path = conflict_copy_path(at, now);
+                actions.push(SyncAction::WriteRemoteConflictCopy {
+                    remote_id: id.to_string(),
+                    local_path: at.clone(),
+                    conflict_path: conflict_path.clone(),
+                });
+                ask(at, content_conflict_review(at, &conflict_path));
+            }
+        } else if local_changed && !local.is_directory {
+            actions.push(SyncAction::UploadExisting {
+                remote_id: id.to_string(),
+                relative_path: at.clone(),
+                base_revision: remote.revision,
+                local: local.clone(),
+            });
+        } else if body_changed {
+            actions.push(SyncAction::Download {
+                remote_id: id.to_string(),
+                relative_path: at.clone(),
+                revision: remote.revision,
+                precondition: DownloadPrecondition::observed(Some(local)),
+            });
         }
     }
 
-    // A tracked remote item disappearing from the manifest is a remote delete,
-    // which cannot remove a local path until the user accepts the review item.
-    for (remote_id, common) in baseline {
-        if contained_baseline_ids.contains(remote_id) {
+    // A tracked item that disappeared from the listing was deleted in Drive. The
+    // unchanged local copy goes only when the person says so. A copy that was
+    // edited or renamed here is somebody's work and is uploaded as a new file.
+    for (id, saved) in &sides.known {
+        let at = &saved.relative_path;
+        if sides.held.contains(id) || gone.contains(id) || rows.contains_key(id.as_str()) {
             continue;
         }
-        if remote_by_id.contains_key(remote_id.as_str()) {
-            continue;
-        }
-        let common_path = effective_baseline_paths
-            .get(remote_id.as_str())
-            .unwrap_or(&common.relative_path);
-        // Claim the common path before the final local-create pass. Otherwise a
-        // remote delete could be planned both as a review and as UploadNew,
-        // silently resurrecting the remote object after the review.
-        claimed_local_paths.insert(common_path.clone());
-        if let Some(local) = local_by_path.get(common_path.as_path()) {
-            if local.content_hash != common.content_hash {
-                plan.reviews.push(delete_edit_review(
-                    "Drive deletion raced with a local change",
-                    common_path,
-                ));
-            } else {
-                plan.reviews.push(remote_deletion_review(
-                    common_path,
-                    descendants(common_path, local_entries),
-                ));
-            }
-        } else if let Some(renamed) = local_entries.iter().find(|candidate| {
-            !claimed_local_paths.contains(&candidate.relative_path)
-                && same_baseline_and_local(common, candidate)
-        }) {
-            // A local rename is itself a local change. A concurrent remote
-            // deletion cannot turn it into an untracked upload; preserve it as
-            // a delete/edit review until the user chooses the recovery path.
-            claimed_local_paths.insert(renamed.relative_path.clone());
-            plan.reviews.push(delete_edit_review(
-                "Drive deletion raced with a local rename",
-                &renamed.relative_path,
-            ));
+        let local = sides.here.get(at);
+        if let Some(local) = local.filter(|local| same_baseline_and_local(saved, local)) {
+            claimed.insert(at.clone());
+            let below = descendants(at, &local_entries);
+            ask(at, remote_deletion_review(at, below, local.is_directory));
         }
     }
 
     // Anything ordinary in the local folder which was not part of a persisted
     // baseline is a local create. It is planned for upload, not silently
     // discarded or treated as a delete.
+    let in_drive = sides.there.values().collect::<HashSet<_>>();
     for local in local_entries {
-        if claimed_local_paths.contains(&local.relative_path)
-            || remote_paths
-                .values()
-                .any(|path| path == &local.relative_path)
-        {
+        let path = &local.relative_path;
+        let folder = path.parent().unwrap_or(Path::new(""));
+        if claimed.contains(path) || in_drive.contains(path) || !sides.takes_new_items(folder) {
             continue;
         }
-        plan.actions.push(SyncAction::UploadNew {
+        actions.push(SyncAction::UploadNew {
             relative_path: local.relative_path.clone(),
             is_directory: local.is_directory,
-            local: local.clone(),
+            local,
         });
     }
-    Ok(plan)
+    actions
+}
+
+/// An item by its place, the way the app shows it.
+fn shown(path: &Path) -> String {
+    format!("\u{201c}{}\u{201d}", path.display())
+}
+
+fn name_is_taken(there: &Path) -> String {
+    format!("Drive renamed or moved this item to {}, but another item here has that name. Rename that item here, then choose Recheck review.", shown(there))
 }
 
 fn same_remote_and_local(remote: &RemoteEntry, local: &LocalEntry) -> bool {
@@ -869,392 +1069,19 @@ fn same_remote_and_local(remote: &RemoteEntry, local: &LocalEntry) -> bool {
     ) && (local.is_directory || local.content_hash == remote.content_hash)
 }
 
-/// Planning output for directory-identity moves. Effective paths allow the
-/// ordinary child reconciliation to continue at the post-move location, but
-/// only the root metadata/native move is ever emitted.
-struct FolderMovePlanning {
-    effective_remote_paths: BTreeMap<String, PathBuf>,
-    effective_baseline_paths: BTreeMap<String, PathBuf>,
-    pending_inbound_transforms: Vec<(PathBuf, PathBuf)>,
-    claimed_local_paths: HashSet<PathBuf>,
-    contained_remote_ids: HashSet<String>,
-    contained_baseline_ids: HashSet<String>,
-}
-
-fn plan_identity_folder_moves(
-    baseline: &BTreeMap<String, BaselineEntry>,
-    selected_remote_root: Option<&str>,
-    remote_by_id: &BTreeMap<&str, &RemoteEntry>,
-    all_live_remote_by_id: &BTreeMap<&str, &RemoteEntry>,
-    live_remote_paths: &BTreeMap<String, PathBuf>,
-    local_entries: &[LocalEntry],
-    plan: &mut ReconcilePlan,
-) -> FolderMovePlanning {
-    let mut result = FolderMovePlanning {
-        effective_remote_paths: live_remote_paths.clone(),
-        effective_baseline_paths: BTreeMap::new(),
-        pending_inbound_transforms: Vec::new(),
-        claimed_local_paths: HashSet::new(),
-        contained_remote_ids: HashSet::new(),
-        contained_baseline_ids: HashSet::new(),
-    };
-    let mut folders = baseline
-        .iter()
-        .filter(|(_, entry)| entry.kind.eq_ignore_ascii_case("folder"))
-        .collect::<Vec<_>>();
-    folders.sort_by(|(left_id, left), (right_id, right)| {
-        left.relative_path
-            .components()
-            .count()
-            .cmp(&right.relative_path.components().count())
-            .then_with(|| left.relative_path.cmp(&right.relative_path))
-            .then_with(|| left_id.cmp(right_id))
-    });
-
-    let mut selected_roots = Vec::<PathBuf>::new();
-    for (folder_id, saved_root) in folders {
-        if selected_roots
-            .iter()
-            .any(|root| saved_root.relative_path.starts_with(root))
-        {
-            continue;
-        }
-        let Some(remote_root) = remote_by_id.get(folder_id.as_str()) else {
-            // The ordinary root remote-deletion branch below owns the one
-            // user-visible review. Suppress all saved descendants now so they
-            // cannot emit their own reviews or fall through into UploadNew.
-            contain_folder_deletion_descendants(
-                folder_id,
-                baseline,
-                live_remote_paths,
-                &saved_root.relative_path,
-                &mut result,
-            );
-            selected_roots.push(saved_root.relative_path.clone());
-            continue;
-        };
-        let Some(live_root) = live_remote_paths.get(folder_id) else {
-            continue;
-        };
-        if remote_root.kind != RemoteEntryKind::Folder {
-            reserve_folder_identity_review(
-                baseline,
-                live_remote_paths,
-                local_entries,
-                &saved_root.relative_path,
-                Some(live_root),
-                &[],
-                &mut result,
-                plan,
-                "Drive changed the tracked folder kind.",
-            );
-            selected_roots.push(saved_root.relative_path.clone());
-            continue;
-        }
-        let Some(mut precondition) = folder_move_precondition(baseline, saved_root) else {
-            let locally_present = local_entries
-                .iter()
-                .any(|entry| entry.relative_path == saved_root.relative_path && entry.is_directory);
-            // v1 migration stays passive for an unchanged same-path folder.
-            // A successful ordinary reconciliation will persist its freshly
-            // captured identity. Any path/kind absence change is reviewed,
-            // never inferred from names or descendant bodies.
-            let possible_roots = possible_folder_relocation_roots(
-                folder_id,
-                &saved_root.relative_path,
-                baseline,
-                remote_by_id,
-                local_entries,
-            );
-            if live_root == &saved_root.relative_path
-                && (locally_present || possible_roots.is_empty())
-            {
-                continue;
-            }
-            reserve_folder_identity_review(
-                baseline,
-                live_remote_paths,
-                local_entries,
-                &saved_root.relative_path,
-                Some(live_root),
-                &possible_roots,
-                &mut result,
-                plan,
-                "The saved folder has no NTFS identity yet; complete an unchanged sync before automatic folder moves are enabled.",
-            );
-            selected_roots.push(saved_root.relative_path.clone());
-            continue;
-        };
-
-        let inbound = live_root != &saved_root.relative_path;
-        let source = local_entries
-            .iter()
-            .find(|entry| entry.relative_path == saved_root.relative_path && entry.is_directory);
-        let identity_roots = local_directory_identity_roots(local_entries, &precondition.identity);
-        if inbound {
-            let remote_witness = folder_remote_witness(
-                folder_id,
-                selected_remote_root,
-                remote_by_id,
-                all_live_remote_by_id,
-                live_remote_paths,
-            );
-            let remote_shape_matches = remote_folder_subtree_shape_matches(
-                baseline,
-                remote_by_id,
-                live_remote_paths,
-                &saved_root.relative_path,
-                live_root,
-            );
-            let source_matches = source.is_some_and(|entry| {
-                entry.directory_identity.as_ref() == Some(&precondition.identity)
-                    && folder_subtree_matches_precondition(
-                        &precondition,
-                        &saved_root.relative_path,
-                        local_entries,
-                    )
-            });
-            let resumed = identity_roots.as_slice() == [live_root.clone()]
-                && source.is_none()
-                && !local_entries
-                    .iter()
-                    .any(|entry| entry.relative_path.starts_with(&saved_root.relative_path))
-                && folder_subtree_matches_precondition(&precondition, live_root, local_entries);
-            let destination_empty = !local_entries
-                .iter()
-                .any(|entry| entry.relative_path.starts_with(live_root));
-            if remote_root.revision != saved_root.revision
-                && remote_shape_matches
-                && source_matches
-                && destination_empty
-                && remote_witness.is_some()
-            {
-                precondition.remote_witness = remote_witness;
-                accept_folder_move_paths(
-                    baseline,
-                    live_remote_paths,
-                    &saved_root.relative_path,
-                    live_root,
-                    false,
-                    &mut result,
-                );
-                claim_local_subtree(
-                    &saved_root.relative_path,
-                    local_entries,
-                    &mut result.claimed_local_paths,
-                );
-                result.contained_remote_ids.insert(folder_id.clone());
-                result.contained_baseline_ids.insert(folder_id.clone());
-                result
-                    .pending_inbound_transforms
-                    .push((saved_root.relative_path.clone(), live_root.clone()));
-                plan.actions.push(SyncAction::MoveLocal {
-                    remote_id: folder_id.clone(),
-                    from: saved_root.relative_path.clone(),
-                    to: live_root.clone(),
-                    precondition: DownloadPrecondition::ExactLocal {
-                        content_hash: None,
-                        size_bytes: 0,
-                        is_directory: true,
-                    },
-                    folder_precondition: Some(precondition),
-                });
-            } else if remote_root.revision != saved_root.revision && remote_shape_matches && resumed
-            {
-                // The native root move completed before the prior run stopped.
-                // Its stable directory identity still binds the folder; child
-                // bytes are reconciled below at the new effective paths.
-                accept_folder_move_paths(
-                    baseline,
-                    live_remote_paths,
-                    &saved_root.relative_path,
-                    live_root,
-                    false,
-                    &mut result,
-                );
-                claim_local_subtree(live_root, local_entries, &mut result.claimed_local_paths);
-                result.contained_remote_ids.insert(folder_id.clone());
-                result.contained_baseline_ids.insert(folder_id.clone());
-            } else {
-                reserve_folder_identity_review(
-                    baseline,
-                    live_remote_paths,
-                    local_entries,
-                    &saved_root.relative_path,
-                    Some(live_root),
-                    &identity_roots,
-                    &mut result,
-                    plan,
-                    "The inbound folder move could not prove one unchanged local NTFS directory and an empty safe destination.",
-                );
-            }
-            selected_roots.push(saved_root.relative_path.clone());
-            continue;
-        }
-
-        let source_matches_identity = source
-            .is_some_and(|entry| entry.directory_identity.as_ref() == Some(&precondition.identity));
-        if source_matches_identity {
-            // An unchanged root remains an ordinary tracked folder. Child
-            // updates are planned normally; identity mismatch at the saved
-            // path means delete/recreate and must not silently fall through.
-            continue;
-        }
-        let relocation_roots = identity_roots
-            .iter()
-            .filter(|path| *path != &saved_root.relative_path)
-            .cloned()
-            .collect::<Vec<_>>();
-        let possible_roots = possible_folder_relocation_roots(
-            folder_id,
-            &saved_root.relative_path,
-            baseline,
-            remote_by_id,
-            local_entries,
-        );
-        if source.is_none() && relocation_roots.len() == 1 {
-            let destination = &relocation_roots[0];
-            if remote_root.revision == saved_root.revision
-                && folder_subtree_matches_precondition(&precondition, destination, local_entries)
-                && outbound_folder_destination_is_safe(
-                    live_remote_paths,
-                    remote_by_id,
-                    folder_id,
-                    destination,
-                )
-            {
-                accept_folder_move_paths(
-                    baseline,
-                    live_remote_paths,
-                    &saved_root.relative_path,
-                    destination,
-                    true,
-                    &mut result,
-                );
-                claim_local_subtree(destination, local_entries, &mut result.claimed_local_paths);
-                result.contained_remote_ids.insert(folder_id.clone());
-                result.contained_baseline_ids.insert(folder_id.clone());
-                plan.actions.push(SyncAction::MoveRemote {
-                    remote_id: folder_id.clone(),
-                    from: saved_root.relative_path.clone(),
-                    to: destination.clone(),
-                    base_revision: saved_root.revision,
-                    folder_precondition: Some(precondition),
-                });
-                selected_roots.push(saved_root.relative_path.clone());
-                continue;
-            }
-        }
-        // A missing/mismatched saved root may be deletion, copy, or
-        // delete-and-recreate. If any plausible destination exists, reserve
-        // the full subtree so no child can leak into UploadNew while the user
-        // decides. The identity itself is never guessed from bodies.
-        if source.is_none() && relocation_roots.is_empty() && possible_roots.is_empty() {
-            // This is an ordinary local folder deletion, not an inferred
-            // rename. Let the root create its established one LocalDeletion
-            // review, but reserve all descendants to prevent duplicate child
-            // review/upload resurrection actions.
-            contain_folder_deletion_descendants(
-                folder_id,
-                baseline,
-                live_remote_paths,
-                &saved_root.relative_path,
-                &mut result,
-            );
-            selected_roots.push(saved_root.relative_path.clone());
-            continue;
-        }
-        let mut review_roots = relocation_roots;
-        review_roots.extend(possible_roots);
-        review_roots.sort();
-        review_roots.dedup();
-        reserve_folder_identity_review(
-            baseline,
-            live_remote_paths,
-            local_entries,
-            &saved_root.relative_path,
-            Some(live_root),
-            &review_roots,
-            &mut result,
-            plan,
-            "The local folder path changed but no one-to-one unchanged NTFS directory identity and remote revision proof was available.",
-        );
-        selected_roots.push(saved_root.relative_path.clone());
-    }
-    result
-}
-
-fn contain_folder_deletion_descendants(
-    root_id: &str,
-    baseline: &BTreeMap<String, BaselineEntry>,
-    live_remote_paths: &BTreeMap<String, PathBuf>,
-    root_path: &Path,
-    result: &mut FolderMovePlanning,
-) {
-    for (id, entry) in baseline {
-        if id != root_id && entry.relative_path.starts_with(root_path) {
-            result.contained_baseline_ids.insert(id.clone());
-            result.contained_remote_ids.insert(id.clone());
-            result
-                .claimed_local_paths
-                .insert(entry.relative_path.clone());
-        }
-    }
-    for (id, path) in live_remote_paths {
-        if id != root_id && path.starts_with(root_path) {
-            result.contained_remote_ids.insert(id.clone());
-        }
-    }
-}
-
-fn folder_move_precondition(
-    baseline: &BTreeMap<String, BaselineEntry>,
-    root: &BaselineEntry,
-) -> Option<FolderMovePrecondition> {
-    let identity = root.directory_identity.clone()?;
-    let mut entries = BTreeMap::new();
-    for saved in baseline
-        .values()
-        .filter(|entry| entry.relative_path.starts_with(&root.relative_path))
-    {
-        let tail = saved
-            .relative_path
-            .strip_prefix(&root.relative_path)
-            .ok()?
-            .to_path_buf();
-        let is_directory = match saved.kind.as_str() {
-            "folder" => true,
-            "file" => false,
-            _ => return None,
-        };
-        entries.insert(
-            tail,
-            FolderMoveEntry {
-                content_hash: saved.content_hash.clone(),
-                is_directory,
-                directory_identity: if is_directory {
-                    Some(saved.directory_identity.clone()?)
-                } else {
-                    None
-                },
-            },
-        );
-    }
-    entries
-        .contains_key(Path::new(""))
-        .then_some(FolderMovePrecondition {
-            identity,
-            entries,
-            remote_witness: None,
-        })
-}
-
 pub fn folder_subtree_matches_precondition(
     precondition: &FolderMovePrecondition,
     root: &Path,
     local_entries: &[LocalEntry],
 ) -> bool {
-    let actual = local_entries
+    folder_move_entries(root, local_entries) == precondition.entries
+}
+
+fn folder_move_entries(
+    root: &Path,
+    local_entries: &[LocalEntry],
+) -> BTreeMap<PathBuf, FolderMoveEntry> {
+    local_entries
         .iter()
         .filter(|entry| entry.relative_path.starts_with(root))
         .map(|entry| {
@@ -1271,12 +1098,13 @@ pub fn folder_subtree_matches_precondition(
                 },
             )
         })
-        .collect::<BTreeMap<_, _>>();
-    actual == precondition.entries
+        .collect()
 }
 
-fn folder_remote_witness(
+/// `ids` are the folder and what is in it.
+fn folder_remote_witness<'a>(
     root_id: &str,
+    ids: impl Iterator<Item = &'a str>,
     selected_remote_root: Option<&str>,
     remote_by_id: &BTreeMap<&str, &RemoteEntry>,
     all_live_remote_by_id: &BTreeMap<&str, &RemoteEntry>,
@@ -1287,24 +1115,17 @@ fn folder_remote_witness(
     if root.kind != RemoteEntryKind::Folder {
         return None;
     }
-    let entries = remote_by_id
-        .iter()
-        .filter_map(|(id, entry)| {
-            remote_paths
-                .get(*id)
-                .filter(|path| path.starts_with(&root_path))
-                .map(|path| {
-                    (
-                        (*id).to_string(),
-                        FolderRemoteWitnessEntry {
-                            parent_id: entry.parent_id.clone(),
-                            relative_path: path.clone(),
-                            kind: entry.kind.clone(),
-                            revision: entry.revision,
-                            content_hash: entry.content_hash.clone(),
-                        },
-                    )
-                })
+    let entries = ids
+        .filter_map(|id| {
+            let (entry, path) = (remote_by_id.get(id)?, remote_paths.get(id)?);
+            let entry = FolderRemoteWitnessEntry {
+                parent_id: entry.parent_id.clone(),
+                relative_path: path.clone(),
+                kind: entry.kind.clone(),
+                revision: entry.revision,
+                content_hash: entry.content_hash.clone(),
+            };
+            Some((id.to_string(), entry))
         })
         .collect::<BTreeMap<_, _>>();
     let selected_root_ancestry = match selected_remote_root {
@@ -1375,8 +1196,11 @@ pub fn capture_folder_remote_witness(
         .filter(|entry| !entry.trashed)
         .map(|entry| (entry.id.as_str(), entry))
         .collect::<BTreeMap<_, _>>();
+    let root = paths.get(root_id)?;
+    let ids = paths.iter().filter(|(_, path)| path.starts_with(root));
     folder_remote_witness(
         root_id,
+        ids.map(|(id, _)| id.as_str()),
         selected_remote_root,
         &remote_by_id,
         &all_live_remote_by_id,
@@ -1399,244 +1223,30 @@ pub fn folder_remote_witness_matches(
         == Some(expected.clone())
 }
 
-fn local_directory_identity_roots(
-    local_entries: &[LocalEntry],
-    identity: &crate::DirectoryIdentity,
-) -> Vec<PathBuf> {
-    let mut roots = local_entries
-        .iter()
-        .filter(|entry| entry.is_directory && entry.directory_identity.as_ref() == Some(identity))
-        .map(|entry| entry.relative_path.clone())
-        .collect::<Vec<_>>();
-    roots.sort();
-    roots.dedup();
-    roots
-}
-
-fn possible_folder_relocation_roots(
-    folder_id: &str,
-    old_root: &Path,
-    baseline: &BTreeMap<String, BaselineEntry>,
-    remote_by_id: &BTreeMap<&str, &RemoteEntry>,
-    local_entries: &[LocalEntry],
-) -> Vec<PathBuf> {
-    let mut roots = local_entries
-        .iter()
-        .filter(|entry| entry.is_directory && entry.relative_path != old_root)
-        .filter(|entry| {
-            !baseline.iter().any(|(id, saved)| {
-                id.as_str() != folder_id
-                    && saved.kind.eq_ignore_ascii_case("folder")
-                    && saved.relative_path == entry.relative_path
-                    && remote_by_id.contains_key(id.as_str())
-            })
-        })
-        .map(|entry| entry.relative_path.clone())
-        .collect::<Vec<_>>();
-    roots.sort();
-    roots.dedup();
-    roots
-}
-
-fn remote_folder_subtree_shape_matches(
-    baseline: &BTreeMap<String, BaselineEntry>,
-    remote_by_id: &BTreeMap<&str, &RemoteEntry>,
-    live_remote_paths: &BTreeMap<String, PathBuf>,
-    old_root: &Path,
-    live_root: &Path,
+/// A verified download may be published while Drive still holds this body for
+/// this item, also under another name. It is published and recorded under the
+/// planned name, and the next pass renames it instead of transferring it again.
+pub fn download_is_current(
+    current: &[RemoteEntry],
+    selected_root: Option<&str>,
+    planned: &RemoteEntry,
+    planned_path: &Path,
 ) -> bool {
-    let expected_ids = baseline
-        .iter()
-        .filter(|(_, entry)| entry.relative_path.starts_with(old_root))
-        .map(|(id, _)| id.as_str())
-        .collect::<BTreeSet<_>>();
-    let actual_ids = remote_by_id
-        .keys()
-        .filter_map(|id| {
-            live_remote_paths
-                .get(*id)
-                .is_some_and(|path| path.starts_with(live_root))
-                .then_some(*id)
-        })
-        .collect::<BTreeSet<_>>();
-    expected_ids == actual_ids
-        && expected_ids.into_iter().all(|id| {
-            let Some(saved) = baseline.get(id) else {
-                return false;
-            };
-            let Some(remote) = remote_by_id.get(id) else {
-                return false;
-            };
-            let Some(path) = live_remote_paths.get(id) else {
-                return false;
-            };
-            let Ok(tail) = saved.relative_path.strip_prefix(old_root) else {
-                return false;
-            };
-            path == &live_root.join(tail)
-                && matches!(
-                    (&remote.kind, saved.kind.as_str()),
-                    (RemoteEntryKind::Folder, "folder") | (RemoteEntryKind::File, "file")
-                )
-        })
-}
-
-fn outbound_folder_destination_is_safe(
-    live_remote_paths: &BTreeMap<String, PathBuf>,
-    remote_by_id: &BTreeMap<&str, &RemoteEntry>,
-    moving_id: &str,
-    destination: &Path,
-) -> bool {
-    let parent = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty());
-    let parent_is_remote_folder = match parent {
-        None => true,
-        Some(parent) => remote_by_id.iter().any(|(id, entry)| {
-            entry.kind == RemoteEntryKind::Folder
-                && live_remote_paths
-                    .get(*id)
-                    .is_some_and(|path| path == parent)
-        }),
+    let Ok(paths) = crate::map_remote_paths(current, selected_root) else {
+        return false;
     };
-    parent_is_remote_folder
-        && !live_remote_paths.iter().any(|(id, path)| {
-            id != moving_id && (path == destination || path.starts_with(destination))
-        })
-}
-
-fn accept_folder_move_paths(
-    baseline: &BTreeMap<String, BaselineEntry>,
-    live_remote_paths: &BTreeMap<String, PathBuf>,
-    old_root: &Path,
-    destination: &Path,
-    outbound: bool,
-    result: &mut FolderMovePlanning,
-) {
-    for (id, saved) in baseline
+    let has_body = current.iter().any(|row| {
+        row.id == planned.id
+            && !row.trashed
+            && paths.contains_key(&row.id)
+            && row.kind == planned.kind
+            && row.content_hash == planned.content_hash
+            && row.size_bytes == planned.size_bytes
+    });
+    let taken = paths
         .iter()
-        .filter(|(_, entry)| entry.relative_path.starts_with(old_root))
-    {
-        let tail = saved
-            .relative_path
-            .strip_prefix(old_root)
-            .expect("starts_with checked");
-        result
-            .effective_baseline_paths
-            .insert(id.clone(), destination.join(tail));
-    }
-    if outbound {
-        for (id, path) in live_remote_paths
-            .iter()
-            .filter(|(_, path)| path.starts_with(old_root))
-        {
-            let tail = path.strip_prefix(old_root).expect("starts_with checked");
-            result
-                .effective_remote_paths
-                .insert(id.clone(), destination.join(tail));
-        }
-    }
-}
-
-fn claim_local_subtree(
-    root: &Path,
-    local_entries: &[LocalEntry],
-    claimed_local_paths: &mut HashSet<PathBuf>,
-) {
-    for entry in local_entries
-        .iter()
-        .filter(|entry| entry.relative_path.starts_with(root))
-    {
-        claimed_local_paths.insert(entry.relative_path.clone());
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn reserve_folder_identity_review(
-    baseline: &BTreeMap<String, BaselineEntry>,
-    live_remote_paths: &BTreeMap<String, PathBuf>,
-    local_entries: &[LocalEntry],
-    old_root: &Path,
-    live_root: Option<&PathBuf>,
-    relocation_roots: &[PathBuf],
-    result: &mut FolderMovePlanning,
-    plan: &mut ReconcilePlan,
-    reason: &str,
-) {
-    for (id, saved) in baseline
-        .iter()
-        .filter(|(_, entry)| entry.relative_path.starts_with(old_root))
-    {
-        result.contained_baseline_ids.insert(id.clone());
-        result.contained_remote_ids.insert(id.clone());
-        result
-            .claimed_local_paths
-            .insert(saved.relative_path.clone());
-    }
-    if let Some(live_root) = live_root {
-        for (id, _) in live_remote_paths
-            .iter()
-            .filter(|(_, path)| path.starts_with(live_root))
-        {
-            result.contained_remote_ids.insert(id.clone());
-        }
-    }
-    let mut roots = BTreeSet::from([old_root.to_path_buf()]);
-    if let Some(live_root) = live_root {
-        roots.insert(live_root.clone());
-    }
-    roots.extend(relocation_roots.iter().cloned());
-    for root in roots {
-        claim_local_subtree(&root, local_entries, &mut result.claimed_local_paths);
-    }
-    let mut item = review(
-        ReviewKind::PathConflict,
-        old_root,
-        &format!(
-            "{reason} This check made no additional move, upload, download, or overwrite in this folder; inspect it and recheck."
-        ),
-        vec![
-            ReviewAction::RenameLocalCopy,
-            ReviewAction::OpenConflictCopies,
-        ],
-    );
-    item.is_directory = true;
-    item.descendant_count = baseline
-        .values()
-        .filter(|entry| entry.relative_path.starts_with(old_root))
-        .count()
-        .saturating_sub(1);
-    plan.reviews.push(item);
-}
-
-fn effective_local_entries<'a>(
-    local_entries: &'a [LocalEntry],
-    pending_inbound_transforms: &[(PathBuf, PathBuf)],
-) -> HashMap<PathBuf, &'a LocalEntry> {
-    let mut entries = local_entries
-        .iter()
-        .map(|entry| (entry.relative_path.clone(), entry))
-        .collect::<HashMap<_, _>>();
-    for (old_root, destination) in pending_inbound_transforms {
-        let moved = local_entries
-            .iter()
-            .filter(|entry| entry.relative_path.starts_with(old_root))
-            .map(|entry| {
-                let tail = entry
-                    .relative_path
-                    .strip_prefix(old_root)
-                    .expect("starts_with checked");
-                (entry.relative_path.clone(), destination.join(tail), entry)
-            })
-            .collect::<Vec<_>>();
-        for (old_path, _, _) in &moved {
-            entries.remove(old_path);
-        }
-        for (_, new_path, entry) in moved {
-            entries.insert(new_path, entry);
-        }
-    }
-    entries
+        .any(|(id, path)| id != &planned.id && path == planned_path);
+    has_body && !taken
 }
 
 fn unique_file_rename_candidates<'a>(
@@ -1675,24 +1285,22 @@ fn same_baseline_and_local(common: &BaselineEntry, local: &LocalEntry) -> bool {
     if baseline_is_directory {
         // Legacy v1 rows deliberately allow an unchanged observation at the
         // same path so the next successful baseline can capture an identity.
-        // They never enter `plan_identity_folder_moves` for an automatic move.
-        common.directory_identity.is_none() || local.directory_identity == common.directory_identity
+        // They are never found at another path.
+        is_still_folder(common.directory_identity.as_ref(), local)
     } else {
         local.content_hash == common.content_hash
     }
 }
 
+/// Whether this local folder is the one that was saved for its path.
+pub(crate) fn is_still_folder(saved: Option<&crate::DirectoryIdentity>, here: &LocalEntry) -> bool {
+    let here = here.directory_identity.as_ref();
+    saved.is_none_or(|saved| here.is_some_and(|here| saved.is_still(here)))
+}
+
 fn descendants(path: &Path, entries: &[LocalEntry]) -> usize {
     entries
         .iter()
-        .filter(|entry| entry.relative_path.starts_with(path))
-        .count()
-        .saturating_sub(1)
-}
-
-fn baseline_descendants(path: &Path, baseline: &BTreeMap<String, BaselineEntry>) -> usize {
-    baseline
-        .values()
         .filter(|entry| entry.relative_path.starts_with(path))
         .count()
         .saturating_sub(1)
@@ -1723,7 +1331,7 @@ fn local_deletion_review(path: &Path, descendant_count: usize, is_directory: boo
         ReviewKind::LocalDeletion,
         path,
         if is_directory {
-            "Deleted locally. Folder trash stays disabled until Drive supports conditional recursive deletion; restore the local copy to keep this mirror safe."
+            "This folder was deleted here. A whole folder is not deleted in Drive automatically. To delete it there too, move it to the trash in Drive on the web, then choose Recheck review. To keep it, choose Restore local copy."
         } else {
             "Deleted locally. Choose whether to move the Drive file to trash or restore the local copy."
         },
@@ -1734,7 +1342,7 @@ fn local_deletion_review(path: &Path, descendant_count: usize, is_directory: boo
     item
 }
 
-fn remote_deletion_review(path: &Path, descendant_count: usize) -> ReviewItem {
+fn remote_deletion_review(path: &Path, descendant_count: usize, is_directory: bool) -> ReviewItem {
     let mut item = review(
         ReviewKind::RemoteDeletion,
         path,
@@ -1742,19 +1350,8 @@ fn remote_deletion_review(path: &Path, descendant_count: usize) -> ReviewItem {
         vec![ReviewAction::RemoveLocalCopy, ReviewAction::RestoreToDrive],
     );
     item.descendant_count = descendant_count;
+    item.is_directory = is_directory;
     item
-}
-
-fn delete_edit_review(summary: &str, path: &Path) -> ReviewItem {
-    review(
-        ReviewKind::DeleteEditConflict,
-        path,
-        summary,
-        vec![
-            ReviewAction::OpenConflictCopies,
-            ReviewAction::RestoreToDrive,
-        ],
-    )
 }
 
 fn content_conflict_review(local_path: &Path, conflict_path: &Path) -> ReviewItem {
@@ -1772,11 +1369,11 @@ fn content_conflict_review(local_path: &Path, conflict_path: &Path) -> ReviewIte
     item
 }
 
-fn path_conflict_review(path: &Path) -> ReviewItem {
+fn path_conflict_review(path: &Path, summary: String) -> ReviewItem {
     review(
         ReviewKind::PathConflict,
         path,
-        "Local and Drive paths changed concurrently. Neither location is overwritten.",
+        &summary,
         vec![
             ReviewAction::RenameLocalCopy,
             ReviewAction::OpenConflictCopies,
@@ -1784,11 +1381,23 @@ fn path_conflict_review(path: &Path) -> ReviewItem {
     )
 }
 
+pub(crate) fn folder_may_be_another(saved: &Path, now: &Path) -> ReviewItem {
+    let mut item = path_conflict_review(
+        saved,
+        format!(
+            "{now} may be this folder, renamed or moved here. If it is, give it its old name and place again. If it is another one, move its files into a new folder and delete {now}. Then choose Recheck review.",
+            now = shown(now)
+        ),
+    );
+    item.is_directory = true;
+    item
+}
+
 fn new_remote_collision_review(path: &Path) -> ReviewItem {
     review(
         ReviewKind::PathConflict,
         path,
-        "Drive has a new item at this local path. The existing local bytes are preserved until you choose a location.",
+        folders::NAME_TAKEN_HERE,
         vec![
             ReviewAction::RenameLocalCopy,
             ReviewAction::OpenConflictCopies,
@@ -1811,15 +1420,6 @@ fn remote_path_compatibility_review(issue: &RemotePathIssue) -> ReviewItem {
     }
 }
 
-/// True only for the persistent path compatibility reviews created from
-/// remote manifests or local filesystem inspection.
-/// The desktop shell uses this distinction to clear a path-only review after a
-/// planning-only recheck sees a compatible manifest, without treating a
-/// deletion or conflict review as resolved.
-pub fn is_path_compatibility_review(item: &ReviewItem) -> bool {
-    item.kind == ReviewKind::UnsafePath
-        && (item.id.starts_with("remote-path:") || item.id.starts_with("local-path:"))
-}
 #[cfg(test)]
 #[path = "mirror_tests.rs"]
 mod tests;

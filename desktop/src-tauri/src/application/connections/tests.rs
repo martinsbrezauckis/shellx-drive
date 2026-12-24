@@ -7,6 +7,7 @@ use shellx_drive_desktop_core::{
 use super::*;
 
 mod lifecycle;
+mod missing_folder;
 mod persistence;
 mod view;
 
@@ -364,6 +365,18 @@ fn missing_other_disk_allows_existing_sync_but_blocks_new_folder_admission() {
         .manager
         .validate_local_folder(&next, &next_root)
         .is_err());
+}
+
+#[test]
+fn a_connection_whose_own_folder_is_gone_can_choose_another_one() {
+    let harness = Harness::fresh();
+    harness.preferences();
+    let id = harness.add("Work", "work@example.test");
+    let gone = harness.pair(&id, "work@example.test", "work");
+    std::fs::remove_dir(&gone).unwrap();
+    let next = harness.directory.path().join("next");
+    std::fs::create_dir(&next).unwrap();
+    harness.manager.validate_local_folder(&id, &next).unwrap();
 }
 
 #[test]

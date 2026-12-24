@@ -41,9 +41,7 @@ impl StreamLimits {
             .remaining_quota
             .is_some_and(|remaining| quota_charge > remaining)
         {
-            return Err(ApiError::Validation(
-                "quota exceeded while streaming WebDAV PUT".to_string(),
-            ));
+            return Err(ApiError::workspace_full());
         }
         i64::try_from(received).map_err(|_| {
             ApiError::PayloadTooLarge("WebDAV PUT exceeds supported range".to_string())

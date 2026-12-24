@@ -360,7 +360,8 @@ fn startup_reconnect_pause_and_root_add_remove_state_cover_every_configured_root
     let (mut state, owned_id, shared_id) = two_root_state();
     let cold_start = MirrorCoordinator::new(state.clone());
     assert_eq!(cold_start.status(false), SyncStatus::NeedsReconnect);
-    assert_eq!(cold_start.status(true), SyncStatus::Synced);
+    // Neither location has completed a sync yet.
+    assert_eq!(cold_start.status(true), SyncStatus::Syncing);
     let startup_run = cold_start.begin_run().unwrap();
     assert_eq!(startup_run.configured_pair_ids().unwrap().len(), 2);
     drop(startup_run);

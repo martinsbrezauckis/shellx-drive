@@ -26,8 +26,10 @@ desktop/src-tauri/src/application/unix_candidate_recovery/identity_tests.rs
 CHANGELOG.md
 Cargo.lock
 Cargo.toml
+rust-toolchain.toml
 LICENSE
 NOTICE
+THIRD-PARTY-NOTICES.txt
 desktop/mirror-core/src/credentials/desktop_agent.rs
 desktop/mirror-core/src/credentials/unix/registry_validation.rs
 desktop/mirror-core/src/credentials/unix/registry_tests.rs
@@ -223,6 +225,8 @@ desktop/src-tauri/src/application/desktop_agent/poller/recovery/cancellation.rs
 desktop/src-tauri/src/application/desktop_agent/poller/recovery/cancellation_tests.rs
 desktop/src-tauri/src/application/desktop_agent/dispatcher_tests.rs
 desktop/src-tauri/src/application/desktop_agent/poller.rs
+desktop/src-tauri/src/application/desktop_agent/retirement.rs
+desktop/src-tauri/src/application/desktop_agent/retirement/tests.rs
 desktop/src-tauri/src/application/desktop_agent/poller/recovery.rs
 desktop/src-tauri/src/application/desktop_agent/poller/revocation.rs
 src/routes/desktop_agent/disconnect.rs
@@ -261,9 +265,13 @@ desktop/mirror-core/src/coordinator.rs
 desktop/mirror-core/src/coordinator/disconnect.rs
 desktop/mirror-core/src/coordinator/pair_management.rs
 desktop/mirror-core/src/coordinator/sync_run.rs
+desktop/mirror-core/src/coordinator/finish_pass.rs
 desktop/mirror-core/src/coordinator_tests.rs
 desktop/mirror-core/src/coordinator_tests/all_roots.rs
 desktop/mirror-core/src/coordinator_tests/disconnect.rs
+desktop/mirror-core/src/coordinator_tests/notifications.rs
+desktop/mirror-core/src/coordinator_tests/recheck.rs
+desktop/mirror-core/src/coordinator_tests/finish_pass.rs
 desktop/mirror-core/src/coordinator_tests/run_snapshot.rs
 desktop/mirror-core/src/coordinator_tests/run_snapshot/scoped_root.rs
 desktop/mirror-core/src/credentials.rs
@@ -281,8 +289,11 @@ desktop/mirror-core/src/http/manifest_budget.rs
 desktop/mirror-core/src/lib.rs
 desktop/mirror-core/src/local_scan.rs
 desktop/mirror-core/src/mirror.rs
+desktop/mirror-core/src/mirror/folders.rs
 desktop/mirror-core/src/mirror_tests.rs
+desktop/mirror-core/src/mirror_tests/convergence.rs
 desktop/mirror-core/src/mirror_tests/upload_plan_witness.rs
+desktop/mirror-core/src/mirror_tests/unsynced_names.rs
 desktop/mirror-core/src/model.rs
 desktop/mirror-core/src/pair_profiles.rs
 desktop/mirror-core/src/pair_profiles_tests.rs
@@ -348,6 +359,9 @@ desktop/scripts/verify-linux-trusted-common.py
 desktop/scripts/verify-linux-trusted-release.py
 desktop/scripts/verify-macos-terminal-attestation.py
 desktop/scripts/verify-windows-gui-subsystem.mjs
+desktop/scripts/appimage-before-pack.py
+desktop/scripts/appimage-start-check.sh
+desktop/scripts/windows-pe-imports.mjs
 desktop/scripts/windows-artifact-identity.ps1
 desktop/scripts/windows-artifact-sign-command.sh
 desktop/scripts/windows-artifact-sign.ps1
@@ -381,6 +395,7 @@ desktop/src-tauri/icons/icon.icns
 desktop/src-tauri/icons/icon.ico
 desktop/src-tauri/icons/icon.png
 desktop/src-tauri/icons/icon.svg
+desktop/src-tauri/installer-english.nsh
 desktop/src-tauri/installer-hooks.nsh
 desktop/src-tauri/src/main.rs
 desktop/src-tauri/src/application.rs
@@ -388,6 +403,7 @@ desktop/src-tauri/src/application/sync_terminal.rs
 desktop/src-tauri/src/application/sync_terminal/conformance_tests.rs
 desktop/src-tauri/src/application/sync_terminal/failure.rs
 desktop/src-tauri/src/application/sync_terminal/failure_tests.rs
+desktop/src-tauri/src/application/sync_terminal/refused_item_tests.rs
 desktop/src-tauri/src/application/sync_terminal/session.rs
 desktop/src-tauri/src/application/sync_terminal/session_tests.rs
 desktop/src-tauri/src/application/sync_terminal/session_tests/add_root.rs
@@ -403,6 +419,7 @@ desktop/src-tauri/src/application/linux/auth/recovery.rs
 desktop/src-tauri/src/application/linux/candidate.rs
 desktop/src-tauri/src/application/linux/candidate/recovery.rs
 desktop/src-tauri/src/application/linux/disconnect.rs
+desktop/src-tauri/src/application/linux/disconnect/tests.rs
 desktop/src-tauri/src/application/linux/mod.rs
 desktop/src-tauri/src/application/linux/reconcile.rs
 desktop/src-tauri/src/application/linux/reconcile/baseline.rs
@@ -411,8 +428,6 @@ desktop/src-tauri/src/application/linux/reconcile/baseline_tests/final_manifest.
 desktop/src-tauri/src/application/linux/reconcile/baseline_tests/selected_root.rs
 desktop/src-tauri/src/application/linux/reconcile/conflict_tests.rs
 desktop/src-tauri/src/application/linux/reconcile/conflicts.rs
-desktop/src-tauri/src/application/linux/reconcile/convergence.rs
-desktop/src-tauri/src/application/linux/reconcile/convergence/tests.rs
 desktop/src-tauri/src/application/linux/reconcile/local.rs
 desktop/src-tauri/src/application/linux/reconcile/move_tests.rs
 desktop/src-tauri/src/application/linux/reconcile/operations.rs
@@ -459,6 +474,7 @@ desktop/src-tauri/src/application/macos/shell/tray_sync.rs
 desktop/src-tauri/src/application/macos/sync.rs
 desktop/src-tauri/src/application/macos/sync/all_roots.rs
 desktop/src-tauri/src/application/macos/sync/baseline.rs
+desktop/src-tauri/src/application/macos/sync/baseline_tests.rs
 desktop/src-tauri/src/application/macos/sync/conflict_tests.rs
 desktop/src-tauri/src/application/macos/sync/conflicts.rs
 desktop/src-tauri/src/application/macos/sync/executor.rs
@@ -499,6 +515,7 @@ desktop/src-tauri/src/application/unix_uninstall.rs
 desktop/src-tauri/src/application/unix_uninstall/remote.rs
 desktop/src-tauri/src/application/unix_uninstall/remote/tests.rs
 desktop/src-tauri/src/application/unix_uninstall/remote/identity_tests.rs
+desktop/src-tauri/src/application/unix_uninstall/remote/ended_session_tests.rs
 desktop/src-tauri/src/application/unix_uninstall/remote/retirement.rs
 desktop/src-tauri/src/application/unix_uninstall/remote/retirement/tests.rs
 desktop/src-tauri/src/application/view.rs
@@ -587,6 +604,7 @@ desktop/src-tauri/src/session_identity/durable_keys.rs
 desktop/src-tauri/src/session_identity/durable_keys/tests.rs
 desktop/src-tauri/src/session_identity/tests.rs
 desktop/src-tauri/tauri.conf.json
+desktop/src-tauri/linux-preinst.sh
 desktop/src-tauri/tauri.linux.conf.json
 desktop/src-tauri/tauri.macos.conf.json
 desktop/updater-verifier/Cargo.toml
@@ -687,6 +705,7 @@ src/public_client_binding/tests.rs
 src/routes/admin.rs
 src/routes/admin_canonical_content.rs
 src/routes/agent_access.rs
+src/routes/agent_access/tests.rs
 src/routes/app_tokens.rs
 src/routes/backups.rs
 src/routes/backups/catalog.rs
@@ -701,6 +720,7 @@ src/routes/backups/worker.rs
 src/routes/backups/worker/provenance.rs
 src/routes/backups/worker/tests.rs
 src/routes/backups/worker/tests/archive_binding.rs
+src/routes/backups/worker/tests/maintenance.rs
 src/routes/backups/worker/tests/retention.rs
 src/routes/blob_publication.rs
 src/routes/blob_response.rs
@@ -804,6 +824,7 @@ src/routes/shares/public_content/thumbnail.rs
 src/routes/shares/request_helpers.rs
 src/routes/sync.rs
 src/routes/sync/chunks.rs
+src/routes/sync/delivery_tests.rs
 src/routes/sync/delta.rs
 src/routes/sync/mobile_metadata.rs
 src/routes/sync_roots.rs
@@ -845,6 +866,7 @@ src/server/admin_response_guard.rs
 src/server/admin_response_guard/self_removal_completion.rs
 src/server/admin_response_guard/tests.rs
 src/server/detached_mutation_tests.rs
+src/server/dropped_versions.rs
 src/server/governors.rs
 src/server/governors/backup_work.rs
 src/server/governors/blocking.rs
@@ -852,6 +874,7 @@ src/server/governors/blocking/password.rs
 src/server/governors/drop_upload.rs
 src/server/governors/json_ingress.rs
 src/server/governors/public_stream.rs
+src/server/governors/sync_response.rs
 src/server/governors/tests.rs
 src/server/governors/tests/blocking.rs
 src/server/governors/tests/drop_upload.rs
@@ -970,10 +993,12 @@ src/storage/backups/restore_file_metadata/derived_name_tests.rs
 src/storage/backups/restore_file_metadata/tests.rs
 src/storage/backups/restore_jobs.rs
 src/storage/backups/restore_legacy.rs
+src/storage/backups/restore_rehearsal.rs
 src/storage/backups/restore_human_item_sharing.rs
 src/storage/backups/restore_support.rs
 src/storage/backups/restore_topology.rs
 src/storage/backups/restore_topology_tests.rs
+src/storage/backups/restore_v2.rs
 src/storage/backups/restore_validation.rs
 src/storage/backups/security_continuity.rs
 src/storage/backups/tests.rs
@@ -1047,7 +1072,6 @@ src/storage/file_destination/move_depth.rs
 src/storage/file_destination/move_policy.rs
 src/storage/file_destination/names.rs
 src/storage/file_destination/replacement.rs
-src/storage/file_destination/restore.rs
 src/storage/file_state.rs
 src/storage/files.rs
 src/storage/files/complete_tree.rs
@@ -1111,6 +1135,7 @@ src/storage/password_resets.rs
 src/storage/public_rate_limit_cache.rs
 src/storage/quota_reservations.rs
 src/storage/revisions.rs
+src/storage/revisions/dropped_content.rs
 src/storage/revisions/mutations.rs
 src/storage/revisions/tests.rs
 src/storage/schema.rs
@@ -1157,6 +1182,7 @@ src/storage/uploads/advancement.rs
 src/storage/uploads/completion.rs
 src/storage/uploads/completion_outcome.rs
 src/storage/uploads/completion_tests.rs
+src/storage/uploads/idle_tests.rs
 src/storage/uploads/lifecycle.rs
 src/storage/uploads/sessions.rs
 src/storage/webdav.rs
@@ -1308,6 +1334,9 @@ desktop/src-tauri/src/application/update_service/lifecycle/persistence_tests.rs
 src/storage/auxiliary_storage/metadata_label_tests.rs
 desktop/vendor/tauri-plugin-updater-2.10.1-macos-backport/src/updater/tls_validation_tests.rs
 docs/public/site/manual/drive/index.html
+docs/public/site/manual/drive/assets/drive-add-server-014.webp
+docs/public/site/manual/drive/assets/drive-edit-server-014.webp
+docs/public/site/manual/drive/assets/drive-servers-014.webp
 docs/public/site/manual/drive/drive.css
 docs/public/site/manual/drive/drive.js
 desktop/mirror-core/src/http/desktop_agent/desktop-agent-claim-set-paused.json
@@ -1335,7 +1364,6 @@ desktop/src-tauri/src/application/macos/candidate_recovery/publication.rs
 desktop/src-tauri/src/application/macos/candidate_recovery/tests.rs
 desktop/src-tauri/src/application/macos/pairing/replacement.rs
 desktop/src-tauri/src/application/macos/pairing/replacement/tests.rs
-desktop/src-tauri/src/application/macos/sync/admission.rs
 desktop/src-tauri/src/application/macos/sync/polling.rs
 desktop/src-tauri/src/application/connection_runtime.rs
 desktop/src-tauri/src/application/unix_candidate_recovery/prior.rs
@@ -1347,6 +1375,7 @@ desktop/src-tauri/src/windows/session_credentials/publication/tests.rs
 desktop/ui/connection-management.mjs
 desktop/src-tauri/src/application/connections/tests/view.rs
 desktop/src-tauri/src/application/connections/tests/lifecycle.rs
+desktop/src-tauri/src/application/connections/tests/missing_folder.rs
 desktop/src-tauri/src/windows/remote_revocations/direct_retirement.rs
 desktop/src-tauri/src/windows/remote_revocations/direct_retirement/tests.rs
 

@@ -181,6 +181,7 @@ POST /workspaces/{workspace_id}/trash/empty
 POST /files/{file_id}/star
 POST /files/{file_id}/unstar
 GET /search?q=
+GET /browse/files?scope=&limit=&cursor=
 GET /recent
 GET /shared
 GET /starred
@@ -241,6 +242,7 @@ POST /workspaces/{workspace_id}/folder-templates/{template_id}/apply
 DELETE /workspaces/{workspace_id}/folder-templates/{template_id}
 GET /office/status
 POST /office/files/{file_id}/open
+GET /office/launch/{handoff}
 POST /office/files/{file_id}/save
 GET /office/sessions/{token}
 GET /office/sessions/{token}/package
@@ -259,6 +261,7 @@ PROPFIND /dav/{workspace_id}
 PROPFIND /dav/{workspace_id}/{path}
 MKCOL /dav/{workspace_id}/{path}
 GET /dav/{workspace_id}/{path}
+HEAD /dav/{workspace_id}/{path}
 PUT /dav/{workspace_id}/{path}
 DELETE /dav/{workspace_id}/{path}
 MOVE /dav/{workspace_id}/{path}
@@ -570,7 +573,10 @@ kind-specific limited counts, booleans, statuses, opaque ids, or authorized
 display labels. They do not carry paths, URLs, logs, raw errors, provider
 credentials, device credential hashes, or command secrets.
 `prepare_review_action` and `confirm_review_action` payloads require the exact
-`pair_id`, `review_id`, and action; their readback echoes that pair binding.
+`pair_id`, `review_id`, and action; confirm also requires the
+`prepared_confirmation_id` and `fingerprint` returned by prepare. Their readback
+echoes that pair binding. The [agent reference](../../skill/shellx-drive/reference.md#remote-desktop-actions)
+lists every command kind and payload.
 `review_confirmed` also binds `prepared_confirmation_id`,
 `update_install` to `candidate_id`, and `local_folder_dispatch` or
 `drive_dispatch` to `{ "dispatched": true, "pair_id"? }`. Explicit submitted
@@ -730,8 +736,8 @@ not provide workspace membership or WebDAV access.
 | GET | `/files` | List files visible to the actor. Each file carries `size_bytes` (current stored content byte length; `null` for folders) and `folder_size_bytes` (recursive current-body bytes; `null` for files). This legacy unpaged list returns HTTP 413 if the combined visible workspace files and item-shared roots exceed 10,000; use `GET /browse/files` for paged browsing. |
 | POST | `/files` | Create a file or folder. Editors and owners can write. Body: `workspace_id`, `name`, `kind` (`file`/`folder`), optional `parent_id`, `content`, and optional `path` — a relative path (e.g. `a/b/c.txt`) whose intermediate folders are created idempotently under the target parent, used for folder uploads. Each `path` segment is validated (no `..`, absolute, empty, separator, or control characters); traversal is rejected. |
 | PATCH | `/files/{file_id}` | Rename, move, relabel, or update custom metadata. Body: optional `name`, `parent_id` (move under another folder), `move_to_root` (`true` moves the item to the workspace root), `labels`, `custom_metadata`, optimistic `base_revision`, and `collision_policy` (`keep_both`, `cancel`, or `replace`; omitted is `keep_both`). Metadata is stored and indexed atomically: at most 64 unique normalized labels (64 UTF-8 bytes each, 8 KiB serialized total) and a JSON object of at most 64 KiB, depth 16, 4,096 nodes, 2,048 keys, 512 arrays, and 4,096 scalars. When supplied, a stale `base_revision` returns `409` before mutation. On an active-sibling collision, `keep_both` atomically derives a final name; `cancel` returns `409` without mutation; file-on-file `replace` additionally requires the exact `replace_target_id` and `replace_target_revision` plus source `base_revision`, retains the destination item's ID/history, and trashes the source. The returned `file` is authoritative. Use `move_to_root: true` rather than `parent_id: null` to move to the root — JSON/serde cannot distinguish an explicit `null` from an absent `parent_id`, so a bare `null` is treated as "no move". Any accepted change advances the sync revision. |
-| DELETE | `/files/{file_id}` | **New in this release.** Permanently delete a file or folder (recursive for folders) and ref-count-clean the underlying blob. Requires write permission. Returns `204`. This is irreversible, unlike `/trash`. |
-| GET | `/files/{file_id}/content` | Serve server-readable file content inline. **New in this release:** sets `Content-Type` by extension, `Content-Disposition: inline`, and `Accept-Ranges: bytes`, and honors a `Range` request header (returns `206 Partial Content`). Requires read permission. |
+| DELETE | `/files/{file_id}` | Permanently delete a file or folder (recursive for folders) and ref-count-clean the underlying blob. Requires write permission. Returns `204`. This is irreversible, unlike `/trash`. |
+| GET | `/files/{file_id}/content` | Serve server-readable file content inline. Sets `Content-Type` by extension, `Content-Disposition: inline`, and `Accept-Ranges: bytes`, and honors a `Range` request header (returns `206 Partial Content`). Requires read permission. |
 | GET | `/files/{file_id}/download` | Serve file content as an authenticated, disk-streamed attachment. Agent/API clients may use this route directly. |
 | POST | `/files/{file_id}/download` | Authorize a native browser download and return a 120-second, one-use `/downloads/files/{ticket}` capability. The authenticated request carries no file body; the platform download manager receives the disk stream without a JavaScript `Blob`. |
 | PUT | `/files/{file_id}/content` | Replace content with optimistic `base_revision`; conflict creates a conflict copy. |
@@ -759,14 +765,14 @@ not provide workspace membership or WebDAV access.
 | POST | `/uploads/preflight` | Advisory batch preflight before session creation. Body: `workspace_id`, optional `parent_id`, and up to 512 `{ name, size, path? }` rows. Returns aggregate quota fit plus duplicate and path-blocker conflicts without creating sessions. For an item-scoped editor without workspace Read access, `current_file_bytes`, `quota_bytes`, and `remaining_bytes` are null; `fits` remains available. The create route rechecks quota and `duplicate_policy`, so clients must not treat preflight as a reservation. |
 | POST | `/uploads/resumable` | Start one of two bounded session types. A new-file session supplies `workspace_id`, `name`, **required `total_size`** (0..=2 GiB), optional `parent_id`, validated relative `path`, and optional `duplicate_policy`: omitted/`keep_both` atomically derives a final name, `cancel` rejects a collision (legacy `skip` is accepted), and `replace` is valid only with explicit `target_file_id` plus `base_revision`. An existing-file replacement supplies that exact target/revision pair and may omit `duplicate_policy` for compatibility or use `replace`; it rejects `keep_both`/`cancel`. Drive derives workspace, parent, and name from the live target row. Admission enforces actor/session limits and reserves quota capacity before body transfer. |
 | GET | `/uploads/resumable/{upload_id}` | Inspect resumable upload state, including `received_bytes`, completion state, created/updated `file_id`, and persisted replacement target/base intent. Receipt linkage remains internal. |
-| PUT | `/uploads/resumable/{upload_id}/content?offset=&finish=` | Preferred browser transport. Append one raw `application/octet-stream` chunk, maximum 8 MiB. Wrong/stale offsets and concurrent writes return HTTP 409; the client reconciles with `GET` and retries from acknowledged `received_bytes`. `finish=true` publishes only at the exact declared size. Replacement completion atomically advances the target revision and completes the session. If `base_revision` is stale, Drive leaves the target unchanged, stores the uploaded bytes as a conflict file, and returns that file plus `conflict` metadata. Retrying the terminal request returns the original file, receipt, and conflict metadata without another mutation. |
-| PUT | `/uploads/resumable/{upload_id}` | Compatibility JSON transport with the same create/replacement completion semantics. Append a maximum-8-MiB decoded chunk using `offset`, either text `content` or binary-safe `content_base64`, and optional `finish`. Existing clients remain supported; browser uploads use the raw route to avoid Base64 expansion. |
+| PUT | `/uploads/resumable/{upload_id}/content?offset=&finish=` | Preferred browser transport. Append one raw `application/octet-stream` chunk, maximum 8 MiB. Wrong/stale offsets and concurrent writes return HTTP 409; the client reconciles with `GET` and retries from acknowledged `received_bytes`. `finish=true` publishes only at the exact declared size. Replacement completion atomically advances the target revision and completes the session. If `base_revision` is stale, Drive leaves the target unchanged, stores the uploaded bytes as a conflict file, and returns HTTP 200 with that file plus `conflict` metadata; a null `conflict` means the target was replaced. Retrying the terminal request returns the original file, receipt, and conflict metadata without another mutation. |
+| PUT | `/uploads/resumable/{upload_id}` | Compatibility JSON transport with the same create/replacement completion semantics. Append one chunk; the whole JSON body is limited to 2 MiB (about 1.5 MiB before Base64). Uses `offset`, either text `content` or binary-safe `content_base64`, and optional `finish`. Existing clients remain supported; browser uploads use the raw route to avoid Base64 expansion. |
 | GET | `/workspaces/{workspace_id}/uploads` | List the caller's resumable upload sessions in the workspace; administrators can list all sessions. |
 | POST | `/uploads/resumable/{upload_id}/cancel` | Cancel an incomplete upload session under the same per-session write lock and remove its partial body. |
 | POST | `/admin/uploads/cleanup` | Admin cleanup for old incomplete/canceled upload sessions. |
 | POST | `/files/{file_id}/trash` | Mark a live file as trashed. An already-trashed target returns `400 validation_error` without a revision, timestamp, or receipt change. |
-| POST | `/files/{file_id}/restore` | Restore a trashed file. An already-live target returns `400 validation_error` without a revision, timestamp, or receipt change. |
-| POST | `/workspaces/{workspace_id}/trash/empty` | **New in this release.** Permanently delete only trashed subtrees whose full contents passed the workspace retention cutoff; recent items remain. Requires write permission. Returns `{"deleted": N, "retained": N, "retained_items": [{"file_id": "...", "name": "..."}]}`. |
+| POST | `/files/{file_id}/restore` | Restore a trashed file. A folder comes back with what was moved to Trash together with it; items inside that were trashed earlier stay in Trash. An already-live target returns `400 validation_error` without a revision, timestamp, or receipt change. |
+| POST | `/workspaces/{workspace_id}/trash/empty` | Permanently delete only trashed subtrees whose full contents passed the workspace retention cutoff; recent items remain. Requires write permission. Returns `{"deleted": N, "retained": N, "retained_items": [{"file_id": "...", "name": "..."}]}`. |
 | POST | `/files/{file_id}/star` | Mark an unstarred file starred. An already-starred target returns `400 validation_error` without a timestamp or receipt change. |
 | POST | `/files/{file_id}/unstar` | Clear the starred marker. An already-unstarred target returns `400 validation_error` without a timestamp or receipt change. |
 | GET | `/search?q=` | Ranked full-text search over visible indexed files. Returns the first 100 matches in backward-compatible `files` plus rich `results` with rank, snippet, and matched fields. `has_more` indicates additional matches outside this bounded first page. |
@@ -774,7 +780,7 @@ not provide workspace membership or WebDAV access.
 | GET | `/recent` | Recent visible files. |
 | GET | `/shared` | Actor-specific files from workspaces where the actor is a non-owner member. |
 | GET | `/starred` | Starred visible files. |
-| GET | `/activity` | Recent activity, **scoped in this release to the actor's visible workspaces** (previously system-wide). |
+| GET | `/activity` | Recent activity in the actor's visible workspaces. |
 | GET | `/notifications` | Actor-scoped notification inbox with `unread_count` and recent notification rows. |
 | GET | `/notifications?unread_only=true` | Actor-scoped unread notifications only. |
 | POST | `/notifications/{notification_id}/read` | Mark one notification read and write `notification.read`. |
@@ -932,7 +938,7 @@ under `desktop/`.
 | POST | `/pub/shares/{share_id}/content` | Backward-compatible public download (JSON body `{ "password": ..., "path"?: ... }`), used by the HTML guest page; disk-streamed and range-capable. |
 | POST | `/drops` | Create a password-protected guest upload drop for a workspace. `expires_in_seconds` must be positive, within the workspace Drop TTL limit, and yield a supported RFC 3339 expiry year (at most 9999). |
 | GET | `/workspaces/{workspace_id}/drops` | List managed upload drops for a workspace. Authenticated Write response includes `inbox_file_id` for each Drop; it is `null` until the first admitted upload and can point to a moved or trashed folder until the next admission repairs it. The owner UI offers **Open inbox** only for a live root folder. |
-| PATCH | `/drops/{drop_id}` | Update drop name, password, expiry, or revoked state. A supplied `expires_in_seconds` follows the same positive TTL and supported-date limits as creation. |
+| PATCH | `/drops/{drop_id}` | Update drop name, password, or expiry. A supplied `expires_in_seconds` follows the same positive TTL and supported-date limits as creation. |
 | POST | `/drops/{drop_id}/revoke` | Revoke an upload drop. |
 | GET | `/pub/drops/{drop_id}` | Browser guest upload page for a live drop. |
 | POST | `/pub/drops/{drop_id}/preflight` | Exchange the current Drop password (UTF-8 encoded as standard Base64 in `X-ShellX-Drop-Password-B64`) for a one-hour HMAC-signed `access_token`. The token is bound to the requesting client's separate proof-of-possession secret and the Drop's live authorization fingerprint, carries no Drop metadata, and creates no upload session. Browser clients receive the secret only as an HttpOnly cookie; native clients use the contract below. Keep the token in memory and send it over HTTPS in the documented request header, leaving URLs and logs free of credentials. Revocation, expiry, password rotation, or server-secret rotation invalidates it. |
@@ -995,6 +1001,8 @@ password until an owner rotates it; rotation must use the current minimum.
   denied. This is a best-effort UI policy: a browser necessarily receives the
   bytes it renders, so it is not DRM.
 - `recipient_note` — optional, bounded owner text shown on the guest page.
+- The response and every owner list and update carry `password_required`. When it
+  is `false`, anyone who has the link can open it.
 - `max_uses` — optional integer from 1 to 1,000,000. Each fresh successful
   metadata visit consumes one use and receives an opaque, short-lived access
   grant for that browser session. Existing grants remain usable, while another
@@ -1206,10 +1214,8 @@ dot-dot segments.
 
 ## Office Edit Bridge
 
-**v0.1.1 scope:** Online Office editing is post-v0.1.1. The launch provider is
-unconfigured and the web affordance is hidden. The preparatory routes below
-define the later integration contract; they are not v0.1.1 launch behavior or
-acceptance evidence.
+Drive has no built-in Office editor. The web app shows **Edit online** only when
+the administrator has configured a provider.
 
 | Method | Route | Purpose |
 | --- | --- | --- |
@@ -1315,6 +1321,7 @@ browsing.
 | PROPFIND | `/dav/{workspace_id}/{path}` | Return nested file/folder metadata; `Depth: 1` adds a folder's direct children, and `Depth: infinity` adds bounded descendants. |
 | MKCOL | `/dav/{workspace_id}/{path}` | Create a nested folder under an existing folder. |
 | GET | `/dav/{workspace_id}/{path}` | Disk-stream one nested regular file; supports HTTP `Range`. |
+| HEAD | `/dav/{workspace_id}/{path}` | Return the headers of a full GET without the body. Ignores `Range` and does not count as a download. |
 | PUT | `/dav/{workspace_id}/{path}` | Create or overwrite one nested regular file. |
 | DELETE | `/dav/{workspace_id}/{path}` | Trash a nested file or folder through the normal Drive trash path. |
 | MOVE | `/dav/{workspace_id}/{path}` | Rename or move a nested file/folder. `Destination` must stay inside the same WebDAV workspace. |

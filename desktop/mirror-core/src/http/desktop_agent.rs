@@ -251,6 +251,11 @@ impl DriveHttpClient {
             )
             .send_with_cycle_budget(self.cycle_budget.as_ref())
             .await?;
+        // Drive no longer has this device enrolled, for example when the answer
+        // to an earlier revoke was lost. Remote control of it is off.
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
         require_success(response).await.map(|_| ())
     }
 

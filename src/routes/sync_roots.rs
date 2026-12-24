@@ -1,6 +1,7 @@
 use axum::{
     extract::{Path, Query, State},
     http::HeaderMap,
+    response::Response,
     routing::{get, post},
     Json, Router,
 };
@@ -13,6 +14,7 @@ use crate::{
         RevalidateSyncRootsRequest, RevalidateSyncRootsResponse, SyncRootManifestResponse,
         SyncRootPageResponse, SyncRootsResponse,
     },
+    routes::metadata_response::guarded_sync_json,
     server::AppState,
 };
 
@@ -116,9 +118,10 @@ async fn sync_root_manifest(
     headers: HeaderMap,
     Path(root_id): Path<String>,
     Query(query): Query<SyncRootManifestQuery>,
-) -> ApiResult<Json<SyncRootManifestResponse>> {
+) -> ApiResult<Response> {
     let expected_access_generation = required_access_generation(query)?;
     let (actor, credential) = require_drive_actor_with_credential(&state, &headers)?;
+    let permit = state.sync_response(&actor.email).await?;
     let (root, files, next_cursor) =
         state
             .storage
@@ -137,12 +140,16 @@ async fn sync_root_manifest(
     } else {
         "full_desktop_sync"
     };
-    Ok(Json(SyncRootManifestResponse {
-        root,
-        mode: mode.to_string(),
-        next_cursor,
-        files,
-    }))
+    guarded_sync_json(
+        permit,
+        || SyncRootManifestResponse {
+            root,
+            mode: mode.to_string(),
+            next_cursor,
+            files,
+        },
+        || Ok(()),
+    )
 }
 
 #[cfg(test)]

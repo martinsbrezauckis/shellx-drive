@@ -35,6 +35,7 @@ use super::{
     blob_response::{
         is_initial_content_request, serve_blob_file_with_guard_after_open, Disposition,
     },
+    metadata_response::guarded_metadata_json_with_permit,
 };
 
 const DEFAULT_EXPIRY_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -605,7 +606,7 @@ async fn agent_tree(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(grant_id): Path<String>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Response> {
     let agent = require_agent_actor(&state, &headers)?;
     state.storage.consume_partitioned_public_rate_limit(
         &agent.token_id,
@@ -614,7 +615,7 @@ async fn agent_tree(
         AGENT_TREE_REQUESTS_PER_MINUTE,
         60,
     )?;
-    let _planning = state.try_metadata_planning(&format!("agent:{}", agent.token_id))?;
+    let planning = state.try_metadata_planning(&format!("agent:{}", agent.token_id))?;
     let (grant, files) =
         state
             .storage
@@ -623,13 +624,20 @@ async fn agent_tree(
     state
         .storage
         .insert_receipt("agent.tree.read", &receipt_actor, Some(&grant_id))?;
-    state.storage.ensure_agent_tree_publication_authorized(
+    guarded_metadata_json_with_permit(
+        &state,
         &agent.principal_id,
-        &agent.token_id,
-        &grant_id,
-        &files,
-    )?;
-    Ok(Json(serde_json::json!({ "grant": grant, "files": files })))
+        planning,
+        || serde_json::json!({ "grant": grant, "files": files }),
+        || {
+            state.storage.ensure_agent_tree_publication_authorized(
+                &agent.principal_id,
+                &agent.token_id,
+                &grant_id,
+                &files,
+            )
+        },
+    )
 }
 
 async fn agent_create_file(
@@ -953,3 +961,6 @@ fn validated_expiry(value: Option<i64>) -> ApiResult<i64> {
 fn agent_receipt_actor(principal_id: &str, token_id: &str) -> String {
     format!("agent:{principal_id}:{token_id}")
 }
+
+#[cfg(test)]
+mod tests;

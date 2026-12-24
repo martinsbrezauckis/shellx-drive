@@ -1,8 +1,8 @@
 //! Revision-bound mutations for confirmed macOS review decisions.
 
 use shellx_drive_desktop_core::{
-    map_remote_paths, restored_remote_response_matches, trashed_remote_response_matches,
-    DesktopError, DriveHttpClient, RemoteEntry, Result as CoreResult, ReviewDecision, ReviewItem,
+    ensure_reviewed_item_is_restorable, trashed_remote_response_matches, DesktopError,
+    DriveHttpClient, RemoteEntry, Result as CoreResult, ReviewDecision, ReviewItem,
 };
 
 use super::{recovery, restore};
@@ -114,36 +114,11 @@ async fn restore_remote(
     remote: &[RemoteEntry],
 ) -> CoreResult<()> {
     require_writer(state, pair)?;
-    let current = remote
-        .iter()
-        .find(|entry| entry.id == baseline.remote_id && entry.trashed)
-        .ok_or_else(|| {
-            DesktopError::InvalidState("Drive no longer has the reviewed trashed item".to_string())
-        })?;
-    if map_remote_paths(remote, pair.remote_root_id.as_deref())?
-        .values()
-        .any(|path| path == &baseline.relative_path)
-    {
-        return Err(DesktopError::InvalidState(
-            "another live Drive item now occupies this restore path; no overwrite was attempted"
-                .to_string(),
-        ));
-    }
+    ensure_reviewed_item_is_restorable(baseline, pair.remote_root_id.as_deref(), remote)?;
     require_terminal_pair(guard, pair)?;
-    let restored = client.restore_file(token, &baseline.remote_id).await?;
-    if !restored_remote_response_matches(
-        &restored,
-        &baseline.remote_id,
-        &pair.workspace_id,
-        current.revision,
-        current,
-    ) {
-        return Err(DesktopError::InvalidState(
-            "Drive did not return the exact restored file and next revision; the review remains pending"
-                .to_string(),
-        ));
-    }
-    Ok(())
+    client
+        .restore_reviewed_item(token, &pair.workspace_id, baseline)
+        .await
 }
 
 fn require_writer(

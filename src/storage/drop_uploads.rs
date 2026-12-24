@@ -142,7 +142,6 @@ impl Storage {
                 let remaining = (*started_at + Duration::seconds(window_seconds) - now)
                     .to_std()
                     .unwrap_or_default();
-                drop(conn);
                 self.public_rate_limit_denials.deny_for(&key, remaining);
                 return Err(ApiError::TooManyRequests);
             }

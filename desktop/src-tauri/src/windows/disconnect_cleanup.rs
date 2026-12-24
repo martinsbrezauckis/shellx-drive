@@ -13,6 +13,7 @@ pub(crate) use local::{
 pub(crate) async fn disconnect_impl(
     app: &tauri::AppHandle,
     runtime: &Runtime,
+    leave_session: bool,
 ) -> Result<DesktopView, String> {
     app.state::<ConnectionManager>()
         .ensure_mutation_allowed()
@@ -70,10 +71,7 @@ pub(crate) async fn disconnect_impl(
         .is_some_and(DisconnectCleanupIntent::remote_retirement_confirmed)
         && state.pair.is_none();
     if !local_cleanup_only {
-        if let Err(error) =
-            crate::application::desktop_agent::revoke_for_pending_disconnect(runtime, &mut state)
-                .await
-        {
+        if let Err(error) = turn_off_agent_control(runtime, &mut state, leave_session).await {
             operation.finish_state(state);
             update_tray(app, runtime);
             return Err(user_error(error));
@@ -90,11 +88,13 @@ pub(crate) async fn disconnect_impl(
             .map(|pair| SessionIdentity::new(pair.server_url.clone(), pair.account_email.clone()));
         let identity = disconnect_identity(session, retained_pair_identity);
         if let Err(error) = disconnect_credentials(runtime, &mut state, identity.as_ref()).await {
-            // The intent remains durable and the retained pair keeps all
-            // credentials until a later Disconnect proves remote retirement.
-            operation.finish_state(state);
-            update_tray(app, runtime);
-            return Err(user_error(error));
+            if !leave_session || !state.abandon_remote_sessions() {
+                // The intent remains durable and the retained pair keeps all
+                // credentials until a later Disconnect proves remote retirement.
+                operation.finish_state(state);
+                update_tray(app, runtime);
+                return Err(user_error(error));
+            }
         }
 
         let mut disconnected = state.clone();
@@ -140,4 +140,25 @@ pub(crate) async fn disconnect_impl(
     invalidate_pending_confirmation(runtime);
     update_tray(app, runtime);
     Ok(runtime.view())
+}
+
+async fn turn_off_agent_control(
+    runtime: &Runtime,
+    state: &mut DesktopState,
+    leave_session: bool,
+) -> CoreResult<()> {
+    let bearer = match runtime
+        .current_session()
+        .and_then(|session| runtime.current_token(&session))
+    {
+        Err(DesktopError::NeedsReconnect | DesktopError::NeedsSetup) => None,
+        bearer => Some(bearer?),
+    };
+    crate::application::desktop_agent::turn_off_for_pending_disconnect(
+        state,
+        bearer.as_deref(),
+        runtime.platform.desktop_agent_credentials(),
+        leave_session,
+    )
+    .await
 }

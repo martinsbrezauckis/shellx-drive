@@ -41,6 +41,7 @@ fn initial_inbound_baseline_persists_and_projects_history_after_another_root() {
         &first,
         &first_guard,
         &[inbound_entry(&first)],
+        &[inbound_entry(&first)],
     )
     .expect("baseline");
     let completed = run

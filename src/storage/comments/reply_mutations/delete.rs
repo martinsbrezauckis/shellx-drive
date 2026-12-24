@@ -15,14 +15,6 @@ use super::super::{
 };
 
 impl Storage {
-    pub fn delete_comment_reply(
-        &self,
-        reply_id: &str,
-        actor_email: &str,
-    ) -> ApiResult<(CommentReply, Receipt)> {
-        self.delete_comment_reply_inner(reply_id, actor_email, None)
-    }
-
     pub(crate) fn delete_comment_reply_authorized(
         &self,
         reply_id: &str,

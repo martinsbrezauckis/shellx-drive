@@ -163,7 +163,6 @@ reject_private_development_path() {
   case "$path" in
     tests|tests/*|*.test.*|\
     package.json|package-lock.json|\
-    .github/workflows/ci-private.yml|.github/workflows/release-candidate-private.yml|\
     scripts/*_check.mjs|scripts/test_orchestration*.mjs|scripts/test_runtime_policy.mjs|\
     scripts/source_size_guard.sh|scripts/e2e_local.sh|scripts/e2e_remote.sh|\
     scripts/drive_ui_smoke.mjs|scripts/drive_mobile_navigation_browser.mjs|\
@@ -259,7 +258,6 @@ const privateHelpers = new Set([
   "drive_rclone_import_protocol.mjs", "live_collaboration_environment.mjs",
   "private_stage_checked.mjs", "private_stage_checked_windows.ps1", "private_secret_file.mjs",
   "desktop-updater-service-contract.mjs", "windows-disconnect-contract-sources.mjs",
-  "ci-private.yml", "release-candidate-private.yml",
 ]);
 if (metadata.scripts !== undefined) {
   if (!metadata.scripts || typeof metadata.scripts !== "object" || Array.isArray(metadata.scripts)) {

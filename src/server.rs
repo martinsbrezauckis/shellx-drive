@@ -28,6 +28,7 @@ use crate::{
 };
 
 pub(crate) mod admin_response_guard;
+mod dropped_versions;
 mod governors;
 mod instance_lock;
 mod request_trace;
@@ -40,8 +41,9 @@ use governors::{
     sync_compute_governor, BackupWorkGovernor, BackupWorkPermit, JsonIngressClass,
     JsonIngressGovernor, PartitionedGovernor, PasswordWorkGovernor, PublicBodyStreamGovernor,
     PublicBodyStreamPermit, PublicDropChunkIngressGovernor, PublicDropFinalizationGovernor,
+    SyncResponseGovernor,
 };
-pub(crate) use governors::{PartitionedPermit, PublicDropChunkIngressPermit};
+pub(crate) use governors::{PartitionedPermit, PublicDropChunkIngressPermit, SyncResponsePermit};
 
 /// How often the background worker drains the job queue in production.
 ///
@@ -84,6 +86,7 @@ pub struct AppState {
     json_ingress: JsonIngressGovernor,
     metadata_planning: PartitionedGovernor,
     sync_compute: PartitionedGovernor,
+    sync_responses: SyncResponseGovernor,
     rclone_export_admission: Arc<tokio::sync::Semaphore>,
     rclone_export: PartitionedGovernor,
     backup_work: BackupWorkGovernor,
@@ -201,6 +204,7 @@ impl AppState {
             json_ingress: JsonIngressGovernor::default(),
             metadata_planning: metadata_planning_governor(),
             sync_compute: sync_compute_governor(),
+            sync_responses: SyncResponseGovernor::default(),
             rclone_export_admission: Arc::new(tokio::sync::Semaphore::new(2)),
             rclone_export: rclone_export_governor(),
             backup_work: BackupWorkGovernor::default(),
@@ -241,13 +245,6 @@ impl AppState {
 
     pub fn data_dir(&self) -> PathBuf {
         self.config.data_dir.clone()
-    }
-
-    /// Run a public share/drop password check within the one-process Argon2
-    /// concurrency bound. Saturation is deliberately a prompt `429`, not a
-    /// queue that lets an attacker accumulate expensive work.
-    pub async fn verify_public_password(&self, encoded: &str, password: &str) -> ApiResult<bool> {
-        self.password_work.verify_public(encoded, password).await
     }
 
     /// Reserve success-independent work first, then serialize failure-budget
@@ -429,6 +426,11 @@ impl AppState {
     /// capability that authorized it. Saturation is rejected instead of queued.
     pub(crate) fn try_metadata_planning(&self, capability: &str) -> ApiResult<PartitionedPermit> {
         self.metadata_planning.try_acquire(capability)
+    }
+
+    /// Wait for a place that a sync listing holds until it is delivered.
+    pub(crate) async fn sync_response(&self, actor_email: &str) -> ApiResult<SyncResponsePermit> {
+        self.sync_responses.acquire(actor_email).await
     }
 
     /// Bound synchronous sync work globally and per actor, and hold capacity
@@ -1081,6 +1083,7 @@ pub fn spawn_background_worker(state: AppState) -> tokio::task::JoinHandle<()> {
         let mut ticker =
             tokio::time::interval(Duration::from_secs(BACKGROUND_WORKER_INTERVAL_SECS));
         let mut ticks_until_reap = 0_u64;
+        let mut freeing = dropped_versions::free_content(&state);
         // If a drain ever overruns the interval, don't stack up bursts of ticks.
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -1088,6 +1091,10 @@ pub fn spawn_background_worker(state: AppState) -> tokio::task::JoinHandle<()> {
             ticker.tick().await;
             drain_background_jobs_once(&state, &data_dir).await;
             upload_cleanup::reconcile_upload_parts_once(&state).await;
+            // Not awaited: a running backup can hold the content lock for long.
+            if freeing.is_finished() {
+                freeing = dropped_versions::free_content(&state);
+            }
             if ticks_until_reap == 0 {
                 reap_stale_uploads_once(&state, &data_dir).await;
                 ticks_until_reap = STALE_UPLOAD_REAPER_INTERVAL_TICKS;

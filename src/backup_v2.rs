@@ -37,6 +37,14 @@ const FREE_SPACE_RESERVE_BYTES: u64 = 16 * 1024 * 1024;
 const PORTABLE_INTEGRITY_FORMAT: &str = "shellx-drive-backup-restore-integrity-v1";
 const PORTABLE_INTEGRITY_VERSION: u8 = 1;
 const MAX_PORTABLE_INTEGRITY_BYTES: u64 = 64 * 1024;
+/// The blob catalog is held in memory. This many can be created, validated and
+/// restored below the packaged service's `MemoryHigh=512M`.
+const MAX_BLOBS: u64 = 150_000;
+/// Upper bound for one serialized blob descriptor and its separator. The
+/// manifest limit is derived from it, so that it always carries `MAX_BLOBS`.
+const MAX_BLOB_DESCRIPTOR_BYTES: u64 = 192;
+/// Archive identity, totals and table descriptors.
+const MAX_MANIFEST_BASE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub struct V2Limits {
@@ -52,11 +60,11 @@ pub struct V2Limits {
 impl Default for V2Limits {
     fn default() -> Self {
         Self {
-            max_manifest_bytes: 1024 * 1024,
+            max_manifest_bytes: MAX_MANIFEST_BASE_BYTES + MAX_BLOBS * MAX_BLOB_DESCRIPTOR_BYTES,
             max_line_bytes: 8 * 1024 * 1024,
             max_tables: 64,
             max_rows: 5_000_000,
-            max_blobs: 1_000_000,
+            max_blobs: MAX_BLOBS,
             max_content_bytes: 8 * 1024 * 1024 * 1024 * 1024,
             max_archive_bytes: 9 * 1024 * 1024 * 1024 * 1024,
         }
@@ -199,6 +207,7 @@ pub(crate) struct V2ExtractedSnapshot {
     pub manifest: V2Manifest,
     pub table_paths: Vec<PathBuf>,
     pub blob_paths: Vec<(String, PathBuf)>,
+    pub archive_bytes: u64,
     pub archive_sha256: String,
     pub portable_metadata: Option<V2PortableMetadata>,
 }
@@ -584,6 +593,21 @@ pub(crate) fn restore_payload_bytes(manifest: &V2Manifest) -> ApiResult<u64> {
         })
 }
 
+/// Size of the manifest [`read_portable_metadata`] would load, or zero if it
+/// would refuse the archive before loading one.
+pub(crate) fn portable_manifest_bytes(archive_path: &Path, limits: V2Limits) -> u64 {
+    let declared_size = || -> ApiResult<u64> {
+        let metadata = fs::symlink_metadata(archive_path)?;
+        if !metadata.file_type().is_file() {
+            return Ok(0);
+        }
+        let header = read_tar_header(&mut File::open(archive_path)?, "manifest header")?;
+        let loadable = header.size <= limits.max_manifest_bytes.min(metadata.len());
+        Ok(if loadable { header.size } else { 0 })
+    };
+    declared_size().unwrap_or(0)
+}
+
 /// Read only the bounded manifest and private integrity envelope needed to
 /// identify a portable archive in a fresh data directory. Restore still calls
 /// [`validate_archive`] and validates every table and blob before installation.
@@ -713,6 +737,7 @@ pub fn validate_archive(
     } else {
         (None, None)
     };
+    drop(manifest_bytes);
     let expected_bytes =
         expected_archive_size(&manifest, manifest_header.size, portable_integrity_bytes)?;
     if expected_bytes != metadata.len() {
@@ -799,6 +824,27 @@ pub(crate) fn extract_archive_validated(
     destination: &Path,
     limits: V2Limits,
 ) -> ApiResult<V2ExtractedSnapshot> {
+    extract_validated(archive_path, expected_schema, destination, limits, true)
+}
+
+/// Validate the whole archive like [`extract_archive_validated`], but write out
+/// only its tables; `blob_paths` stays empty.
+pub(crate) fn extract_tables_validated(
+    archive_path: &Path,
+    expected_schema: &[V2TableSchema],
+    destination: &Path,
+    limits: V2Limits,
+) -> ApiResult<V2ExtractedSnapshot> {
+    extract_validated(archive_path, expected_schema, destination, limits, false)
+}
+
+fn extract_validated(
+    archive_path: &Path,
+    expected_schema: &[V2TableSchema],
+    destination: &Path,
+    limits: V2Limits,
+    with_blobs: bool,
+) -> ApiResult<V2ExtractedSnapshot> {
     let summary = validate_archive(archive_path, expected_schema, limits)?;
     if destination.exists() {
         return Err(ApiError::Conflict);
@@ -806,7 +852,13 @@ pub(crate) fn extract_archive_validated(
     let staging_parent = destination.parent().ok_or_else(|| {
         ApiError::Validation("backup v2 extraction destination has no parent".to_string())
     })?;
-    ensure_restore_free_space(staging_parent, restore_payload_bytes(&summary.manifest)?)?;
+    let required_bytes = if with_blobs {
+        restore_payload_bytes(&summary.manifest)?
+    } else {
+        // The extracted tables and the throwaway database built from them.
+        summary.manifest.totals.table_bytes.saturating_mul(3)
+    };
+    ensure_restore_free_space(staging_parent, required_bytes)?;
     fs::create_dir(destination)?;
     fs_private::set_dir_private(destination)?;
     let table_dir = destination.join("tables");
@@ -850,6 +902,7 @@ pub(crate) fn extract_archive_validated(
         } else {
             None
         };
+        drop((manifest_bytes, summary.manifest));
 
         let mut table_paths = Vec::with_capacity(manifest.tables.len());
         for descriptor in &manifest.tables {
@@ -866,6 +919,17 @@ pub(crate) fn extract_archive_validated(
             )?;
             skip_tar_padding(&mut archive, header.size, "table padding")?;
             table_paths.push(path);
+        }
+
+        if !with_blobs {
+            return Ok(V2ExtractedSnapshot {
+                manifest,
+                table_paths,
+                blob_paths: Vec::new(),
+                archive_bytes: summary.archive_bytes,
+                archive_sha256: summary.archive_sha256,
+                portable_metadata,
+            });
         }
 
         let mut blob_paths = Vec::with_capacity(manifest.blobs.len());
@@ -903,6 +967,7 @@ pub(crate) fn extract_archive_validated(
             manifest,
             table_paths,
             blob_paths,
+            archive_bytes: summary.archive_bytes,
             archive_sha256: archive.finish_hash(),
             portable_metadata,
         })

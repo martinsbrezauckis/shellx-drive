@@ -17,11 +17,11 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use shellx_drive_desktop_core::{
-    ensure_private_staging_directory, ensure_tree_has_no_links, inspect_local_tree,
-    map_remote_paths, resolve_review_decision, restored_remote_response_matches,
-    review_confirmation_fingerprint, reviewed_local_subtree_matches_baseline,
-    reviewed_remote_subtree_matches_baseline, sync_pair_id, trashed_remote_response_matches,
-    ActivityEntry, DesktopError, Result as CoreResult, ReviewDecision, ReviewItem, SyncPair,
+    ensure_private_staging_directory, ensure_reviewed_item_is_restorable, ensure_tree_has_no_links,
+    inspect_local_tree, resolve_review_decision, review_confirmation_fingerprint,
+    reviewed_local_subtree_matches_baseline, reviewed_remote_subtree_matches_baseline,
+    sync_pair_id, trashed_remote_response_matches, ActivityEntry, DesktopError,
+    Result as CoreResult, ReviewDecision, ReviewItem, SyncPair,
 };
 use tauri::{AppHandle, Manager, State};
 
@@ -115,22 +115,8 @@ async fn run_sync_or_recheck(
         .ensure_disconnect_cleanup_complete()
         .map_err(present_error)?;
     let manager = app.state::<ConnectionManager>();
-    let id = manager
-        .id_for_runtime(runtime)
-        .ok_or_else(|| "Drive connection is no longer registered.".to_string())?;
-    {
-        let _admission = manager.admission.lock().await;
-        let state = runtime.coordinator.snapshot();
-        if let Some(base) = state.sync_root_base.as_ref() {
-            manager
-                .validate_existing_connection_folder(&id, base)
-                .map_err(present_error)?;
-        }
-        for pair in state.pairs() {
-            manager
-                .validate_existing_connection_folder(&id, &pair.local_root)
-                .map_err(present_error)?;
-        }
+    if let Err(error) = manager.validate_connection_folders(runtime).await {
+        return settle(app, runtime, Err(error));
     }
     let _permit = manager
         .acquire_sync_permit_for(runtime)
@@ -148,9 +134,6 @@ async fn run_sync_or_recheck(
         .require_candidate_recovery_complete()
         .and_then(|()| runtime.ensure_disconnect_cleanup_complete())
         .map_err(present_error)?;
-    if !recheck {
-        invalidate_pending_confirmation(runtime);
-    }
     if let Err(error) = roots::refresh_authorized_roots(runtime).await {
         if matches!(error, DesktopError::SyncAlreadyRunning) {
             return Err(present_error(error));

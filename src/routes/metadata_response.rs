@@ -15,7 +15,7 @@ use serde::Serialize;
 use crate::{
     error::{ApiError, ApiResult},
     routes::blob_response::guard_bounded_bytes_response_with_total_deadline,
-    server::{AppState, PartitionedPermit},
+    server::{AppState, PartitionedPermit, SyncResponsePermit},
 };
 
 const MAX_METADATA_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -87,6 +87,34 @@ pub(crate) fn guarded_metadata_json_with_limit_and_permit<T: Serialize>(
     terminal_authorization: impl FnOnce() -> ApiResult<()>,
 ) -> ApiResult<Response> {
     let stream_permit = state.try_authenticated_body_stream(actor_email)?;
+    guarded_metadata_json(
+        (planning_permit, stream_permit),
+        max_encoded_bytes,
+        value,
+        terminal_authorization,
+    )
+}
+
+/// Sync listings hold the place they waited for, see [`AppState::sync_response`].
+pub(crate) fn guarded_sync_json<T: Serialize>(
+    permit: SyncResponsePermit,
+    value: impl FnOnce() -> T,
+    terminal_authorization: impl FnOnce() -> ApiResult<()>,
+) -> ApiResult<Response> {
+    guarded_metadata_json(
+        permit,
+        MAX_METADATA_RESPONSE_BYTES,
+        value,
+        terminal_authorization,
+    )
+}
+
+fn guarded_metadata_json<G: Send + 'static, T: Serialize>(
+    guard: G,
+    max_encoded_bytes: usize,
+    value: impl FnOnce() -> T,
+    terminal_authorization: impl FnOnce() -> ApiResult<()>,
+) -> ApiResult<Response> {
     let encoded = encode_limited(&value(), max_encoded_bytes)?;
     terminal_authorization()?;
     let mut response = Body::empty().into_response();
@@ -102,7 +130,7 @@ pub(crate) fn guarded_metadata_json_with_limit_and_permit<T: Serialize>(
     Ok(guard_bounded_bytes_response_with_total_deadline(
         response,
         encoded,
-        (planning_permit, stream_permit),
+        guard,
         Duration::from_secs(10 * 60),
     ))
 }

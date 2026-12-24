@@ -74,11 +74,6 @@
     return payload;
   }
 
-  function workspaceRoleLabel(role) {
-    return ({ owner: "Owner", editor: "Can edit", viewer: "Can view" })[role]
-      || String(role || "Member").replaceAll("_", " ");
-  }
-
   function shareExpiryLabel(seconds) {
     const value = Number(seconds || 0);
     if (!value) return "does not expire";

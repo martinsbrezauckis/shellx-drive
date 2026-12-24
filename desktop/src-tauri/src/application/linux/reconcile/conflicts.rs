@@ -5,7 +5,7 @@ use super::*;
 // Keep cancellation and filesystem authority explicit at the conflict dispatch boundary.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn materialize_conflict_copies(
-    run: &SyncRun,
+    run: &mut SyncRun,
     cycle_budget: &mut SyncCycleBudget,
     client: &DriveHttpClient,
     token: &str,
@@ -13,20 +13,30 @@ pub(super) async fn materialize_conflict_copies(
     guard: &UnixRootGuard,
     sync_root: &SyncRoot,
     remote: &[RemoteEntry],
-    plan: &ReconcilePlan,
+    plan: &mut ReconcilePlan,
 ) -> CoreResult<()> {
     let actions = content_conflict_copy_actions(plan)?;
     cycle_budget.admit(remote, &actions)?;
     if actions.is_empty() {
         return Ok(());
     }
-    let reviews =
-        execute_actions(run, client, token, pair, guard, sync_root, remote, &actions).await?;
-    if let Some(review) = reviews.first() {
-        return Err(DesktopError::InvalidState(format!(
-            "Drive could not safely create the planned conflict copy at {}; no local file was overwritten",
-            review.relative_path.display()
-        )));
+    for action in &actions {
+        let copy = std::slice::from_ref(action);
+        let result =
+            execute_actions(run, client, token, pair, guard, sync_root, remote, copy).await;
+        let reviews = match result {
+            Err(error) if run.record_refused_item(&error, remote, Utc::now()) => {
+                plan.drop_unwritten_conflict(action);
+                continue;
+            }
+            result => result?,
+        };
+        if let Some(review) = reviews.first() {
+            return Err(DesktopError::InvalidState(format!(
+                "Drive could not safely create the planned conflict copy at {}; no local file was overwritten",
+                review.relative_path.display()
+            )));
+        }
     }
     Ok(())
 }

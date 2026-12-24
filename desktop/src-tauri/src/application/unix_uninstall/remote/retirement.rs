@@ -65,7 +65,7 @@ where
             })
             .ok_or_else(|| {
                 DesktopError::Credential(
-                    "a saved remote session has no same-account retirement bearer; credentials were kept"
+                    "This computer's saved sign-in is missing, so Drive could not be told to end its session."
                         .into(),
                 )
             })?;

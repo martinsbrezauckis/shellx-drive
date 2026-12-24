@@ -9,6 +9,15 @@ mod all_roots;
 #[path = "coordinator_tests/disconnect.rs"]
 mod disconnect;
 
+#[path = "coordinator_tests/notifications.rs"]
+mod notifications;
+
+#[path = "coordinator_tests/recheck.rs"]
+mod recheck;
+
+#[path = "coordinator_tests/finish_pass.rs"]
+mod finish_pass;
+
 #[test]
 fn durable_intermediate_state_does_not_release_the_reservation() {
     let coordinator = MirrorCoordinator::new(DesktopState::default());

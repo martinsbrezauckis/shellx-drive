@@ -52,7 +52,6 @@ impl Storage {
                 .map(|(_, started)| *started + Duration::seconds(window_seconds) - now)
                 .and_then(|remaining| remaining.to_std().ok())
                 .unwrap_or_default();
-            drop(conn);
             self.public_rate_limit_denials.deny_for(&key, remaining);
             return Err(ApiError::TooManyRequests);
         }

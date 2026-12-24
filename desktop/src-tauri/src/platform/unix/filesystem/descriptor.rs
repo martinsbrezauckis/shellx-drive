@@ -51,6 +51,24 @@ pub(super) fn acquire(
     })
 }
 
+/// Whether this path still names the exact folder. A deleted, moved or replaced
+/// folder is an answer here, not an error.
+pub(super) fn is_exact_folder(
+    root: &Path,
+    expected: Option<&DirectoryIdentity>,
+) -> CoreResult<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match open_absolute_directory(root) {
+        Err(DesktopError::Io(error)) if matches!(error.kind(), NotFound | NotADirectory) => {
+            Ok(false)
+        }
+        directory => {
+            let current = directory_identity(&directory?)?;
+            Ok(expected.is_none_or(|expected| expected == &current))
+        }
+    }
+}
+
 pub(super) fn local_regular_entry(
     guard: &UnixRootGuard,
     relative: &Path,
@@ -121,7 +139,21 @@ pub(super) fn local_directory_identity(
         };
         directory = open_directory_at(&directory, component)?;
     }
-    directory_identity(&directory)
+    let identity = directory_identity(&directory)?;
+    // Only for the folders in the root. The root itself was saved without a birth
+    // time and must stay equal. macOS never gives a number to another folder,
+    // and programs can change a birth time there.
+    #[cfg(target_os = "linux")]
+    let identity = identity.born(birth_time(&directory)?);
+    Ok(identity)
+}
+
+/// Nanoseconds, or zero on a file system that does not keep a birth time.
+#[cfg(target_os = "linux")]
+fn birth_time(directory: &fs::File) -> CoreResult<u64> {
+    let born = directory.metadata()?.created().ok();
+    let born = born.and_then(|born| born.duration_since(std::time::UNIX_EPOCH).ok());
+    Ok(born.map_or(0, |born| born.as_nanos() as u64))
 }
 
 pub(super) fn create_private_staging_file(

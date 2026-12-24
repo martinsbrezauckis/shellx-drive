@@ -80,7 +80,8 @@
 
   function sessionReference(id) {
     const compact = String(id || "").replaceAll("-", "");
-    return compact ? compact.slice(0, 8).toUpperCase() : "Unavailable";
+    // Session ids start with their creation time; only the end tells two apart.
+    return compact ? compact.slice(-8).toUpperCase() : "Unavailable";
   }
 
   function sessionIssuerLabel(issuer) {
@@ -102,7 +103,8 @@
   function browserDeviceLabel(userAgent) {
     const value = String(userAgent || "");
     if (!value) return "Browser not recorded";
-    const browser = value.match(/Edg\/([\d.]+)/) ? "Edge"
+    const browser = value.startsWith("ShellX-Drive-Desktop/") ? "ShellX Drive app"
+      : value.match(/Edg\/([\d.]+)/) ? "Edge"
       : value.match(/Firefox\/([\d.]+)/) ? "Firefox"
         : value.match(/(?:Chrome|CriOS)\/([\d.]+)/) ? "Chrome"
           : value.includes("Safari/") && value.includes("Version/") ? "Safari"
@@ -110,7 +112,7 @@
     const platform = /Windows/i.test(value) ? "Windows"
       : /Android/i.test(value) ? "Android"
         : /iPhone|iPad/i.test(value) ? "iPhone or iPad"
-          : /Mac OS X|Macintosh/i.test(value) ? "macOS"
+          : /Mac OS X|Macintosh|macOS/i.test(value) ? "macOS"
             : /Linux/i.test(value) ? "Linux"
               : "unknown device";
     return `${browser} on ${platform}`;

@@ -1,7 +1,5 @@
 use std::{
-    fs,
     io::{Cursor, Read},
-    path::Path,
     time::Duration,
 };
 
@@ -12,7 +10,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    converge_sync_roots, mirror::SIMPLE_EXISTING_REPLACEMENT_LIMIT, DesktopError,
+    converge_sync_roots, mirror::SIMPLE_EXISTING_REPLACEMENT_LIMIT,
+    response_binding::restored_remote_response_matches, BaselineEntry, DesktopError,
     RemoteSessionRecord, Result, SyncCycleBudget, SyncRoot, SyncRootKind, MAX_DISCOVERY_ROOTS,
 };
 
@@ -24,6 +23,30 @@ pub const MAX_SYNC_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_SYNC_JSON_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SYNC_RESPONSE_ITEMS: usize = 10_000;
 const MAX_ENVELOPE_JSON_BYTES: usize = 2 * 1024 * 1024;
+/// Names this app and its system in the owner's list of signed-in devices.
+const USER_AGENT: &str = if cfg!(target_os = "windows") {
+    concat!(
+        "ShellX-Drive-Desktop/",
+        env!("CARGO_PKG_VERSION"),
+        " (Windows)"
+    )
+} else if cfg!(target_os = "macos") {
+    concat!(
+        "ShellX-Drive-Desktop/",
+        env!("CARGO_PKG_VERSION"),
+        " (macOS)"
+    )
+} else {
+    concat!(
+        "ShellX-Drive-Desktop/",
+        env!("CARGO_PKG_VERSION"),
+        " (Linux)"
+    )
+};
+/// Bounds a whole small request, and the silence between two reads of any body.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
+/// Slowest average rate at which a body may arrive before Drive gives up on it.
+const SLOWEST_BODY_BYTES_PER_SECOND: u64 = 16 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Workspace {
@@ -72,16 +95,6 @@ pub struct RemoteFile {
     pub trashed: bool,
     pub content_hash: Option<String>,
     pub size_bytes: Option<i64>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct RemoteChange {
-    pub id: i64,
-    pub workspace_id: String,
-    pub kind: String,
-    pub entity_type: String,
-    pub entity_id: String,
-    pub created_at: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -166,8 +179,9 @@ impl DriveHttpClient {
         let http = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(45))
-            .user_agent("ShellX-Drive-Desktop/0.1.0")
+            .timeout(REQUEST_TIMEOUT)
+            .read_timeout(REQUEST_TIMEOUT)
+            .user_agent(USER_AGENT)
             .build()?;
         Ok(Self {
             base_url,
@@ -263,18 +277,6 @@ impl DriveHttpClient {
         authenticated_login_outcome(self.normalized_url(), login)
     }
 
-    pub async fn validate_session(&self, bearer_token: &str) -> Result<String> {
-        let response = self
-            .authorized(Method::GET, "/auth/me", bearer_token)
-            .send_with_cycle_budget(self.cycle_budget.as_ref())
-            .await?;
-        let response = require_success(response).await?;
-        let me: MeResponse = self
-            .decode_json_limited(response, MAX_ENVELOPE_JSON_BYTES, "session validation")
-            .await?;
-        Ok(me.actor)
-    }
-
     pub async fn list_workspaces(&self, bearer_token: &str) -> Result<Vec<Workspace>> {
         let response = self
             .authorized(Method::GET, "/sync/workspaces", bearer_token)
@@ -309,17 +311,6 @@ impl DriveHttpClient {
             .decode_json_limited(response, MAX_SYNC_JSON_BYTES, "sync root discovery")
             .await?;
         validate_sync_root_discovery(discovery)
-    }
-
-    /// Browse one bounded page of available roots. A page is presentation data;
-    /// pairing revalidates the selected root separately before publication.
-    pub async fn discover_sync_root_page(
-        &self,
-        bearer_token: &str,
-        cursor: Option<&str>,
-    ) -> Result<SyncRootPage> {
-        self.discover_sync_root_page_limited(bearer_token, cursor, 50)
-            .await
     }
 
     pub async fn discover_sync_root_page_limited(
@@ -468,6 +459,7 @@ impl DriveHttpClient {
             .http
             .request(Method::GET, self.sync_root_manifest_url(requested_root)?)
             .bearer_auth(bearer_token)
+            .timeout(body_time_limit(MAX_SYNC_JSON_BYTES as u64))
             .send_with_cycle_budget(self.cycle_budget.as_ref())
             .await?;
         let response = require_success(response).await?;
@@ -502,35 +494,6 @@ impl DriveHttpClient {
         validate_workspace_manifest(workspace_id, manifest)
     }
 
-    pub async fn workspace_changes(
-        &self,
-        bearer_token: &str,
-        workspace_id: &str,
-        cursor: i64,
-    ) -> Result<(i64, Vec<RemoteChange>)> {
-        let response = self
-            .authorized(
-                Method::GET,
-                &format!(
-                    "/sync/workspaces/{workspace_id}/changes?cursor={}",
-                    cursor.max(0)
-                ),
-                bearer_token,
-            )
-            .send_with_cycle_budget(self.cycle_budget.as_ref())
-            .await?;
-        let response = require_success(response).await?;
-        let changes: ChangesResponse = self
-            .decode_json_limited(response, MAX_SYNC_JSON_BYTES, "workspace changes")
-            .await?;
-        if changes.changes.len() > MAX_SYNC_RESPONSE_ITEMS {
-            return Err(DesktopError::InvalidState(format!(
-                "Drive change response exceeds the {MAX_SYNC_RESPONSE_ITEMS}-item limit"
-            )));
-        }
-        Ok((changes.next_cursor, changes.changes))
-    }
-
     /// Streams a download to a caller-provided sink. The desktop shell writes
     /// the chunks to an owned temporary file, hashes them, then atomically
     /// publishes only a verified body. No full remote file needs to be held in
@@ -543,11 +506,7 @@ impl DriveHttpClient {
         mut sink: impl FnMut(&[u8]) -> std::io::Result<()>,
     ) -> Result<()> {
         let response = self
-            .authorized(
-                Method::GET,
-                &format!("/files/{file_id}/content"),
-                bearer_token,
-            )
+            .download_request(bearer_token, file_id, expected_size)
             .send_with_cycle_budget(self.cycle_budget.as_ref())
             .await?;
         let mut response = require_success(response).await?;
@@ -558,9 +517,7 @@ impl DriveHttpClient {
             sink(&chunk)?;
         }
         if received != expected_size {
-            return Err(DesktopError::InvalidState(format!(
-                "Drive download ended at {received} bytes but the manifest expected {expected_size}"
-            )));
+            return Err(DesktopError::ChangedDuringSync);
         }
         Ok(())
     }
@@ -584,6 +541,20 @@ impl DriveHttpClient {
             .await?;
         let envelope: FileEnvelope = self.decode_success_json(response, "folder create").await?;
         Ok(envelope.file)
+    }
+
+    fn download_request(
+        &self,
+        bearer_token: &str,
+        file_id: &str,
+        expected_size: u64,
+    ) -> reqwest::RequestBuilder {
+        self.authorized(
+            Method::GET,
+            &format!("/files/{file_id}/content"),
+            bearer_token,
+        )
+        .timeout(body_time_limit(expected_size))
     }
 
     /// Upload a new body. New large/binary files use the existing resumable
@@ -617,28 +588,6 @@ impl DriveHttpClient {
         }
         self.upload_new_resumable(bearer_token, workspace_id, parent_id, name, bytes)
             .await
-    }
-
-    /// Bounded upload variant for a filesystem body. New bodies larger than
-    /// the simple route are read one resumable chunk at a time.
-    pub async fn upload_new_file_from_path(
-        &self,
-        bearer_token: &str,
-        workspace_id: &str,
-        parent_id: Option<&str>,
-        name: &str,
-        path: &Path,
-        size_bytes: u64,
-    ) -> Result<RemoteFile> {
-        self.upload_new_file_from_reader(
-            bearer_token,
-            workspace_id,
-            parent_id,
-            name,
-            fs::File::open(path)?,
-            size_bytes,
-        )
-        .await
     }
 
     /// Handle-based variant used by the Windows shell after it has opened a
@@ -699,27 +648,6 @@ impl DriveHttpClient {
             file_id,
             base_revision,
             std::str::from_utf8(bytes).expect("UTF-8 checked above"),
-        )
-        .await
-    }
-
-    /// Replacement path used by the desktop executor. Only a bounded simple
-    /// text body is read into memory; binary and large updates are streamed
-    /// through the optimistic resumable session in 512 KiB chunks.
-    pub async fn replace_existing_file_from_path(
-        &self,
-        bearer_token: &str,
-        file_id: &str,
-        base_revision: i64,
-        path: &Path,
-        size_bytes: u64,
-    ) -> Result<ExistingFileTransfer> {
-        self.replace_existing_file_from_reader(
-            bearer_token,
-            file_id,
-            base_revision,
-            fs::File::open(path)?,
-            size_bytes,
         )
         .await
     }
@@ -888,19 +816,35 @@ impl DriveHttpClient {
         Ok(envelope.file)
     }
 
-    /// Restore a previously trashed Drive object. The caller verifies that no
-    /// live path collision exists before it asks Drive to untrash the object.
-    pub async fn restore_file(&self, bearer_token: &str, file_id: &str) -> Result<RemoteFile> {
+    /// Restore the exact item a deletion review was recorded for. The caller
+    /// first runs `ensure_reviewed_item_is_restorable` on a current manifest.
+    pub async fn restore_reviewed_item(
+        &self,
+        bearer_token: &str,
+        workspace_id: &str,
+        saved: &BaselineEntry,
+    ) -> Result<()> {
         let response = self
             .authorized(
                 Method::POST,
-                &format!("/files/{file_id}/restore"),
+                &format!("/files/{}/restore", saved.remote_id),
                 bearer_token,
             )
             .send_with_cycle_budget(self.cycle_budget.as_ref())
             .await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(DesktopError::InvalidState(
+                "Drive no longer has this item in its trash. The local copy was left in place."
+                    .to_string(),
+            ));
+        }
         let envelope: FileEnvelope = self.decode_success_json(response, "restore file").await?;
-        Ok(envelope.file)
+        if !restored_remote_response_matches(&envelope.file, workspace_id, saved) {
+            return Err(DesktopError::InvalidState(
+                "Drive did not confirm the restored item; the review remains pending".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn logout(&self, bearer_token: &str) -> Result<LogoutOutcome> {
@@ -1215,6 +1159,13 @@ fn remote_session_revocation_outcome_for_status(
     }
 }
 
+/// Time for one response body. It grows with the size, so a slow connection can
+/// finish a large file, and it ends, so a server that trickles bytes forever
+/// cannot keep a sync permit.
+fn body_time_limit(max_bytes: u64) -> Duration {
+    REQUEST_TIMEOUT + Duration::from_secs(max_bytes / SLOWEST_BODY_BYTES_PER_SECOND)
+}
+
 fn validate_download_size(expected_size: u64, declared_size: Option<u64>) -> Result<()> {
     if expected_size > MAX_SYNC_DOWNLOAD_BYTES {
         return Err(DesktopError::InvalidState(format!(
@@ -1223,9 +1174,7 @@ fn validate_download_size(expected_size: u64, declared_size: Option<u64>) -> Res
     }
     if let Some(declared_size) = declared_size {
         if declared_size != expected_size {
-            return Err(DesktopError::InvalidState(format!(
-                "Drive declared {declared_size} download bytes but the manifest expected {expected_size}"
-            )));
+            return Err(DesktopError::ChangedDuringSync);
         }
     }
     Ok(())
@@ -1239,9 +1188,12 @@ fn advance_download_budget(received: u64, chunk_len: usize, expected_size: u64) 
         .ok_or_else(|| {
             DesktopError::InvalidState("Drive download byte count overflowed".to_string())
         })?;
-    if received > expected_size || received > MAX_SYNC_DOWNLOAD_BYTES {
+    if received > expected_size {
+        return Err(DesktopError::ChangedDuringSync);
+    }
+    if received > MAX_SYNC_DOWNLOAD_BYTES {
         return Err(DesktopError::InvalidState(format!(
-            "Drive download exceeded its expected {expected_size}-byte budget"
+            "Drive file exceeds the {MAX_SYNC_DOWNLOAD_BYTES}-byte sync download limit"
         )));
     }
     Ok(received)
@@ -1267,11 +1219,6 @@ struct LoginResponse {
     is_admin: bool,
     requires_2fa: bool,
     expires_at: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct MeResponse {
-    actor: String,
 }
 
 #[derive(Deserialize)]
@@ -1606,12 +1553,6 @@ fn validate_scoped_root_descendants(root: &SyncRoot, files: &[RemoteFile]) -> Re
 }
 
 #[derive(Deserialize)]
-struct ChangesResponse {
-    next_cursor: i64,
-    changes: Vec<RemoteChange>,
-}
-
-#[derive(Deserialize)]
 struct FileEnvelope {
     file: RemoteFile,
 }
@@ -1648,7 +1589,7 @@ fn replacement_completion_outcome(response: UploadChunkResponse) -> Result<Exist
 fn is_unsupported_replacement_status(status: StatusCode) -> bool {
     matches!(
         status,
-        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
     )
 }
 
@@ -1676,13 +1617,13 @@ fn remote_move_body(base_revision: i64, parent_id: Option<&str>, name: &str) -> 
 fn remote_move_terminal_outcome(status: StatusCode) -> Option<RemoteMoveTransfer> {
     match status {
         StatusCode::CONFLICT => Some(RemoteMoveTransfer::Conflict),
-        // These statuses can mean a stale parent/file or a rejected target
-        // path. Keep both copies intact and let the desktop surface a review;
-        // do not retry a guessed destination.
-        StatusCode::BAD_REQUEST
-        | StatusCode::NOT_FOUND
-        | StatusCode::PRECONDITION_FAILED
-        | StatusCode::LOCKED => Some(RemoteMoveTransfer::NeedsReview),
+        // These statuses can mean a stale revision or a rejected target path.
+        // Keep both copies intact and let the desktop surface a review; do not
+        // retry a guessed destination. A file or parent that is gone answers
+        // 404 and is planned again from the next listing.
+        StatusCode::BAD_REQUEST | StatusCode::PRECONDITION_FAILED | StatusCode::LOCKED => {
+            Some(RemoteMoveTransfer::NeedsReview)
+        }
         _ => None,
     }
 }
@@ -1866,6 +1807,75 @@ mod tests {
         assert!(validate_download_size(4, Some(5)).is_err());
         assert_eq!(advance_download_budget(0, 4, 4).unwrap(), 4);
         assert!(advance_download_budget(4, 1, 4).is_err());
+    }
+
+    #[test]
+    fn a_download_gets_time_for_its_size_on_a_slow_line_but_never_forever() {
+        let client = DriveHttpClient::new("https://drive.example").unwrap();
+        let seconds = std::time::Duration::from_secs;
+        let limit = |size: u64| {
+            let request = client.download_request("bearer", "file", size).build();
+            *request.unwrap().timeout().expect("a limit of its own")
+        };
+        // 100 MB on a 20 kB/s line needs 5000 seconds.
+        assert!(limit(100_000_000) > seconds(5_000));
+        assert_eq!(limit(0), REQUEST_TIMEOUT);
+        assert!(limit(MAX_SYNC_DOWNLOAD_BYTES) < seconds(37 * 60 * 60));
+    }
+
+    /// Answer one request on loopback and return its request line.
+    fn answer_once(status: &str, body: String) -> (Url, std::thread::JoinHandle<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let read = stream.read(&mut request).unwrap();
+            stream.write_all(response.as_bytes()).unwrap();
+            let text = String::from_utf8_lossy(&request[..read]).into_owned();
+            text.lines().next().unwrap().to_string()
+        });
+        (Url::parse(&format!("http://{address}/")).unwrap(), server)
+    }
+
+    #[test]
+    fn restore_to_drive_works_from_a_manifest_that_never_lists_trash() {
+        let saved = BaselineEntry {
+            remote_id: "file".to_string(),
+            parent_id: None,
+            relative_path: "report.txt".into(),
+            kind: "file".to_string(),
+            content_hash: Some("body".to_string()),
+            revision: 1,
+            directory_identity: None,
+        };
+        // The deleted item is simply missing from the current manifest.
+        crate::ensure_reviewed_item_is_restorable(&saved, None, &[]).unwrap();
+
+        let restored = serde_json::json!({ "file": {
+            "id": "file", "workspace_id": "workspace", "parent_id": null, "name": "report.txt",
+            "kind": "file", "revision": 3, "trashed": false, "content_hash": "body", "size_bytes": 4,
+        }});
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let restore = |status: &str, body: String| {
+            let (base_url, server) = answer_once(status, body);
+            let mut client = DriveHttpClient::new("https://drive.example").unwrap();
+            client.base_url = base_url;
+            let result =
+                runtime.block_on(client.restore_reviewed_item("bearer", "workspace", &saved));
+            assert_eq!(server.join().unwrap(), "POST /files/file/restore HTTP/1.1");
+            result
+        };
+        restore("200 OK", restored.to_string()).unwrap();
+        let purged = restore("404 Not Found", "{}".to_string()).unwrap_err();
+        assert!(purged.to_string().contains("no longer has this item"));
     }
 
     #[test]
@@ -2443,7 +2453,8 @@ mod tests {
     #[test]
     fn replacement_contract_keeps_the_simple_body_bounded() {
         const { assert!(SIMPLE_EXISTING_REPLACEMENT_LIMIT < 2 * 1024 * 1024) };
-        assert!(is_unsupported_replacement_status(StatusCode::NOT_FOUND));
+        // Drive answers 404 when the file to replace was trashed meanwhile.
+        assert!(!is_unsupported_replacement_status(StatusCode::NOT_FOUND));
         assert!(is_unsupported_replacement_status(
             StatusCode::NOT_IMPLEMENTED
         ));
@@ -2536,7 +2547,6 @@ mod tests {
         );
         for status in [
             StatusCode::BAD_REQUEST,
-            StatusCode::NOT_FOUND,
             StatusCode::PRECONDITION_FAILED,
             StatusCode::LOCKED,
         ] {
@@ -2546,5 +2556,6 @@ mod tests {
             );
         }
         assert_eq!(remote_move_terminal_outcome(StatusCode::OK), None);
+        assert_eq!(remote_move_terminal_outcome(StatusCode::NOT_FOUND), None);
     }
 }

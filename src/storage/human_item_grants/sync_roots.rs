@@ -85,20 +85,6 @@ impl Storage {
         Ok((root, files, next_cursor))
     }
 
-    pub fn ensure_sync_root_publication_authorized(
-        &self,
-        root_id: &str,
-        actor: &Actor,
-        credential: &DriveCredential,
-    ) -> ApiResult<SyncRoot> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        authorization::ensure_source_credential_active(&tx, actor, credential)?;
-        let root = resolve_sync_root_in_tx(&tx, root_id, &sync_actor(actor))?;
-        tx.commit()?;
-        Ok(root)
-    }
-
     pub fn revalidate_sync_roots_publication_authorized(
         &self,
         root_ids: &[String],

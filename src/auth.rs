@@ -312,13 +312,6 @@ pub fn require_admin_with_credential(
     Ok((actor, credential))
 }
 
-/// Authenticate an interactive user identity. Application tokens are intended
-/// only for workspace-scoped data operations and must not become a substitute
-/// for a human session on account-wide inbox or identity-management routes.
-pub fn require_user_actor(state: &AppState, headers: &HeaderMap) -> ApiResult<Actor> {
-    require_user_actor_with_credential(state, headers).map(|(actor, _)| actor)
-}
-
 pub fn require_user_actor_with_credential(
     state: &AppState,
     headers: &HeaderMap,
@@ -651,10 +644,6 @@ pub fn matched_totp_counter(secret: &str, code: &str, now_epoch: i64) -> Option<
         // Select the greatest accepted counter so the replay ledger remains
         // monotonic and cannot accept that value again through a later window.
         .max()
-}
-
-pub fn verify_totp_code(secret: &str, code: &str, now_epoch: i64) -> bool {
-    matched_totp_counter(secret, code, now_epoch).is_some()
 }
 
 fn totp_code_at(secret: &str, unix_time: i64) -> Option<String> {

@@ -130,60 +130,6 @@ pub(crate) fn stop_polling(runtime: &Runtime) {
     runtime.agent_poll_generation.fetch_add(1, Ordering::AcqRel);
 }
 
-/// Persisted Disconnect intent freezes this exact broker device before any
-/// remote retirement or local credential deletion. A failure leaves the
-/// cleanup journal intact and prevents cleanup from advancing.
-pub(crate) async fn freeze_for_pending_disconnect(runtime: &Runtime) -> CoreResult<()> {
-    if !runtime.coordinator.snapshot().desktop_agent_control.enabled {
-        return Ok(());
-    }
-    let (device_id, credential) = device_credential(runtime)?;
-    let assertion = current_agent_assertion(runtime)?;
-    if !assertion.pending_disconnect_cleanup {
-        return Err(DesktopError::InvalidState(
-            "desktop-agent freeze requires durable Disconnect cleanup".to_string(),
-        ));
-    }
-    let session = runtime.current_session()?;
-    let client = DriveHttpClient::new(&session.server_url)?;
-    client
-        .heartbeat_desktop_agent_device(&device_id, &credential, &assertion)
-        .await
-}
-
-/// Revoke the exact device after its pending Disconnect intent was frozen.
-/// The caller owns the lifecycle operation and persists the resulting control
-/// state before it retires the normal Drive session or removes local secrets.
-pub(crate) async fn revoke_for_pending_disconnect(
-    runtime: &Runtime,
-    state: &mut shellx_drive_desktop_core::DesktopState,
-) -> CoreResult<()> {
-    if !state.desktop_agent_control.enabled {
-        return Ok(());
-    }
-    if !state.has_pending_disconnect_cleanup() {
-        return Err(DesktopError::InvalidState(
-            "desktop-agent revoke requires durable Disconnect cleanup".to_string(),
-        ));
-    }
-    let device_id = state
-        .desktop_agent_control
-        .device_id
-        .as_deref()
-        .ok_or_else(|| {
-            DesktopError::InvalidState("desktop-agent enrollment has no device ID".to_string())
-        })?
-        .to_string();
-    let session = runtime.current_session()?;
-    let owner_bearer = runtime.current_token(&session)?;
-    DriveHttpClient::new(&session.server_url)?
-        .revoke_desktop_agent_device(&device_id, &owner_bearer)
-        .await?;
-    state.clear_desktop_agent_disconnect_retirement_block()?;
-    state.retire_desktop_agent_control();
-    Ok(())
-}
-
 async fn poll_once(app: &AppHandle, runtime: &Runtime) -> CoreResult<()> {
     recover_unfinished_commands(runtime).await?;
     let (device_id, device_credential) = device_credential(runtime)?;

@@ -27,19 +27,14 @@ pub(super) async fn download(
     destination: &Path,
     precondition: &DownloadPrecondition,
 ) -> CoreResult<Option<ReviewItem>> {
-    if let Some(parent) = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        guard.ensure_directory(parent)?;
-    }
+    guard.require_parent(destination)?;
     let recovery_bytes = replacement_recovery_bytes(precondition);
     let (owned, batch, staged) = download_snapshot(client, token, pair, file, recovery_bytes)
         .await?
         .into_parts();
     let result = async {
-        if !remote::fresh_file_matches(client, token, pair, root, file, source_path).await? {
-            return Ok(needs_review());
+        if !remote::download_is_still_current(client, token, pair, root, file, source_path).await? {
+            return Err(DesktopError::ChangedDuringSync);
         }
         remote::require_pair_marker(guard, pair)?;
         if !local::download_matches(guard, destination, precondition)? {
@@ -61,9 +56,10 @@ pub(super) async fn download(
                 else {
                     return Ok(needs_review());
                 };
-                if !remote::fresh_file_matches(client, token, pair, root, file, source_path).await?
+                if !remote::download_is_still_current(client, token, pair, root, file, source_path)
+                    .await?
                 {
-                    return Ok(needs_review());
+                    return Err(DesktopError::ChangedDuringSync);
                 }
                 prepared.publish(guard, || {
                     remote::require_pair_marker(guard, pair)?;
@@ -86,10 +82,10 @@ pub(super) async fn download(
         Ok(ReplacingPublication::NeedsReview { recovery_leaf }) => {
             let exchange_completed = recovery_leaf.is_some();
             finish_failed_download(&owned, &batch, exchange_completed)?;
-            Ok(Some(presentation::replacement_review(
-                destination,
-                exchange_completed.then_some(batch.as_path()),
-            )))
+            if !exchange_completed {
+                return Err(DesktopError::ChangedDuringSync);
+            }
+            Ok(Some(presentation::replacement_review(destination, &batch)))
         }
         Err(error) => {
             finish_failed_download(&owned, &batch, false)?;

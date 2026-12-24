@@ -74,6 +74,8 @@ pub struct SyncPairState {
     pub reviews: Vec<ReviewItem>,
     pub activity: Vec<ActivityEntry>,
     pub paused: bool,
+    #[serde(default)]
+    pub work_left: bool,
     pub last_successful_sync: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
 }
@@ -116,7 +118,8 @@ pub enum DirectoryIdentityPlatform {
 /// Stable identity for one native directory. The fields intentionally remain
 /// a fixed, non-secret shape across platforms: Windows records carry the
 /// volume serial plus `FILE_ID_INFO` identifier, while Unix records carry the
-/// device number plus inode encoded into `file_id`.
+/// device number plus inode encoded into `file_id`, and a synced folder on Linux
+/// its birth time as well.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct DirectoryIdentity {
     #[serde(default)]
@@ -142,6 +145,28 @@ impl DirectoryIdentity {
             volume_serial: device,
             file_id,
         }
+    }
+
+    /// Linux gives the number of a deleted folder to a new one. Only the birth
+    /// time tells the two apart.
+    pub fn born(mut self, nanoseconds: u64) -> Self {
+        self.file_id[8..].copy_from_slice(&nanoseconds.to_le_bytes());
+        self
+    }
+
+    /// The number alone, as it was saved up to 0.1.15.
+    pub fn number(&self) -> Self {
+        match self.platform {
+            DirectoryIdentityPlatform::Unix => self.clone().born(0),
+            DirectoryIdentityPlatform::Windows => self.clone(),
+        }
+    }
+
+    /// Whether the folder at the place of this saved one is still the same. Up
+    /// to 0.1.15 the birth time was not saved, so there the number has to do. A
+    /// folder at another place is the saved one only when the two are equal.
+    pub fn is_still(&self, here: &Self) -> bool {
+        self == here || *self == here.number()
     }
 }
 
@@ -338,6 +363,10 @@ pub struct DesktopState {
     pub activity: Vec<ActivityEntry>,
     pub paused: bool,
     pub launch_at_login: bool,
+    /// The last pass did not end with both sides compared equal.
+    #[serde(default)]
+    pub work_left: bool,
+    /// The end of the last pass that did.
     pub last_successful_sync: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     /// The currently published credential's non-secret server session locator.
@@ -396,6 +425,7 @@ impl Default for DesktopState {
             activity: Vec::new(),
             paused: false,
             launch_at_login: true,
+            work_left: false,
             last_successful_sync: None,
             last_error: None,
             active_remote_session: None,
@@ -438,12 +468,16 @@ impl DesktopState {
             SyncStatus::Syncing
         } else if self.paused {
             SyncStatus::Paused
+        } else if self.local_folder_missing() {
+            SyncStatus::Error
         } else if self.has_any_reviews() {
             SyncStatus::NeedsReview
         } else if self.has_any_pair_error() {
             SyncStatus::Error
         } else if offline {
             SyncStatus::Offline
+        } else if self.has_work_left() {
+            SyncStatus::Syncing
         } else {
             SyncStatus::Synced
         }
@@ -714,20 +748,6 @@ impl DesktopState {
         }
         continuation.phase = crate::DesktopAgentDisconnectPhase::CompletionBlocked;
         continuation.blocked_reason = Some(reason);
-        Ok(())
-    }
-
-    pub fn abandon_desktop_agent_disconnect_retirement(&mut self) -> crate::Result<()> {
-        if !matches!(
-            self.pending_desktop_agent_disconnect()
-                .map(|continuation| continuation.phase),
-            Some(crate::DesktopAgentDisconnectPhase::RetiringRemote)
-        ) {
-            return Err(crate::DesktopError::InvalidState(
-                "desktop-agent Disconnect retirement is not pending".to_string(),
-            ));
-        }
-        self.pending_desktop_agent_disconnect = None;
         Ok(())
     }
 

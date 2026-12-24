@@ -28,7 +28,7 @@ pub(crate) async fn admit_user_session_response<T>(
     runtime
         .invalidate_captured_pair_credential(session, captured_bearer)
         .await?;
-    Err(DesktopError::NeedsReconnect)
+    forget_ended_session(runtime, session, captured_bearer)
 }
 
 /// Same 401 admission while a caller already holds `auth_publication` across
@@ -48,6 +48,22 @@ pub(crate) fn admit_user_session_response_during_publication<T>(
         return Err(error);
     }
     runtime.invalidate_captured_pair_credential_during_publication(session, captured_bearer)?;
+    forget_ended_session(runtime, session, captured_bearer)
+}
+
+/// Its sign-in is gone, so remember that Drive ended this exact session.
+/// Otherwise a later removal could not tell it from one that is still active.
+fn forget_ended_session<T>(
+    runtime: &Runtime,
+    session: &SessionIdentity,
+    captured_bearer: &str,
+) -> CoreResult<T> {
+    runtime.coordinator.forget_rejected_session(
+        &session.server_url,
+        &session.email,
+        captured_bearer,
+    );
+    runtime.save()?;
     Err(DesktopError::NeedsReconnect)
 }
 

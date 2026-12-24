@@ -209,14 +209,6 @@ impl Storage {
         Ok((comment, receipt))
     }
 
-    pub fn delete_comment(
-        &self,
-        comment_id: &str,
-        actor_email: &str,
-    ) -> ApiResult<(CommentThread, Receipt)> {
-        self.delete_comment_inner(comment_id, actor_email, None)
-    }
-
     pub(crate) fn delete_comment_authorized(
         &self,
         comment_id: &str,

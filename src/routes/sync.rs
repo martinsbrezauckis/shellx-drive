@@ -1,7 +1,7 @@
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap},
-    response::{IntoResponse, Response},
+    response::Response,
     routing::{get, put},
     Json, Router,
 };
@@ -21,7 +21,7 @@ use crate::{
         blob_response::{serve_blob_file_with_guard_after_open, Disposition},
         content_revalidation::{AuthenticatedFilePublication, AuthenticatedWorkspacePublication},
         metadata_publication::revalidate_file_id_metadata_publication,
-        metadata_response::guarded_metadata_json_with_permit,
+        metadata_response::{guarded_metadata_json_with_permit, guarded_sync_json},
     },
     server::AppState,
     storage::FileAccessKind,
@@ -257,11 +257,12 @@ async fn file_chunk_manifest(
         AuthenticatedFilePublication::new(&state.storage, &file, &actor, &source_credential)?;
     let chunk_size = validate_chunk_size(query.chunk_size.unwrap_or(DEFAULT_DELTA_CHUNK_SIZE))?;
     ensure_chunk_manifest_descriptor_limit(&file, chunk_size)?;
+    let permit = state.sync_response(&actor.email).await?;
     let worker_state = state.clone();
-    state
+    let manifest = state
         .run_sync_compute(&actor.email, move || {
             let bytes = file_bytes(&worker_state, &file)?;
-            let response = Json(FileChunkManifestResponse {
+            Ok::<_, ApiError>(FileChunkManifestResponse {
                 file_id: file.id,
                 workspace_id: file.workspace_id,
                 revision: file.revision,
@@ -269,11 +270,10 @@ async fn file_chunk_manifest(
                 chunk_size,
                 content_sha256: sha256_hex(&bytes),
                 chunks: chunk_descriptors(&bytes, chunk_size),
-            });
-            publication.revalidate()?;
-            Ok(response.into_response())
+            })
         })
-        .await?
+        .await??;
+    guarded_sync_json(permit, || manifest, || publication.revalidate())
 }
 
 async fn mobile_workspaces(
@@ -373,19 +373,26 @@ async fn mobile_manifest(
     )
 }
 
-async fn mobile_offline(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> ApiResult<Json<MobileOfflineListResponse>> {
+async fn mobile_offline(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     let (actor, source_credential) = require_drive_actor_with_credential(&state, &headers)?;
+    let permit = state.sync_response(&actor.email).await?;
     let files = state.storage.list_mobile_offline_files_for_actor(&actor)?;
     let file_ids = files
         .iter()
         .map(|file| file.file_id.clone())
         .collect::<Vec<_>>();
-    let response = MobileOfflineListResponse { files };
-    revalidate_file_id_metadata_publication(&state.storage, &file_ids, &actor, &source_credential)?;
-    Ok(Json(response))
+    guarded_sync_json(
+        permit,
+        || MobileOfflineListResponse { files },
+        || {
+            revalidate_file_id_metadata_publication(
+                &state.storage,
+                &file_ids,
+                &actor,
+                &source_credential,
+            )
+        },
+    )
 }
 
 async fn set_mobile_offline(
@@ -498,3 +505,6 @@ fn workspace_ids_from_workspaces(workspaces: &[crate::model::Workspace]) -> Vec<
         .map(|workspace| workspace.id.clone())
         .collect()
 }
+
+#[cfg(test)]
+mod delivery_tests;

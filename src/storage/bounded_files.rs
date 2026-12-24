@@ -43,11 +43,31 @@ use super::{
 
 /// Resolve destructive subtree membership inside the caller's transaction.
 /// The recursive term carries the root workspace and will never cross it. The
-/// final `MAX + 1` row is a SQL-side sentinel, so corrupt or oversized trees
-/// cannot be fully materialized before the application notices the limit.
+/// final `MAX + 1` row lets oversized trees stop before they are materialized.
 pub(super) fn recursive_file_ids_in_tx(
     tx: &rusqlite::Transaction<'_>,
     roots: &[String],
+) -> ApiResult<Vec<String>> {
+    subtree_file_ids_in_tx(tx, roots, "")
+}
+
+/// Resolve what one trash action removed: every row it touched carries the
+/// root's exact `trashed_at`. Items trashed earlier belong to another action.
+pub(super) fn same_trash_action_file_ids_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    roots: &[String],
+) -> ApiResult<Vec<String>> {
+    subtree_file_ids_in_tx(
+        tx,
+        roots,
+        "AND child.trashed != 0 AND child.trashed_at IS subtree.trashed_at",
+    )
+}
+
+fn subtree_file_ids_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    roots: &[String],
+    child_predicate: &'static str,
 ) -> ApiResult<Vec<String>> {
     if roots.is_empty() {
         return Ok(Vec::new());
@@ -57,14 +77,15 @@ pub(super) fn recursive_file_ids_in_tx(
         .join(", ");
     let sentinel = MAX_FILE_TREE_NODES.saturating_add(1);
     let sql = format!(
-        "WITH RECURSIVE subtree(id, workspace_id) AS (
-             SELECT id, workspace_id FROM files WHERE id IN ({placeholders})
+        "WITH RECURSIVE subtree(id, workspace_id, trashed_at) AS (
+             SELECT id, workspace_id, trashed_at FROM files WHERE id IN ({placeholders})
              UNION
-             SELECT child.id, subtree.workspace_id
+             SELECT child.id, subtree.workspace_id, child.trashed_at
              FROM files child INDEXED BY idx_files_workspace_parent
              JOIN subtree
                ON child.parent_id = subtree.id
               AND child.workspace_id = subtree.workspace_id
+              {child_predicate}
          )
          SELECT id FROM subtree LIMIT {sentinel}"
     );

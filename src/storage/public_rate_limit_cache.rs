@@ -47,8 +47,7 @@ impl PublicRateLimitDenyCache {
         denied.insert(key.to_string(), now + duration);
     }
 
-    #[cfg(test)]
-    pub(super) fn clear_for_test(&self, key: &str) {
+    pub(super) fn clear(&self, key: &str) {
         self.denied_until.lock().unwrap().remove(key);
     }
 }

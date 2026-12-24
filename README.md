@@ -72,6 +72,9 @@ on the server and closes after the first account exists.
 
 ### Build and run locally
 
+Building needs Rust 1.89 or newer and, on Linux, OpenSSL headers and pkg-config
+(on Debian or Ubuntu: `sudo apt-get install build-essential libssl-dev pkg-config`).
+
 ```bash
 git clone https://github.com/martinsbrezauckis/shellx-drive.git
 cd shellx-drive
@@ -182,9 +185,24 @@ python3 scripts/verify_tauri_updater_macos_backport.py
 cargo build --locked --release --bin shellx-drive
 ```
 
+To build the Linux desktop app yourself on Ubuntu 24.04, install Node, pnpm and
+these packages, then build an unsigned Debian package:
+
+```bash
+sudo apt-get install -y build-essential pkg-config libssl-dev libwebkit2gtk-4.1-dev \
+  librsvg2-dev libayatana-appindicator3-dev libsecret-1-dev patchelf file
+cd desktop
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm exec tauri build --features desktop-shell --bundles deb --no-sign \
+  --config '{"bundle":{"createUpdaterArtifacts":false}}'
+```
+
+The package is written to `desktop/target/release/bundle/deb/`.
+
 Compatible dependency ranges allow updates; the lockfiles retain reproducible
-resolutions. Newer stable Node, pnpm, and Rust toolchains are accepted, subject
-to the declared minimums and passing checks. Validate dependency updates
+resolutions. `rust-toolchain.toml` selects the Rust version that CI and release
+builds use; rustup installs it on the first build. Other Rust versions from 1.89
+and newer Node and pnpm versions are accepted when the checks pass. Validate dependency updates
 through the relevant build, lint, and audit checks.
 
 The repository owner can manually dispatch the release-candidate workflow on

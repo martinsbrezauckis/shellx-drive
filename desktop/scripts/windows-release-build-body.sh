@@ -326,6 +326,7 @@ echo "[build-windows] verifying release executable uses the Windows GUI subsyste
 "$NODE_BIN" "$desktop_dir/scripts/verify-windows-gui-subsystem.mjs" \
   --source "$desktop_dir/src-tauri/src/main.rs" \
   --exe "$output_dir/$executable_leaf"
+"$NODE_BIN" "$desktop_dir/scripts/windows-pe-imports.mjs" "$output_dir/$executable_leaf"
 finalize_candidate_output
 
 if [[ "$signing_required" == "1" ]]; then

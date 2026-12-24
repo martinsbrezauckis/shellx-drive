@@ -37,7 +37,7 @@ pub(super) async fn public_share_metadata(
     target: &DriveFile,
     headers: &HeaderMap,
 ) -> ApiResult<Response> {
-    let requires_password = record.password_required;
+    let requires_password = record.share.password_required;
     let supplied_password = share_password_supplied(headers);
     if requires_password && supplied_password {
         let supplied = share_password_from_request(headers);

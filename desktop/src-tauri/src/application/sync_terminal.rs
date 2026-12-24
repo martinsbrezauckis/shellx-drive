@@ -12,6 +12,8 @@ mod conformance_tests;
 pub(crate) mod failure;
 #[cfg(test)]
 mod failure_tests;
+#[cfg(test)]
+mod refused_item_tests;
 pub(crate) mod session;
 #[cfg(test)]
 mod session_tests;
@@ -36,6 +38,9 @@ impl SyncCycleTerminal {
     }
 
     pub(crate) fn record_root_failure(&mut self, run: &mut SyncRun, error: DesktopError) {
+        if run.record_refused_item(&error, &[], Utc::now()) {
+            return;
+        }
         if is_transient_server_unavailable(&error) {
             self.transient_error.get_or_insert(error);
             run.append_active_activity(ActivityEntry {

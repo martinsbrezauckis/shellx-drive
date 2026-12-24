@@ -23,7 +23,7 @@
 .drive-manual .drive-formats th:nth-child(2) { width: 48%; }
 .drive-manual .drive-related { font-size: 14px; }
 .drive-figure { margin: 0; }
-.drive-figure--desktop { max-width: 720px; }
+.drive-figure--desktop { max-width: 900px; }
 .drive-manual .manual-section .drive-figure { margin-top: 28px; }
 .drive-figure figcaption { margin: 12px 0 28px; color: var(--ink-2); font-size: 13px; }
 .drive-search-label { display: block; margin-bottom: 7px; color: var(--ink-2); font-family: var(--mono); font-size: 11px; }

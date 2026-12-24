@@ -354,18 +354,6 @@ impl Storage {
         Ok((session, actor, source_credential))
     }
 
-    pub fn revoke_office_edit_sessions_for_actor(&self, actor_email: &str) -> ApiResult<usize> {
-        let actor_email = normalize_storage_email(actor_email)?;
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
-        Ok(conn.execute(
-            "UPDATE office_edit_sessions
-             SET used_at = COALESCE(used_at, ?2)
-             WHERE actor_email = ?1 AND used_at IS NULL",
-            params![actor_email, now],
-        )?)
-    }
-
     pub(crate) fn discard_unclaimed_office_edit_session(&self, id: &str) -> ApiResult<()> {
         let conn = self.conn.lock().unwrap();
         if conn.execute(

@@ -1,6 +1,6 @@
 //! Exact request-to-response binding for server mutations.
 
-use crate::{RemoteEntry, RemoteEntryKind, RemoteFile, RemoteFileKind};
+use crate::{BaselineEntry, RemoteEntry, RemoteEntryKind, RemoteFile, RemoteFileKind};
 
 pub fn created_remote_response_matches(
     file: &RemoteFile,
@@ -60,22 +60,18 @@ pub fn trashed_remote_response_matches(
         && content_size_response_matches(file, source.size_bytes)
 }
 
-pub fn restored_remote_response_matches(
+/// Name, folder and body may differ from the saved baseline when the item was
+/// edited before it went to trash; the next plan compares those as usual.
+pub(crate) fn restored_remote_response_matches(
     file: &RemoteFile,
-    expected_id: &str,
     expected_workspace_id: &str,
-    base_revision: i64,
-    source: &RemoteEntry,
+    saved: &BaselineEntry,
 ) -> bool {
-    mutation_identity_response_matches(
-        file,
-        expected_id,
-        expected_workspace_id,
-        base_revision,
-        source,
-        false,
-    ) && file.content_hash == source.content_hash
-        && content_size_response_matches(file, source.size_bytes)
+    file.id == saved.remote_id
+        && file.workspace_id == expected_workspace_id
+        && file.revision > saved.revision
+        && (file.kind == RemoteFileKind::Folder) == saved.kind.eq_ignore_ascii_case("folder")
+        && !file.trashed
 }
 
 /// A PATCH response is accepted only when it proves the exact same Drive item

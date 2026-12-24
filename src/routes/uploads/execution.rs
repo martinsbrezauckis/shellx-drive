@@ -184,13 +184,21 @@ fn write_upload_chunk(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(error.into()),
         };
-        if part_size != session.received_bytes {
+        if part_size < session.received_bytes {
+            // Received bytes are gone, so no later chunk can complete this file.
+            // End the session, as Drop uploads do, instead of refusing forever.
+            state.storage.cancel_upload_session_authorized(
+                &upload_id,
+                &actor,
+                &source_credential,
+            )?;
+            let _ = std::fs::remove_file(&part_path);
             return Err(ApiError::Conflict);
         }
         if finish {
             publications = Some(PendingBlobPublications::acquire_blocking(state)?);
         }
-        if let Err(error) = append_chunk(&part_path, &chunk, finish) {
+        if let Err(error) = append_chunk(&part_path, session.received_bytes, &chunk) {
             rollback_unacknowledged_chunk(&part_path, session.received_bytes);
             return Err(error);
         }
@@ -235,20 +243,25 @@ fn write_upload_chunk(
     }
 }
 
-fn append_chunk(part_path: &std::path::Path, chunk: &[u8], finish: bool) -> ApiResult<()> {
-    use std::io::Write as _;
+/// Write `chunk` at the acknowledged `offset`. Bytes past it belong to a chunk
+/// that was written but never recorded, so the client sends them again.
+fn append_chunk(part_path: &std::path::Path, offset: i64, chunk: &[u8]) -> ApiResult<()> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt as _;
 
     let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true).truncate(false).write(true);
     #[cfg(unix)]
     options.mode(0o600);
     let mut file = options.open(part_path)?;
+    let offset = u64::try_from(offset).map_err(|_| ApiError::Conflict)?;
+    file.set_len(offset)?;
+    file.seek(SeekFrom::Start(offset))?;
     file.write_all(chunk)?;
-    if finish {
-        file.sync_all()?;
-    }
+    // Durable before the offset is recorded: a power loss must not leave the
+    // part shorter than what the client was told to continue from.
+    file.sync_all()?;
     crate::fs_private::set_file_private(part_path)?;
     Ok(())
 }

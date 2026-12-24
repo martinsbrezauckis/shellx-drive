@@ -11,12 +11,6 @@ pub(crate) async fn persist_paused_state(runtime: &Runtime, paused: bool) -> Cor
     persist_paused_state_after_publication(runtime, paused)
 }
 
-pub(crate) async fn toggle_paused_state(runtime: &Runtime) -> CoreResult<()> {
-    let _auth_publication = runtime.auth_publication.lock().await;
-    let paused = !runtime.coordinator.snapshot().paused;
-    persist_paused_state_after_publication(runtime, paused)
-}
-
 fn persist_paused_state_after_publication(runtime: &Runtime, paused: bool) -> CoreResult<()> {
     // A Disconnect journal is the exact authority for the retained local
     // tree. Do not publish any other lifecycle state while that cleanup is

@@ -49,39 +49,6 @@ pub(super) fn unsupported_replacement_review(
     }
 }
 
-pub(super) fn action_rank(action: &SyncAction) -> u8 {
-    match action {
-        SyncAction::EnsureLocalDirectory { .. } => 0,
-        // An inbound rename with a changed body moves the known baseline
-        // body first, then downloads/replaces at its new path.
-        SyncAction::MoveLocal { .. } => 1,
-        // A folder root metadata PATCH must complete before descendant
-        // body updates use the post-move effective paths.
-        SyncAction::MoveRemote {
-            folder_precondition: Some(_),
-            ..
-        } => 1,
-        SyncAction::Download { .. } => 2,
-        SyncAction::UploadNew {
-            is_directory: true, ..
-        } => 3,
-        SyncAction::UploadNew { .. } => 4,
-        SyncAction::UploadExisting { .. } | SyncAction::MoveRemote { .. } => 5,
-        SyncAction::WriteRemoteConflictCopy { .. } => 6,
-    }
-}
-
-pub(super) fn action_path(action: &SyncAction) -> &Path {
-    match action {
-        SyncAction::EnsureLocalDirectory { relative_path, .. }
-        | SyncAction::Download { relative_path, .. }
-        | SyncAction::UploadNew { relative_path, .. }
-        | SyncAction::UploadExisting { relative_path, .. } => relative_path,
-        SyncAction::MoveLocal { to, .. } | SyncAction::MoveRemote { to, .. } => to,
-        SyncAction::WriteRemoteConflictCopy { conflict_path, .. } => conflict_path,
-    }
-}
-
 pub(super) fn remote_folder_ids(
     remote: &[RemoteEntry],
     remote_paths: &BTreeMap<String, PathBuf>,
@@ -137,6 +104,23 @@ pub(super) fn local_leaf_name(relative_path: &Path) -> CoreResult<&str> {
         .ok_or_else(|| DesktopError::UnsafePath("path has no Unicode file name".to_string()))
 }
 
+/// Make one folder in its parent, which a plan has made before. A parent that is
+/// gone was renamed or moved meanwhile, and is not made again under its old name.
+/// Every existing ancestor is held without FILE_SHARE_DELETE. If another process
+/// wins the create race, the immediate no-reparse open either binds a real
+/// directory or rejects its junction/reparse point.
+pub(super) fn create_local_directory(root: &Path, relative_path: &Path) -> CoreResult<()> {
+    let target = local_target(root, relative_path)?;
+    let parent = target.parent().unwrap_or(root);
+    let _parent_pins = pin_checked_rename_directory_chain(root, parent)?;
+    match fs::create_dir(&target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(DesktopError::Io(error)),
+    }
+    open_checked_rename_directory(&target).map(|_| ())
+}
+
 pub(super) fn ensure_local_directory(root: &Path, relative_path: &Path) -> CoreResult<()> {
     if relative_path.as_os_str().is_empty() {
         // A root-level staged payload already has its directory: the owned
@@ -152,26 +136,16 @@ pub(super) fn ensure_local_directory(root: &Path, relative_path: &Path) -> CoreR
             relative_path.display()
         ))
     })?;
-    let mut current = root.to_path_buf();
-    // Create exactly one component while every existing ancestor is held
-    // without FILE_SHARE_DELETE. If another process wins the create race,
-    // the immediate no-reparse open below either binds a real directory or
-    // rejects its junction/reparse point before any child is traversed.
+    // One component after the other, and none is traversed before it is checked.
+    let mut current = PathBuf::new();
     for component in relative.components() {
         let std::path::Component::Normal(name) = component else {
             return Err(DesktopError::UnsafePath(
                 "Drive folder has a non-normal path component".to_string(),
             ));
         };
-        let _parent_pins = pin_checked_rename_directory_chain(root, &current)?;
-        let child = current.join(name);
-        match fs::create_dir(&child) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(DesktopError::Io(error)),
-        }
-        let _child_pin = open_checked_rename_directory(&child)?;
-        current = child;
+        current.push(name);
+        create_local_directory(root, &current)?;
     }
     Ok(())
 }
@@ -402,149 +376,6 @@ pub(super) fn remote_move_review(path: &Path, reason: &str) -> ReviewItem {
     }
 }
 
-pub(super) fn inbound_move_review(from: &Path, to: &Path) -> ReviewItem {
-    ReviewItem {
-        id: format!("inbound-move-race:{}:{}", from.display(), to.display()),
-        kind: ReviewKind::PathConflict,
-        relative_path: to.to_path_buf(),
-        descendant_count: 0,
-        is_directory: false,
-        summary: format!(
-            "Drive could not atomically move the unchanged local file from {} to {}. Nothing was copied or overwritten, and no backup was created; verify both paths before rechecking.",
-            from.display(),
-            to.display(),
-        ),
-        actions: vec![
-            ReviewAction::RenameLocalCopy,
-            ReviewAction::OpenConflictCopies,
-        ],
-    }
-}
-
-pub(super) fn inbound_folder_move_review(
-    from: &Path,
-    to: &Path,
-    precondition: &FolderMovePrecondition,
-) -> ReviewItem {
-    ReviewItem {
-        id: format!(
-            "inbound-folder-move-race:{}:{}",
-            from.display(),
-            to.display()
-        ),
-        kind: ReviewKind::PathConflict,
-        relative_path: to.to_path_buf(),
-        descendant_count: precondition.entries.len().saturating_sub(1),
-        is_directory: true,
-        summary: format!(
-            "Drive could not atomically move the exact unchanged local folder from {} to {}. Nothing in the subtree was copied, overwritten, uploaded, or downloaded; inspect both paths before rechecking.",
-            from.display(),
-            to.display(),
-        ),
-        actions: vec![
-            ReviewAction::RenameLocalCopy,
-            ReviewAction::OpenConflictCopies,
-        ],
-    }
-}
-
-pub(super) fn inbound_folder_move_preflight_review(
-    from: &Path,
-    to: &Path,
-    precondition: &FolderMovePrecondition,
-) -> ReviewItem {
-    ReviewItem {
-        id: format!(
-            "inbound-folder-move-drive-preflight:{}:{}",
-            from.display(),
-            to.display()
-        ),
-        kind: ReviewKind::PathConflict,
-        relative_path: to.to_path_buf(),
-        descendant_count: precondition.entries.len().saturating_sub(1),
-        is_directory: true,
-        summary: format!(
-            "Drive changed the tracked folder subtree before its local move from {} to {} could start. The local folder was left in place; nothing in this subtree was moved, copied, overwritten, uploaded, or downloaded.",
-            from.display(),
-            to.display(),
-        ),
-        actions: vec![
-            ReviewAction::RenameLocalCopy,
-            ReviewAction::OpenConflictCopies,
-        ],
-    }
-}
-
-pub(super) fn inbound_folder_move_postmove_review(
-    from: &Path,
-    to: &Path,
-    precondition: &FolderMovePrecondition,
-) -> ReviewItem {
-    ReviewItem {
-        id: format!(
-            "inbound-folder-move-drive-postmove:{}:{}",
-            from.display(),
-            to.display()
-        ),
-        kind: ReviewKind::PathConflict,
-        relative_path: to.to_path_buf(),
-        descendant_count: precondition.entries.len().saturating_sub(1),
-        is_directory: true,
-        summary: format!(
-            "The local folder move from {} to {} completed, but Drive changed again before any descendant action or baseline update could run. No further local or Drive mutation was attempted; the prior baseline was retained for review.",
-            from.display(),
-            to.display(),
-        ),
-        actions: vec![
-            ReviewAction::RenameLocalCopy,
-            ReviewAction::OpenConflictCopies,
-        ],
-    }
-}
-
-/// Executor-level witness seam for the two refetches around a native
-/// inbound folder root move. Returning `NeedsReview` exits the enclosing
-/// non-delete loop, so no planned child action can run and the caller
-/// retains the prior baseline instead of adopting an unchecked subtree.
-pub(super) fn execute_inbound_folder_move_preflight<Move>(
-    from: &Path,
-    to: &Path,
-    precondition: &FolderMovePrecondition,
-    preflight_matches: bool,
-    native_move: Move,
-) -> CoreResult<NonDeleteExecution>
-where
-    Move: FnOnce() -> CoreResult<()>,
-{
-    if !preflight_matches {
-        return Ok(NonDeleteExecution::NeedsReview(vec![
-            inbound_folder_move_preflight_review(from, to, precondition),
-        ]));
-    }
-    if native_move().is_err() {
-        return Ok(NonDeleteExecution::NeedsReview(vec![
-            inbound_folder_move_review(from, to, precondition),
-        ]));
-    }
-    Ok(NonDeleteExecution::Complete)
-}
-
-pub(super) fn finish_inbound_folder_move_postflight(
-    from: &Path,
-    to: &Path,
-    precondition: &FolderMovePrecondition,
-    postflight_matches: bool,
-) -> NonDeleteExecution {
-    if !postflight_matches {
-        return NonDeleteExecution::NeedsReview(vec![inbound_folder_move_postmove_review(
-            from,
-            to,
-            precondition,
-        )]);
-    }
-    NonDeleteExecution::Complete
-}
-
 pub(super) fn remote_folder_move_review(
     path: &Path,
     precondition: &FolderMovePrecondition,
@@ -676,7 +507,7 @@ where
             "local source changed before Drive could apply the remote move".to_string(),
         ));
     }
-    if current_local_entry_with_budget(root, to, local_read_budget)?.is_some() {
+    if !move_destination_is_free(root, from, to, local_read_budget)? {
         return Err(DesktopError::InvalidState(
             "Drive move destination is already occupied".to_string(),
         ));
@@ -685,7 +516,7 @@ where
         if !download_precondition_matches(
             precondition,
             current_local_entry_with_budget(root, from, local_read_budget)?.as_ref(),
-        ) || current_local_entry_with_budget(root, to, local_read_budget)?.is_some()
+        ) || !move_destination_is_free(root, from, to, local_read_budget)?
         {
             return Err(DesktopError::InvalidState(
                 "local move inputs changed before the native rename".to_string(),
@@ -800,14 +631,13 @@ where
         )?
     {
         return Err(DesktopError::InvalidState(
-                "local folder subtree or NTFS identity changed before Drive could apply the remote move"
-                    .to_string(),
-            ));
+            "local folder changed before Drive could apply the remote move".to_string(),
+        ));
     }
     // A completed inbound move is recognised by the planner. A pending
     // native move always needs a wholly absent destination subtree; never
     // merge or replace a user-created folder.
-    if current_local_entry_with_budget(root, to, local_read_budget)?.is_some() {
+    if !move_destination_is_free(root, from, to, local_read_budget)? {
         return Err(DesktopError::InvalidState(
             "Drive folder move destination is already occupied".to_string(),
         ));
@@ -821,7 +651,7 @@ where
             from,
             folder_precondition,
             local_read_budget,
-        )? || current_local_entry_with_budget(root, to, local_read_budget)?.is_some()
+        )? || !move_destination_is_free(root, from, to, local_read_budget)?
         {
             return Err(DesktopError::InvalidState(
                 "local folder move inputs changed before the native rename".to_string(),
@@ -829,6 +659,21 @@ where
         }
         before_native()
     })
+}
+
+/// Nothing is at the destination, or only the source itself: Windows finds it
+/// under its new name as well when only upper and lower case change. The native
+/// rename refuses any other item there.
+fn move_destination_is_free(
+    root: &Path,
+    from: &Path,
+    to: &Path,
+    local_read_budget: &mut ReadBudget,
+) -> CoreResult<bool> {
+    Ok(
+        shellx_drive_desktop_core::windows_paths_equal_ignore_case(from, to)
+            || current_local_entry_with_budget(root, to, local_read_budget)?.is_none(),
+    )
 }
 
 /// The handle-relative rename never creates a parent. Requiring a parent that
@@ -1225,10 +1070,7 @@ pub(super) async fn write_remote_body_to_path(
     if remote.expected_hash != Some(actual_hash.as_str()) {
         let _ = delete_open_file(&file);
         drop(file);
-        return Err(DesktopError::InvalidState(format!(
-            "downloaded body hash did not match Drive for {}",
-            destination.display()
-        )));
+        return Err(DesktopError::ChangedDuringSync);
     }
     shellx_drive_desktop_core::validate_private_staging_file(&file)?;
     Ok(VerifiedStagedFile(file))
@@ -1392,213 +1234,4 @@ pub(super) fn current_local_entry_with_budget(
         is_directory: false,
         directory_identity: None,
     }))
-}
-
-#[cfg(test)]
-pub(super) fn verify_and_build_baseline(
-    pair: &SyncPair,
-    remote: &[RemoteEntry],
-    prior_baseline: &BTreeMap<String, BaselineEntry>,
-) -> CoreResult<BaselineFinalization> {
-    let mut local_read_budget = local_read_budget_for_sync_pass();
-    verify_and_build_baseline_with_budget(pair, remote, prior_baseline, &mut local_read_budget)
-}
-
-pub(super) fn verify_and_build_baseline_with_budget(
-    pair: &SyncPair,
-    remote: &[RemoteEntry],
-    prior_baseline: &BTreeMap<String, BaselineEntry>,
-    local_read_budget: &mut ReadBudget,
-) -> CoreResult<BaselineFinalization> {
-    ensure_tree_has_no_links(&pair.local_root)?;
-    let remote_paths = map_remote_paths(remote, pair.remote_root_id.as_deref())?;
-    let inspection = inspect_local_tree_with_directory_identities_with_budget(
-        &pair.local_root,
-        local_read_budget,
-    )?;
-    if let Some(issue) = inspection.issues.first() {
-        return Err(DesktopError::UnsafePath(format!(
-            "{}: {}",
-            issue.path.display(),
-            issue.reason
-        )));
-    }
-    let local = inspection.entries;
-    let local_by_path = local
-        .iter()
-        .map(|entry| (entry.relative_path.as_path(), entry))
-        .collect::<HashMap<_, _>>();
-    // The post-move Drive witness closes the action-time race, but Drive
-    // can still change once more between that postflight and this final
-    // fresh manifest. If the saved folder identity appears exactly once
-    // at an intermediate local Q while the same remote ID now maps to R,
-    // report that truthful P→Q→R state rather than treating missing R as
-    // a generic publication error or adopting Q under R's remote ID.
-    let mut moved_again = Vec::<(&BaselineEntry, PathBuf, PathBuf, bool)>::new();
-    for remote in remote.iter().filter(|entry| !entry.trashed) {
-        if remote.kind != RemoteEntryKind::Folder {
-            continue;
-        }
-        let Some(saved) = prior_baseline.get(&remote.id) else {
-            continue;
-        };
-        let Some(identity) = saved.directory_identity.as_ref() else {
-            continue;
-        };
-        let Some(expected_path) = remote_paths.get(&remote.id) else {
-            continue;
-        };
-        let matches = local
-            .iter()
-            .filter(|entry| {
-                entry.is_directory && entry.directory_identity.as_ref() == Some(identity)
-            })
-            .map(|entry| entry.relative_path.clone())
-            .collect::<Vec<_>>();
-        if matches.len() == 1 && matches[0] != saved.relative_path && matches[0] != *expected_path {
-            let destination_is_occupied = local_by_path
-                .get(expected_path.as_path())
-                .is_some_and(|entry| entry.directory_identity.as_ref() != Some(identity));
-            moved_again.push((
-                saved,
-                matches[0].clone(),
-                expected_path.clone(),
-                destination_is_occupied,
-            ));
-        }
-    }
-    if let Some((saved, intermediate_path, expected_path, destination_is_occupied)) =
-        moved_again.into_iter().min_by(
-            |(left, left_intermediate, _, _), (right, right_intermediate, _, _)| {
-                left.relative_path
-                    .components()
-                    .count()
-                    .cmp(&right.relative_path.components().count())
-                    .then_with(|| left_intermediate.cmp(right_intermediate))
-            },
-        )
-    {
-        let descendant_count = prior_baseline
-            .values()
-            .filter(|entry| entry.relative_path.starts_with(&saved.relative_path))
-            .count()
-            .saturating_sub(1);
-        return Ok(BaselineFinalization::NeedsReview(ReviewItem {
-            id: format!(
-                "final-folder-moved-again:{}:{}:{}",
-                saved.relative_path.display(),
-                intermediate_path.display(),
-                expected_path.display()
-            ),
-            kind: ReviewKind::PathConflict,
-            relative_path: intermediate_path.clone(),
-            descendant_count,
-            is_directory: true,
-            summary: if destination_is_occupied {
-                format!(
-                    "The local folder move from {} to {} completed, but Drive moved the same tracked folder again to {} before final verification; that new local destination is already occupied by a different local item. The prior baseline was retained and no further descendant action ran; inspect both Drive and local locations before rechecking.",
-                    saved.relative_path.display(),
-                    intermediate_path.display(),
-                    expected_path.display(),
-                )
-            } else {
-                format!(
-                    "The local folder move from {} to {} completed, but Drive moved the same tracked folder again to {} before final verification. The prior baseline was retained and no further descendant action ran; inspect both Drive and local locations before rechecking.",
-                    saved.relative_path.display(),
-                    intermediate_path.display(),
-                    expected_path.display(),
-                )
-            },
-            actions: vec![
-                ReviewAction::RenameLocalCopy,
-                ReviewAction::OpenConflictCopies,
-            ],
-        }));
-    }
-    let mut baseline = BTreeMap::new();
-    let mut identity_mismatches = Vec::<PathBuf>::new();
-    for remote in remote.iter().filter(|entry| !entry.trashed) {
-        let Some(path) = remote_paths.get(&remote.id) else {
-            continue;
-        };
-        let local = local_by_path.get(path.as_path()).ok_or_else(|| {
-            DesktopError::InvalidState(format!(
-                "Drive item did not publish locally: {}",
-                path.display()
-            ))
-        })?;
-        if !same_kind(remote, local.is_directory)
-            || (!local.is_directory && local.content_hash != remote.content_hash)
-        {
-            return Err(DesktopError::InvalidState(format!(
-                "Drive and local bytes differ after sync: {}",
-                path.display()
-            )));
-        }
-        if remote.kind == RemoteEntryKind::Folder
-            && prior_baseline
-                .get(&remote.id)
-                .and_then(|saved| saved.directory_identity.as_ref())
-                .is_some_and(|saved_identity| {
-                    local.directory_identity.as_ref() != Some(saved_identity)
-                })
-        {
-            identity_mismatches.push(path.clone());
-        }
-        baseline.insert(
-            remote.id.clone(),
-            BaselineEntry {
-                remote_id: remote.id.clone(),
-                parent_id: remote.parent_id.clone(),
-                relative_path: path.clone(),
-                kind: match remote.kind {
-                    RemoteEntryKind::File => "file".to_string(),
-                    RemoteEntryKind::Folder => "folder".to_string(),
-                },
-                content_hash: remote.content_hash.clone(),
-                revision: remote.revision,
-                directory_identity: local.directory_identity.clone(),
-            },
-        );
-    }
-    for local in &local {
-        if !remote_paths
-            .values()
-            .any(|path| path == &local.relative_path)
-        {
-            return Err(DesktopError::InvalidState(format!(
-                "local item did not publish to Drive: {}",
-                local.relative_path.display()
-            )));
-        }
-    }
-    if let Some(path) = identity_mismatches.into_iter().min_by(|left, right| {
-        left.components()
-            .count()
-            .cmp(&right.components().count())
-            .then_with(|| left.cmp(right))
-    }) {
-        let descendant_count = remote_paths
-            .values()
-            .filter(|candidate| candidate.starts_with(&path))
-            .count()
-            .saturating_sub(1);
-        return Ok(BaselineFinalization::NeedsReview(ReviewItem {
-                id: format!("final-folder-identity:{}", path.display()),
-                kind: ReviewKind::PathConflict,
-                relative_path: path,
-                descendant_count,
-                is_directory: true,
-                summary: "A tracked folder identity changed after the planned operation completed. The current local folder was left in place and the prior baseline was retained; inspect the folder and recheck before any further sync.".to_string(),
-                actions: vec![ReviewAction::RenameLocalCopy, ReviewAction::OpenConflictCopies],
-            }));
-    }
-    Ok(BaselineFinalization::Complete(baseline))
-}
-
-pub(super) fn same_kind(remote: &RemoteEntry, local_is_directory: bool) -> bool {
-    matches!(
-        (&remote.kind, local_is_directory),
-        (RemoteEntryKind::File, false) | (RemoteEntryKind::Folder, true)
-    )
 }

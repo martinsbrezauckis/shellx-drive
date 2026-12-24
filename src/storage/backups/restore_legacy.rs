@@ -30,7 +30,7 @@ impl Storage {
         self.restore_backup_tables_inner(tables, verified_blobs, Some((actor, source_credential)))
     }
 
-    fn restore_backup_tables_inner(
+    pub(super) fn restore_backup_tables_inner(
         &self,
         tables: &[BackupTable],
         verified_blobs: &[(String, u64)],

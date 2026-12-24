@@ -20,7 +20,12 @@ impl FileBrowseFilters {
         let mut predicates = Vec::new();
         if let Some(value) = self.type_filter.as_deref() {
             const EXTENSIONS: &[(&str, &[&str])] = &[
-                ("docs", &["doc", "docx", "md", "odt", "rtf", "txt"]),
+                (
+                    "docs",
+                    &[
+                        "doc", "docx", "md", "odp", "odt", "ppt", "pptx", "rtf", "txt",
+                    ],
+                ),
                 ("sheets", &["csv", "ods", "xls", "xlsx"]),
                 ("pdfs", &["pdf"]),
                 ("images", &["bmp", "gif", "jpeg", "jpg", "png", "webp"]),

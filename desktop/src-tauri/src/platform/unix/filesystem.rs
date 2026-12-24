@@ -6,10 +6,9 @@
 
 use std::{fs, path::Path};
 
-#[cfg(any(target_os = "linux", test))]
-use shellx_drive_desktop_core::windows_paths_equal_ignore_case;
 use shellx_drive_desktop_core::{
-    DirectoryIdentity, PairMarker, PairMarkerDisposition, Result as CoreResult,
+    windows_paths_equal_ignore_case, DirectoryIdentity, DisconnectMarkerCleanup, PairMarker,
+    PairMarkerDisposition, Result as CoreResult,
 };
 
 mod descriptor;
@@ -217,6 +216,21 @@ impl UnixRootGuard {
         descriptor::ensure_directory(self, relative)
     }
 
+    /// Make one folder in its parent, which has to be there.
+    pub(crate) fn create_directory(&self, relative: &Path) -> CoreResult<()> {
+        descriptor::create_directory(self, relative)
+    }
+
+    /// A plan makes every folder before anything goes into it. One that is gone
+    /// was renamed or moved meanwhile, and is not made again under its old name.
+    pub(crate) fn require_parent(&self, relative: &Path) -> CoreResult<()> {
+        let parent = relative.parent();
+        match parent.filter(|parent| !parent.as_os_str().is_empty()) {
+            Some(parent) => self.local_directory_identity(parent).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
     /// Create and bind a child root through this held base descriptor. A
     /// configured path may be checked later, but it never selects the inode
     /// that receives the first pairing marker.
@@ -266,6 +280,14 @@ impl UnixRootGuard {
     /// an available publication destination.
     pub(crate) fn local_entry_is_absent(&self, relative: &Path) -> CoreResult<bool> {
         descriptor::local_entry_is_absent(self, relative)
+    }
+
+    /// Nothing is at the destination, or only the source itself: macOS finds it
+    /// under its new name as well when only upper and lower case change. The
+    /// native rename refuses any other item there.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn move_destination_is_free(&self, from: &Path, to: &Path) -> CoreResult<bool> {
+        Ok(windows_paths_equal_ignore_case(from, to) || self.local_entry_is_absent(to)?)
     }
 
     /// Conservatively reserve a Windows-compatible destination on a
@@ -329,6 +351,18 @@ impl UnixRootGuard {
 
     pub(crate) fn require_exact_pair_marker(&self, marker: &PairMarker) -> CoreResult<()> {
         marker::require_exact(self, marker)
+    }
+
+    /// Remove a removed connection's marker from the exact folder it was written
+    /// to. When that folder is gone, or another one now has its path, nothing of
+    /// the connection is left there and the path stays untouched.
+    pub(crate) fn clean_disconnected_folder(cleanup: &DisconnectMarkerCleanup) -> CoreResult<()> {
+        let expected = cleanup.marker.local_root_identity.as_ref();
+        if descriptor::is_exact_folder(&cleanup.local_root, expected)? {
+            let guard = Self::acquire(&cleanup.local_root, expected)?;
+            guard.remove_exact_pair_marker(&cleanup.marker)?;
+        }
+        Ok(())
     }
 
     /// Remove only an exact, verified marker. User content is never removed.

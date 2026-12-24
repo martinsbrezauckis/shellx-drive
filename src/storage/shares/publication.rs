@@ -212,13 +212,15 @@ pub(super) fn new_share(fields: &ShareCreateFields<'_>) -> ApiResult<ShareLink> 
         recipient_note,
         max_uses,
         uses_remaining: max_uses,
+        password_required: fields.password_required,
     })
 }
 
 fn pending_share_link(tx: &rusqlite::Transaction<'_>, share_id: &str) -> ApiResult<ShareLink> {
     tx.query_row(
         "SELECT id, file_id, expires_at, expires_in_seconds, created_at, access_count,
-                last_accessed_at, target_kind, allow_download, recipient_note, max_uses
+                last_accessed_at, target_kind, allow_download, recipient_note, max_uses,
+                password_required
          FROM shares WHERE id = ?1 AND publication_pending = 1",
         params![share_id],
         |row| {
@@ -238,6 +240,7 @@ fn pending_share_link(tx: &rusqlite::Transaction<'_>, share_id: &str) -> ApiResu
                 recipient_note: row.get(9)?,
                 max_uses,
                 uses_remaining: max_uses.map(|limit| (limit - access_count).max(0)),
+                password_required: row.get::<_, i64>(11)? != 0,
             })
         },
     )

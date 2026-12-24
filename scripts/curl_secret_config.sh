@@ -88,6 +88,7 @@ else
   secret="$(cat; printf x)"
 fi
 secret="${secret%x}"
+secret="${secret%$'\n'}"
 
 if [[ "$secret" == *$'\r'* || "$secret" == *$'\n'* ]]; then
   echo "secret contains forbidden CR or LF characters" >&2

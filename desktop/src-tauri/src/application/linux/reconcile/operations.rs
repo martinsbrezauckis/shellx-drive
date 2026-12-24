@@ -2,31 +2,6 @@
 
 use super::*;
 
-pub(super) fn action_rank(action: &SyncAction) -> u8 {
-    match action {
-        SyncAction::EnsureLocalDirectory { .. } => 0,
-        SyncAction::MoveLocal { .. } => 1,
-        SyncAction::Download { .. } => 2,
-        SyncAction::UploadNew {
-            is_directory: true, ..
-        } => 3,
-        SyncAction::UploadNew { .. } => 4,
-        SyncAction::UploadExisting { .. } | SyncAction::MoveRemote { .. } => 5,
-        SyncAction::WriteRemoteConflictCopy { .. } => 6,
-    }
-}
-
-pub(super) fn action_path(action: &SyncAction) -> &Path {
-    match action {
-        SyncAction::EnsureLocalDirectory { relative_path, .. }
-        | SyncAction::Download { relative_path, .. }
-        | SyncAction::UploadNew { relative_path, .. }
-        | SyncAction::UploadExisting { relative_path, .. } => relative_path,
-        SyncAction::MoveLocal { to, .. } | SyncAction::MoveRemote { to, .. } => to,
-        SyncAction::WriteRemoteConflictCopy { conflict_path, .. } => conflict_path,
-    }
-}
-
 mod moves;
 #[cfg(test)]
 pub(super) use moves::{destination_is_available, moved_folder_precondition};
@@ -34,7 +9,7 @@ pub(super) use moves::{destination_is_available, moved_folder_precondition};
 // Keep cancellation and filesystem authority explicit at the reconciliation dispatch boundary.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_actions(
-    run: &SyncRun,
+    run: &mut SyncRun,
     client: &DriveHttpClient,
     token: &str,
     pair: &SyncPair,
@@ -44,18 +19,18 @@ pub(super) async fn execute_actions(
     actions: &[SyncAction],
 ) -> CoreResult<Vec<ReviewItem>> {
     let mut reviews = Vec::new();
-    let mut ordered = actions.iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|action| {
-        (
-            action_rank(action),
-            action_path(action).components().count(),
-        )
-    });
-    for action in ordered {
-        run.ensure_not_cancelled()?;
+    for action in actions {
+        run.begin_item(action)?;
         match action {
-            SyncAction::EnsureLocalDirectory { relative_path, .. } => {
-                guard.ensure_directory(relative_path)?
+            SyncAction::EnsureLocalDirectory {
+                remote_id,
+                relative_path,
+            } => {
+                guard.create_directory(relative_path)?;
+                if let Some(row) = remote.iter().find(|row| row.id == *remote_id) {
+                    let identity = guard.local_directory_identity(relative_path)?;
+                    run.record_synced(row, &LocalEntry::directory(relative_path, identity));
+                }
             }
             SyncAction::Download {
                 remote_id,
@@ -92,6 +67,7 @@ pub(super) async fn execute_actions(
                     reviews.push(review);
                     break;
                 }
+                run.record_synced(file, &LocalEntry::downloaded(file, relative_path));
             }
             SyncAction::UploadNew {
                 relative_path,
@@ -139,6 +115,8 @@ pub(super) async fn execute_actions(
                         ));
                         continue;
                     }
+                    let here = LocalEntry::directory(relative_path, current_local);
+                    run.record_synced(&remote_entry(created)?, &here);
                 } else {
                     let UploadSnapshot {
                         area,
@@ -176,7 +154,9 @@ pub(super) async fn execute_actions(
                             false,
                             0,
                         ));
+                        continue;
                     }
+                    run.record_synced(&remote_entry(created)?, local);
                 }
             }
             SyncAction::UploadExisting {
@@ -229,7 +209,10 @@ pub(super) async fn execute_actions(
                             source_remote,
                             local.content_hash.as_deref(),
                             local.size_bytes,
-                        ) => {}
+                        ) =>
+                    {
+                        run.record_synced(&remote_entry(updated)?, local);
+                    }
                     ExistingFileTransfer::Updated(_) => {
                         reviews.push(conflict_review(remote_id, relative_path))
                     }
@@ -248,7 +231,8 @@ pub(super) async fn execute_actions(
                 precondition,
                 folder_precondition,
             } => {
-                if let Some(review) = moves::execute_local(
+                moves::execute_local(
+                    run,
                     client,
                     token,
                     pair,
@@ -261,11 +245,7 @@ pub(super) async fn execute_actions(
                     precondition,
                     folder_precondition.as_ref(),
                 )
-                .await?
-                {
-                    reviews.push(review);
-                    break;
-                }
+                .await?;
             }
             SyncAction::MoveRemote {
                 remote_id,

@@ -94,16 +94,6 @@ impl Storage {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    pub fn unread_notification_count(&self, recipient_email: &str) -> ApiResult<i64> {
-        let recipient_email = normalize_storage_email(recipient_email)?;
-        let conn = self.conn.lock().unwrap();
-        Ok(conn.query_row(
-            "SELECT COUNT(*) FROM notifications WHERE recipient_email = ?1 AND read_at IS NULL",
-            params![recipient_email],
-            |row| row.get(0),
-        )?)
-    }
-
     pub fn list_notifications(&self) -> ApiResult<Vec<Notification>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

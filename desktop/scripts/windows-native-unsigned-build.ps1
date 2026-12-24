@@ -142,11 +142,15 @@ $env:WINDIR = $plan.systemRoot
 $env:SHELLX_DRIVE_NATIVE_ADMISSION_SHA256 = $plan.admission.sha256
 $workspace = Join-Path $plan.nativeWorkerRoot 'desktop-workspace'
 Copy-PrivateDesktopWorkspace $plan.stageRoot $workspace $plan.node.path
+# The bundle resources point one level above the desktop workspace.
+Copy-Item -LiteralPath (Join-Path $plan.stageRoot 'THIRD-PARTY-NOTICES.txt') -Destination $plan.nativeWorkerRoot
 Set-Location $workspace
 & $plan.node.path $plan.tauriCli.path build --target x86_64-pc-windows-msvc --no-bundle --features desktop-shell --config $configPath
 if ($LASTEXITCODE -ne 0) { Fail "Tauri raw-PE build failed with exit code $LASTEXITCODE" }
 $raw = Join-Path $env:CARGO_TARGET_DIR $plan.rawApplicationPath
 if (-not (Test-Path -LiteralPath $raw -PathType Leaf) -or ((Get-Item -LiteralPath $raw).Attributes -band [IO.FileAttributes]::ReparsePoint)) { Fail 'Tauri did not produce a physical raw x86_64 PE application' }
+& $plan.node.path (Join-Path $workspace 'scripts\windows-pe-imports.mjs') $raw
+if ($LASTEXITCODE -ne 0) { Fail 'the application needs a DLL that a clean Windows does not have' }
 $packageCargoManifest = Join-Path $plan.stageRoot 'desktop\src-tauri\Cargo.toml'
 $workspaceCargoManifest = Join-Path $plan.stageRoot 'desktop\Cargo.toml'
 & $plan.node.path $writerPath --admission-file $admissionPath --raw $raw --out $plan.candidateRoot --tauri-config $configPath --package-cargo-manifest $packageCargoManifest --workspace-cargo-manifest $workspaceCargoManifest

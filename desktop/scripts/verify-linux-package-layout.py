@@ -46,5 +46,11 @@ def inspect_appimage_tree(directory_fd,prefix=""):
 app_fd=os.open(app_root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
 try: inspect_appimage_tree(app_fd)
 finally: os.close(app_fd)
+# Read the unpacked files only; the AppImage is never run here. Same rules as appimage-before-pack.py --check.
+unprepared=[f"carries {path.name}" for path in sorted(app_root.glob("usr/lib/**/libwayland-*.so*"))]
+hook=app_root/"apprun-hooks/linuxdeploy-plugin-gtk.sh"
+if not hook.is_file() or b"drive_minimum_glibc=" not in hook.read_bytes(): unprepared.append("has no start check for a too old system")
+if not any(path.stat().st_size for path in app_root.glob("usr/share/doc/*/copyright")): unprepared.append("has no library copyright files")
+if unprepared: raise SystemExit("FAIL: AppImage was not prepared by appimage-before-pack.py: "+", ".join(unprepared))
 pathlib.Path(a.out).write_text(json.dumps({"deb":observed,"appImageHostVerifierCopies":0},sort_keys=True,separators=(",",":"))+"\n")
 shutil.rmtree(deb_root);shutil.rmtree(app_root)

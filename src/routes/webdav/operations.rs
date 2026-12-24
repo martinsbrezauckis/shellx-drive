@@ -33,6 +33,7 @@ pub(super) async fn get_file(
     headers: HeaderMap,
     workspace_id: String,
     path: String,
+    head_only: bool,
 ) -> ApiResult<Response> {
     let (actor, source_credential) = require_drive_actor_with_credential(&state, &headers)?;
     state.storage.ensure_whole_workspace_permission(
@@ -47,14 +48,18 @@ pub(super) async fn get_file(
     let publication =
         AuthenticatedFilePublication::new(&state.storage, &file, &actor, &source_credential)?;
     let blob_path = blob::blob_file_path(&state.data_dir(), publication.content_hash())?;
+    // HEAD describes the whole file: no Range, and nothing was downloaded.
     let range = headers
         .get(header::RANGE)
-        .and_then(|value| value.to_str().ok());
-    state.storage.record_file_access_best_effort(
-        &file.id,
-        &file.workspace_id,
-        FileAccessKind::Download,
-    );
+        .and_then(|value| value.to_str().ok())
+        .filter(|_| !head_only);
+    if !head_only {
+        state.storage.record_file_access_best_effort(
+            &file.id,
+            &file.workspace_id,
+            FileAccessKind::Download,
+        );
+    }
     let stream_permit = state.try_authenticated_body_stream(&actor.email)?;
     serve_blob_file_with_guard_after_open(
         &file.name,

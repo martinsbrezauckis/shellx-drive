@@ -73,45 +73,14 @@ pub(super) async fn execute(
             move_local_to_recovery(pair, state, item)?;
         }
         ReviewDecision::RestoreRemote => {
-            if remote
-                .iter()
-                .any(|entry| entry.id == baseline.remote_id && !entry.trashed)
-            {
-                return Err(DesktopError::InvalidState(
-                    "Drive already restored this item; no overwrite was attempted".to_string(),
-                ));
-            }
-            let paths = map_remote_paths(remote, pair.remote_root_id.as_deref())?;
-            if paths.values().any(|path| path == &baseline.relative_path) {
-                return Err(DesktopError::InvalidState(
-                    "another live Drive item now occupies this restore path; no overwrite was attempted".to_string(),
-                ));
-            }
-            let current = remote
-                .iter()
-                .find(|entry| entry.id == baseline.remote_id && entry.trashed)
-                .ok_or_else(|| {
-                    DesktopError::InvalidState(
-                        "Drive no longer has the reviewed trashed item; no restore was attempted"
-                            .to_string(),
-                    )
-                })?;
+            ensure_reviewed_item_is_restorable(baseline, pair.remote_root_id.as_deref(), remote)?;
             cycle_budget.admit_extra(0, 0, 0, 1)?;
-            let restored = with_current_pair_remote_mutation(state, pair, || async {
-                client.restore_file(token, &baseline.remote_id).await
+            with_current_pair_remote_mutation(state, pair, || async {
+                client
+                    .restore_reviewed_item(token, &pair.workspace_id, baseline)
+                    .await
             })
             .await?;
-            if !restored_remote_response_matches(
-                &restored,
-                &baseline.remote_id,
-                &pair.workspace_id,
-                current.revision,
-                current,
-            ) {
-                return Err(DesktopError::InvalidState(
-                    "Drive did not return the exact restored file and next revision; the review remains pending".to_string(),
-                ));
-            }
         }
         ReviewDecision::RemoveRetainedRoot => unreachable!("handled before Drive access"),
     }

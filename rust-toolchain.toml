@@ -1,0 +1,5 @@
+# The one Rust version of development machines, CI and release builds. Raise it here and in
+# .github/workflows (RUSTUP_TOOLCHAIN) together; tests/packaging.rs compares them.
+[toolchain]
+channel = "1.99.0"
+components = ["rustfmt", "clippy"]

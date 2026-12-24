@@ -1875,7 +1875,7 @@ fn retained_revision_bodies_are_charged_and_history_is_hard_bounded() {
 
     assert!(matches!(
         storage.put_content(&file.id, 1, "second-body", 4),
-        Err(ApiError::Validation(message)) if message.contains("quota exceeded")
+        Err(ApiError::Validation(message)) if message.contains("not enough space")
     ));
     assert_eq!(storage.get_file(&file.id).unwrap().unwrap().revision, 1);
 
@@ -1924,6 +1924,11 @@ fn retained_revision_bodies_are_charged_and_history_is_hard_bounded() {
             )
             .unwrap();
         }
+        tx.execute(
+            "UPDATE files SET revision = ?1 WHERE id = ?2",
+            params![MAX_FILE_REVISIONS as i64, &file.id],
+        )
+        .unwrap();
         tx.commit().unwrap();
     }
     assert_eq!(
@@ -1931,9 +1936,12 @@ fn retained_revision_bodies_are_charged_and_history_is_hard_bounded() {
         MAX_FILE_REVISIONS
     );
     assert!(matches!(
-        storage.put_content(&file.id, 2, "overflow-body", 1),
-        Err(ApiError::PayloadTooLarge(message)) if message.contains("bounded limit")
+        storage.put_content(&file.id, MAX_FILE_REVISIONS as i64, "overflow-body", 1),
+        Ok(ContentWrite::Updated { .. })
     ));
+    let versions = storage.list_file_revisions(&file.id).unwrap();
+    assert_eq!(versions.len(), MAX_FILE_REVISIONS);
+    assert_eq!(versions[0].revision, 2, "the oldest version made room");
 
     {
         let conn = storage.conn.lock().unwrap();
@@ -1950,7 +1958,7 @@ fn retained_revision_bodies_are_charged_and_history_is_hard_bounded() {
     assert!(matches!(
         storage.set_revision_pinned(
             &file.id,
-            (MAX_PINNED_FILE_REVISIONS + 1) as i64,
+            (MAX_PINNED_FILE_REVISIONS + 2) as i64,
             true,
             "owner@example.test"
         ),
@@ -3038,7 +3046,7 @@ fn fixed_window_recovery_budget_is_not_extended_by_denied_requests() {
             params![(Utc::now() - Duration::hours(1)).to_rfc3339(), &after.key],
         )
         .unwrap();
-    storage.public_rate_limit_denials.clear_for_test(&after.key);
+    storage.public_rate_limit_denials.clear(&after.key);
     storage
         .consume_partitioned_fixed_window_rate_limit(
             "person@example.test",
@@ -3048,6 +3056,56 @@ fn fixed_window_recovery_budget_is_not_extended_by_denied_requests() {
             900,
         )
         .unwrap();
+}
+
+#[test]
+fn administrator_unlock_ends_a_public_rate_limit_denial_immediately() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = Storage::open(temp.path().join("drive.db")).unwrap();
+    storage.migrate().unwrap();
+    let (actor, credential) = test_operator();
+    type Consume = fn(&Storage) -> ApiResult<()>;
+    let limiters: [(&str, Consume); 2] = [
+        ("password_reset_client", |storage| {
+            storage.consume_partitioned_fixed_window_rate_limit(
+                "password-reset",
+                "password_reset_client",
+                "client-a",
+                2,
+                900,
+            )
+        }),
+        ("drop_upload_request", |storage| {
+            storage.consume_partitioned_public_rate_limit(
+                "drop-a",
+                "drop_upload_request",
+                "client-a",
+                2,
+                900,
+            )
+        }),
+    ];
+    for (scope, consume) in limiters {
+        consume(&storage).unwrap();
+        consume(&storage).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(consume(&storage), Err(ApiError::TooManyRequests)));
+        }
+        let key = storage
+            .list_auth_attempts()
+            .unwrap()
+            .into_iter()
+            .find(|attempt| attempt.scope == scope)
+            .unwrap()
+            .key;
+        storage
+            .unlock_auth_attempt(&key, &actor, &credential)
+            .unwrap();
+        // The unlocked client gets a complete new window, not one free pass.
+        consume(&storage).unwrap_or_else(|error| panic!("{scope} is still denied: {error}"));
+        consume(&storage).unwrap();
+        assert!(matches!(consume(&storage), Err(ApiError::TooManyRequests)));
+    }
 }
 
 #[test]

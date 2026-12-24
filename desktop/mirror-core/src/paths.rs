@@ -146,6 +146,16 @@ pub struct PathIssue {
     pub reason: String,
 }
 
+/// Drive refuses hidden names, and an Office owner file exists only while its
+/// document is open. Such an item, and everything below such a folder, stays
+/// where it is on both sides: it is never planned, compared or deleted.
+pub(crate) fn is_unsynced_path(relative: &Path) -> bool {
+    relative.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy();
+        name.starts_with('.') || name.starts_with("~$")
+    })
+}
+
 /// A marker-bound, pair-specific sibling staging root. Markers are not a
 /// secret; their purpose is to make the destructive cleanup scope explicit
 /// and durable so arbitrary pre-existing sibling content is never adopted.
@@ -215,6 +225,24 @@ pub fn download_staging_root(local_root: &Path) -> Result<PathBuf> {
 /// before any network transfer. It is never part of the paired tree.
 pub fn upload_staging_root(local_root: &Path) -> Result<PathBuf> {
     sibling_private_root(local_root, UPLOAD_STAGING_DIR, "upload staging")
+}
+
+/// Remove what a pass that was killed left of its transfers. Only one pass runs
+/// at a time, so at its start every batch is such a leftover, except one that
+/// may hold bytes of the person. A leftover that cannot be removed does no harm.
+pub fn remove_interrupted_transfers(local_root: &Path) {
+    let areas = [
+        (download_staging_root(local_root), "download"),
+        (upload_staging_root(local_root), "upload"),
+    ];
+    for (root, kind) in areas {
+        let existing = root.ok().filter(|root| root.exists());
+        let area =
+            existing.and_then(|root| initialize_owned_staging_root(local_root, &root, kind).ok());
+        if let Some(area) = area {
+            let _ = area.cleanup_aged_batches(Duration::ZERO);
+        }
+    }
 }
 
 fn sibling_private_root(local_root: &Path, name: &str, label: &str) -> Result<PathBuf> {
@@ -419,7 +447,11 @@ impl OwnedStagingRoot {
         let now = SystemTime::now();
         let mut removed = 0;
         for batch in batches {
-            if self.is_retained_batch(&batch)? {
+            // From the exchange with a local file until its outcome is judged, a
+            // batch holds that file, perhaps with a last edit. The recovery copy
+            // is written before the exchange, so it marks these batches.
+            let exchanged = fs::symlink_metadata(batch.join("local-recovery")).is_ok();
+            if exchanged || self.is_retained_batch(&batch)? {
                 continue;
             }
             let metadata = fs::symlink_metadata(&batch)?;
@@ -787,12 +819,14 @@ fn boundary_entry(path: &Path) -> Result<BoundaryEntry> {
         let file = open_local_regular_file(path)?;
         ensure_single_linked_regular_file(&file, path)?;
     }
+    // Time and size of a folder change with every other item in it.
+    let is_file = metadata.is_file();
     Ok(BoundaryEntry {
         path: path.to_path_buf(),
         is_directory: metadata.is_dir(),
-        is_file: metadata.is_file(),
-        length: metadata.len(),
-        modified: metadata.modified().ok(),
+        is_file,
+        length: if is_file { metadata.len() } else { 0 },
+        modified: metadata.modified().ok().filter(|_| is_file),
     })
 }
 
@@ -1033,8 +1067,25 @@ pub(super) fn is_supported_windows_name_character(character: char) -> bool {
         && uppercase.to_lowercase().eq(std::iter::once(lowercase))
 }
 
-#[cfg(target_os = "windows")]
+/// Compare two paths the way Windows does, name by name. So two spellings of a
+/// path that are equal as a `Path`, such as `a/b` and `a\b` there, are equal here.
 pub(crate) fn windows_paths_compare_ignore_case(left: &Path, right: &Path) -> std::cmp::Ordering {
+    let (mut left, mut right) = (left.components(), right.components());
+    loop {
+        let order = match (left.next(), right.next()) {
+            (Some(left), Some(right)) => {
+                compare_names_ignore_case(left.as_os_str(), right.as_os_str())
+            }
+            (left, right) => return left.is_some().cmp(&right.is_some()),
+        };
+        if order.is_ne() {
+            return order;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn compare_names_ignore_case(left: &OsStr, right: &OsStr) -> std::cmp::Ordering {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CompareStringOrdinal(
@@ -1067,7 +1118,7 @@ pub(crate) fn windows_paths_compare_ignore_case(left: &Path, right: &Path) -> st
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn windows_paths_compare_ignore_case(left: &Path, right: &Path) -> std::cmp::Ordering {
+fn compare_names_ignore_case(left: &OsStr, right: &OsStr) -> std::cmp::Ordering {
     // Host tests exercise the same constrained character set.  The Windows
     // build swaps this for CompareStringOrdinal above.
     left.to_string_lossy()
@@ -1363,6 +1414,45 @@ mod tests {
         assert!(
             ensure_local_operation_boundary(&root, &root.join("ordinary-file/child.txt")).is_err()
         );
+    }
+
+    #[test]
+    fn one_path_in_two_spellings_is_the_same_name() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let compare = |left: &str, right: &str| {
+            windows_paths_compare_ignore_case(Path::new(left), Path::new(right))
+        };
+        let same = ["a/sub", "a//sub", "a/./sub", "a/sub/", "A/Sub"];
+        #[cfg(target_os = "windows")]
+        let same = same.into_iter().chain(["a\\sub", "A\\SUB\\"]);
+        for spelling in same {
+            assert_eq!(compare("a/sub", spelling), Equal, "{spelling}");
+        }
+        assert_eq!(compare("a", "a/sub"), Less);
+        assert_eq!(compare("a/sub", "a"), Greater);
+        assert_ne!(compare("a/sub", "a sub"), Equal);
+        // A folder and what is in it stay together, as with `Path`.
+        assert_eq!(
+            compare("a/sub", "a b"),
+            Path::new("a/sub").cmp(Path::new("a b"))
+        );
+    }
+
+    #[test]
+    fn operation_checkpoint_ignores_other_items_in_the_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("pair");
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("d/one.bin"), b"one").unwrap();
+        fs::write(root.join("d/two.bin"), b"two").unwrap();
+        let checkpoint = capture_local_operation_boundary(&root, &root.join("d/four.bin")).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::rename(root.join("d/one.bin"), root.join("d/renamed.bin")).unwrap();
+        fs::remove_file(root.join("d/two.bin")).unwrap();
+        fs::write(root.join("new.txt"), b"new").unwrap();
+        verify_local_operation_boundary(&checkpoint).unwrap();
+        fs::rename(root.join("d"), root.join("e")).unwrap();
+        assert!(verify_local_operation_boundary(&checkpoint).is_err());
     }
 
     #[test]

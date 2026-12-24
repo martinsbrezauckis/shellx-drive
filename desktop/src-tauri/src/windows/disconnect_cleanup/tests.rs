@@ -66,6 +66,24 @@ fn marker_removal_resumes_after_acknowledgement_save_failure() {
 }
 
 #[test]
+fn a_removal_stuck_on_a_deleted_folder_finishes_from_its_saved_state() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("Drive");
+    let (mut state, _) = cleanup_fixture(&root);
+    state
+        .pending_disconnect_cleanup_mut()
+        .unwrap()
+        .confirm_remote_retirement();
+    let store = StateStore::new(fixture.path().join("state.json"));
+    store.save(&state.into_disconnected(Utc::now())).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+
+    let mut restored = store.load().unwrap();
+    resume_disconnected_local_cleanup(&store, &mut restored).unwrap();
+    assert!(store.load().unwrap().uninstall_cleanup_ready());
+}
+
+#[test]
 fn local_cleanup_does_not_remove_a_marker_before_remote_retirement() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("Drive");

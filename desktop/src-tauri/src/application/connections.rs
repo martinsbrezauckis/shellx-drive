@@ -175,11 +175,6 @@ impl ConnectionManager {
             .map(|identity| identity.session())
     }
 
-    pub(crate) fn identity_for_runtime(&self, runtime: &Runtime) -> Option<SessionIdentity> {
-        self.id_for_runtime(runtime)
-            .and_then(|id| self.identity_for(&id))
-    }
-
     pub(crate) fn has_unavailable_connections(&self) -> bool {
         !self
             .unavailable
@@ -317,6 +312,8 @@ impl ConnectionManager {
         let reservations = self
             .folder_reservations()
             .into_iter()
+            // Its own folder being gone is a reason to choose another one.
+            .filter(|folder| folder.connection_id != id || folder.path.exists())
             .map(|folder| (folder.name, folder.path))
             .collect::<Vec<_>>();
         super::connection_folders::ensure_separate_folder(path, &reservations)
@@ -350,6 +347,37 @@ impl ConnectionManager {
             .map(|folder| (folder.name, folder.path))
             .collect::<Vec<_>>();
         super::connection_folders::ensure_existing_folder_separate(path, &reservations)
+    }
+
+    /// Check every folder this connection syncs before a pass or review starts.
+    pub(crate) async fn validate_connection_folders(&self, runtime: &Runtime) -> CoreResult<()> {
+        let id = self
+            .id_for_runtime(runtime)
+            .ok_or_else(|| invalid("unknown server connection"))?;
+        let _admission = self.admission.lock().await;
+        let state = runtime.coordinator.snapshot();
+        let roots = state.pairs().map(|pair| &pair.local_root);
+        for folder in state.sync_root_base.iter().chain(roots) {
+            self.validate_existing_connection_folder(&id, folder)?;
+        }
+        runtime.coordinator.clear_missing_local_folder();
+        Ok(())
+    }
+
+    /// Reviews are decided before the folder changes, because they end with it.
+    /// When the folder is gone or its last check failed they cannot be decided,
+    /// and changing the folder is the way out.
+    pub(crate) async fn ensure_folder_may_change(&self, runtime: &Runtime) -> CoreResult<()> {
+        if self.validate_connection_folders(runtime).await.is_err() {
+            return Ok(());
+        }
+        let state = runtime.coordinator.snapshot();
+        if state.has_any_reviews() && !state.has_any_pair_error() {
+            return Err(invalid(
+                "Resolve this server's pending reviews before changing its local folder.",
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn state_store(

@@ -38,7 +38,13 @@ pub enum DesktopError {
     RootDiscoveryOverflow,
     #[error("credential store error: {0}")]
     Credential(String),
-    #[error("state file is invalid: {0}")]
+    /// An item is no longer what the listing of this pass said. Nothing local is
+    /// at stake; the next pass plans from the current listing.
+    #[error("Drive changed this item during the sync")]
+    ChangedDuringSync,
+    /// Something does not permit this step now. The text is shown to the person
+    /// as it is, so it has to say what.
+    #[error("{0}")]
     InvalidState(String),
     #[error("sync cycle resource budget exceeded: {0}")]
     SyncCycleBudgetExceeded(String),

@@ -12,7 +12,8 @@ use crate::{
 };
 
 use super::{
-    authorization, background_jobs, file_destination::ensure_restore_destinations_available_in_tx,
+    authorization, background_jobs, bounded_files::same_trash_action_file_ids_in_tx,
+    file_destination::ensure_live_sibling_available_in_tx,
     human_item_grants::access::ensure_item_authorized_in_tx, insert_receipt_rows, new_receipt,
     recursive_file_ids_in_tx, row_to_file, validate_parent_chain_in_tx, Storage,
 };
@@ -87,29 +88,19 @@ impl Storage {
                     source_credential,
                 )?;
             }
-            let ids = recursive_file_ids_in_tx(&tx, std::slice::from_ref(&root.id))?;
             // A parent can be live while a retained descendant is already in
-            // trash. Trashing that parent is still a valid transition: retain
-            // the child's original trash metadata and transition only the live
-            // members of the subtree. Restore remains an all-or-nothing
-            // transition because reviving a mixed retained tree would change
-            // its restoration intent.
-            if trashed {
-                validate_file_state_action_in_tx(&tx, std::slice::from_ref(&root.id), action)?;
+            // trash. Trashing that parent keeps the child's original trash
+            // metadata; restoring it brings back only what the same trash
+            // action removed.
+            validate_file_state_action_in_tx(&tx, std::slice::from_ref(&root.id), action)?;
+            let ids = if trashed {
+                recursive_file_ids_in_tx(&tx, std::slice::from_ref(&root.id))?
             } else {
-                validate_file_state_action_in_tx(&tx, &ids, action)?;
-            }
+                same_trash_action_file_ids_in_tx(&tx, std::slice::from_ref(&root.id))?
+            };
 
             if !trashed {
-                if let Some(parent_id) = root.parent_id.as_deref() {
-                    validate_parent_chain_in_tx(
-                        &tx,
-                        &root.workspace_id,
-                        parent_id,
-                        Some(&root.id),
-                    )?;
-                }
-                ensure_restore_destinations_available_in_tx(&tx, std::slice::from_ref(&root))?;
+                ensure_restored_location_in_tx(&tx, &root)?;
             }
 
             let placeholders = std::iter::repeat_n("?", ids.len())
@@ -169,14 +160,6 @@ impl Storage {
         Ok((file, receipt))
     }
 
-    pub fn bulk_file_action(
-        &self,
-        request: BulkFileActionRequest,
-        actor: &str,
-    ) -> ApiResult<BulkFileActionResponse> {
-        self.bulk_file_action_inner(request, actor, None)
-    }
-
     pub(crate) fn bulk_file_action_authorized(
         &self,
         request: BulkFileActionRequest,
@@ -231,7 +214,8 @@ impl Storage {
         let root_ids = {
             let mut conn = self.conn.lock().unwrap();
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let roots = bulk_lifecycle_roots_in_tx(&tx, file_ids)?;
+            let selected = selected_files_in_tx(&tx, file_ids)?;
+            let roots = bulk_lifecycle_roots_in_tx(&tx, &selected)?;
             if let Some((actor, source_credential)) = authorization_context {
                 for root in &roots {
                     ensure_file_state_action_authorized_in_tx(
@@ -244,26 +228,15 @@ impl Storage {
                 }
             }
             let root_ids = roots.iter().map(|file| file.id.clone()).collect::<Vec<_>>();
-            let ids = recursive_file_ids_in_tx(&tx, &root_ids)?;
-            if action == FileStateAction::Trash {
+            let ids = if action == FileStateAction::Trash {
                 validate_file_state_action_in_tx(&tx, &root_ids, action)?;
+                recursive_file_ids_in_tx(&tx, &root_ids)?
             } else {
-                validate_file_state_action_in_tx(&tx, &ids, action)?;
-            }
-
-            if action == FileStateAction::Restore {
-                for root in &roots {
-                    if let Some(parent_id) = root.parent_id.as_deref() {
-                        validate_parent_chain_in_tx(
-                            &tx,
-                            &root.workspace_id,
-                            parent_id,
-                            Some(&root.id),
-                        )?;
-                    }
-                }
-                ensure_restore_destinations_available_in_tx(&tx, &roots)?;
-            }
+                // An item below a selected folder can come from an earlier trash
+                // action, so every selected item is restored for itself.
+                validate_file_state_action_in_tx(&tx, file_ids, action)?;
+                same_trash_action_file_ids_in_tx(&tx, file_ids)?
+            };
 
             let trashed_value = if action == FileStateAction::Trash {
                 1_i64
@@ -298,6 +271,11 @@ impl Storage {
                     params_from_iter(ids.iter()),
                 )?;
             } else {
+                // Checked in the restored state: selected items can depend on
+                // each other's folders and compete for the same name.
+                for file in &selected {
+                    ensure_restored_location_in_tx(&tx, file)?;
+                }
                 for file_id in &ids {
                     let file = tx.query_row(
                         "SELECT id, workspace_id, parent_id, name, kind, revision, trashed, starred,
@@ -570,12 +548,23 @@ fn validate_file_state_action_in_tx(
     Ok(())
 }
 
-fn bulk_lifecycle_roots_in_tx(
+/// A restored item needs a live folder above it and a name no live sibling has.
+fn ensure_restored_location_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    file: &DriveFile,
+) -> ApiResult<()> {
+    let parent_id = file.parent_id.as_deref();
+    if let Some(parent_id) = parent_id {
+        validate_parent_chain_in_tx(tx, &file.workspace_id, parent_id, Some(&file.id))?;
+    }
+    ensure_live_sibling_available_in_tx(tx, &file.workspace_id, &file.id, parent_id, &file.name)
+}
+
+fn selected_files_in_tx(
     tx: &rusqlite::Transaction<'_>,
     file_ids: &[String],
 ) -> ApiResult<Vec<DriveFile>> {
-    let selected = file_ids.iter().cloned().collect::<HashSet<_>>();
-    let selected_files = file_ids
+    file_ids
         .iter()
         .map(|file_id| {
             tx.query_row(
@@ -588,8 +577,17 @@ fn bulk_lifecycle_roots_in_tx(
             .optional()?
             .ok_or(ApiError::NotFound)
         })
-        .collect::<ApiResult<Vec<_>>>()?;
+        .collect()
+}
 
+fn bulk_lifecycle_roots_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    selected_files: &[DriveFile],
+) -> ApiResult<Vec<DriveFile>> {
+    let selected = selected_files
+        .iter()
+        .map(|file| file.id.as_str())
+        .collect::<HashSet<_>>();
     let mut roots = Vec::new();
     for file in selected_files {
         let mut parent_id = file.parent_id.clone();
@@ -601,7 +599,7 @@ fn bulk_lifecycle_roots_in_tx(
                     "file tree contains a parent cycle".to_string(),
                 ));
             }
-            if selected.contains(&parent) {
+            if selected.contains(parent.as_str()) {
                 selected_ancestor = true;
             }
             parent_id = tx
@@ -614,7 +612,7 @@ fn bulk_lifecycle_roots_in_tx(
                 .ok_or(ApiError::NotFound)?;
         }
         if !selected_ancestor {
-            roots.push(file);
+            roots.push(file.clone());
         }
     }
     Ok(roots)

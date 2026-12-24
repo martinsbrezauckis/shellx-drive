@@ -4,6 +4,8 @@ mod completion;
 mod completion_outcome;
 #[cfg(test)]
 mod completion_tests;
+#[cfg(test)]
+mod idle_tests;
 mod lifecycle;
 mod sessions;
 
@@ -15,7 +17,7 @@ use uuid::Uuid;
 
 use self::admission::{
     complete_upload_session_in_tx, enforce_upload_completion_quota,
-    ensure_upload_finalizer_permission, insert_upload_receipt_in_tx,
+    ensure_upload_finalizer_permission,
 };
 use super::{
     background_jobs, bounded_files::ensure_workspace_node_capacity,
@@ -97,42 +99,6 @@ impl Storage {
                 row_to_upload_session,
             )
             .optional()?)
-    }
-
-    pub fn complete_upload_session(
-        &self,
-        upload_id: &str,
-        file_id: &str,
-        received_bytes: i64,
-    ) -> ApiResult<(UploadSession, Receipt)> {
-        let updated_at = Utc::now().to_rfc3339();
-        let receipt = Receipt {
-            id: Uuid::now_v7().to_string(),
-            kind: "upload.complete".to_string(),
-            actor: "system".to_string(),
-            target_id: Some(file_id.to_string()),
-            created_at: updated_at.clone(),
-        };
-        {
-            let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if tx.execute(
-                "UPDATE upload_sessions
-                 SET received_bytes = ?1, completed = 1, file_id = ?2, updated_at = ?3,
-                     completion_receipt_id = ?4, completion_current_revision = NULL
-                 WHERE id = ?5 AND completed = 0 AND canceled = 0",
-                params![received_bytes, file_id, &updated_at, &receipt.id, upload_id],
-            )? != 1
-            {
-                return Err(ApiError::Conflict);
-            }
-            insert_upload_receipt_in_tx(&tx, &receipt)?;
-            tx.commit()?;
-        }
-        let session = self
-            .get_upload_session(upload_id)?
-            .ok_or(ApiError::NotFound)?;
-        Ok((session, receipt))
     }
 
     /// Finalize a replacement in the one SQLite transaction that also records

@@ -16,24 +16,6 @@ use super::{
 };
 
 impl Storage {
-    /// Return the current item-management affordances only after proving that
-    /// the caller can read the canonical item.  Scoped human editors are
-    /// intentionally never promoted into any delegation authority here.
-    pub fn item_action_capabilities(
-        &self,
-        file_id: &str,
-        actor: &Actor,
-    ) -> ApiResult<(String, ItemActionCapabilities, u64)> {
-        self.retire_expired_human_item_grants()?;
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        retire_expired_grants_in_tx(&tx)?;
-        let (workspace_id, capabilities) = item_action_capabilities_in_tx(&tx, file_id, actor)?;
-        let access_generation = access_generation_in_tx(&tx)?;
-        tx.commit()?;
-        Ok((workspace_id, capabilities, access_generation))
-    }
-
     /// Recalculate the projection in the same terminal transaction as source
     /// credential validation.  A stale read must not publish old buttons after
     /// a membership or account-state change.

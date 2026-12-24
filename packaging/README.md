@@ -237,5 +237,7 @@ handling reviewed.
 The strict service profile also applies `MemoryHigh=512M` and `MemoryMax=768M`.
 Large file bodies remain storable, while previews/search extraction use smaller
 application-level budgets that bound derived-data memory independently of
-the 2 GiB resumable-upload ceiling. Adjust the unit limits deliberately for a
-larger installation and rerun the archive/image adversarial tests afterward.
+the 2 GiB resumable-upload ceiling. To change these limits for a larger
+installation, use `sudo systemctl edit shellx-drive.service`; the installer
+rewrites the unit file on every upgrade. Rerun the archive/image adversarial
+tests afterward.

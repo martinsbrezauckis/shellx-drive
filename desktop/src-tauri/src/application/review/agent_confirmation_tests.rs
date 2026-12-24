@@ -1,7 +1,7 @@
 use chrono::Utc;
 use shellx_drive_desktop_core::{
-    sync_pair_id, BaselineEntry, DesktopState, FakeCredentialStore, ReviewItem, ReviewKind,
-    StateStore, SyncPair,
+    review_confirmation_fingerprint, sync_pair_id, BaselineEntry, DesktopState,
+    FakeCredentialStore, ReviewItem, ReviewKind, StateStore, SyncPair,
 };
 
 use super::*;
@@ -170,6 +170,74 @@ fn native_review_id_is_an_exact_pending_lookup_with_pair_action_witness_and_expi
     .is_err());
 }
 
+/// The sync check runs every 20 seconds by default, longer than nobody needs to
+/// The sync check runs every 20 seconds by default, and reading the question may
+/// take longer. Only a change of the review itself ends the confirmation.
+#[test]
+fn a_waiting_confirmation_outlives_sync_checks_and_ends_with_its_review() {
+    let directory = tempfile::tempdir().unwrap();
+    let review = |summary: &str| ReviewItem {
+        id: "RemoteDeletion:plan.txt".to_string(),
+        kind: ReviewKind::RemoteDeletion,
+        relative_path: "plan.txt".into(),
+        descendant_count: 0,
+        is_directory: false,
+        summary: summary.to_string(),
+        actions: vec![ReviewAction::RestoreToDrive],
+    };
+    let runtime = Runtime::from_loaded_state(
+        Box::new(TestPlatform(FakeCredentialStore::default())),
+        StateStore::new(directory.path().join("state.json")),
+        DesktopState {
+            pair: Some(SyncPair {
+                server_url: "https://drive.example.test".to_string(),
+                account_email: "person@example.test".to_string(),
+                workspace_id: "workspace".to_string(),
+                workspace_name: "Shared work".to_string(),
+                remote_root_id: None,
+                remote_root_name: None,
+                local_root: directory.path().join("Drive"),
+                local_root_identity: None,
+            }),
+            reviews: vec![review("Deleted in Drive.")],
+            ..DesktopState::default()
+        },
+    );
+    let action = ReviewAction::RestoreToDrive;
+    let prepared =
+        prepare_review_confirmation(&runtime, review("").id, action).expect("a waiting question");
+    let pair_id = sync_pair_id(&runtime.coordinator.snapshot().pair.unwrap());
+    let still_valid = || {
+        let id = &prepared.confirmation_id;
+        let agent = ensure_review_confirmation_pair(
+            &runtime,
+            &pair_id,
+            &review("").id,
+            action,
+            id,
+            &prepared.fingerprint,
+        );
+        let person = super::native::native_review_prompt(&runtime, &review("").id, action, id);
+        assert_eq!(agent.is_ok(), person.is_ok(), "{agent:?} {person:?}");
+        agent.is_ok()
+    };
+    let sync_check = |reviews: Vec<ReviewItem>| {
+        let mut run = runtime.coordinator.begin_run().unwrap();
+        run.record_reviews(reviews);
+        let state = run.state().clone();
+        run.finish_state(state);
+    };
+
+    for _ in 0..3 {
+        sync_check(vec![review("Deleted in Drive.")]);
+        assert!(still_valid());
+    }
+    sync_check(vec![review("Deleted in Drive and edited here.")]);
+    assert!(!still_valid(), "the review changed");
+    sync_check(Vec::new());
+    assert!(!still_valid(), "the review is gone");
+}
+
 #[test]
 fn agent_confirmation_rejects_an_unbound_fingerprint_before_execution() {
     let directory = tempfile::tempdir().expect("temporary state directory");
@@ -184,15 +252,26 @@ fn agent_confirmation_rejects_an_unbound_fingerprint_before_execution() {
         local_root_identity: None,
     };
     let pair_id = sync_pair_id(&pair);
+    let item = ReviewItem {
+        id: "review".to_string(),
+        kind: ReviewKind::RemoteDeletion,
+        relative_path: "plan.txt".into(),
+        descendant_count: 0,
+        is_directory: false,
+        summary: "Deleted in Drive.".to_string(),
+        actions: vec![ReviewAction::RemoveLocalCopy],
+    };
+    let state = DesktopState {
+        pair: Some(pair),
+        reviews: vec![item.clone()],
+        ..DesktopState::default()
+    };
+    let expected_fingerprint = review_confirmation_fingerprint(&state, &item).unwrap();
     let runtime = Runtime::from_loaded_state(
         Box::new(TestPlatform(FakeCredentialStore::default())),
         StateStore::new(directory.path().join("state.json")),
-        DesktopState {
-            pair: Some(pair),
-            ..DesktopState::default()
-        },
+        state,
     );
-    let expected_fingerprint = "a".repeat(64);
     *runtime
         .pending_review_confirmation
         .lock()

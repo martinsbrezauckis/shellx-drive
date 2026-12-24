@@ -64,13 +64,7 @@ pub(crate) fn start_polling(app: &AppHandle, runtime: &Runtime) {
             {
                 continue;
             }
-            if matches!(
-                runtime.status(),
-                SyncStatus::NeedsSetup
-                    | SyncStatus::NeedsReconnect
-                    | SyncStatus::Syncing
-                    | SyncStatus::Paused
-            ) {
+            if !runtime.may_start_scheduled_check() {
                 continue;
             }
             if let Err(error) = sync_with_schedule(&app, &runtime, false, true).await {

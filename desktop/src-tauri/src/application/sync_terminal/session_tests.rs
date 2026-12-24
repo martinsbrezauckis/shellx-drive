@@ -55,6 +55,12 @@ fn pair(workspace_id: &str) -> SyncPair {
     }
 }
 
+/// Synthetic bearer of the session `rejected-session`.
+const REJECTED_BEARER: &str = concat!(
+    "sso.v1.eyJqdGkiOiJyZWplY3RlZC1zZXNzaW9uIiwiZW1haWwiOiJwZXJzb25AZXhhbXBsZS50ZXN0Iiwia",
+    "XNzdWVyIjoibG9jYWwtcGFzc3dvcmQiLCJleHBpcmVzX2F0Ijo0MTAyNDQ0ODAwfQ.opaque-signature"
+);
+
 fn unauthorized() -> DesktopError {
     DesktopError::Server {
         status: 401,
@@ -71,11 +77,20 @@ fn rejected_captured_bearer_requires_reconnect_without_touching_pair_state() {
     let mut state = DesktopState::default();
     state.configure_pair(completed_pair.clone()).unwrap();
     state.configure_pair(selected_pair.clone()).unwrap();
+    let identity = SessionIdentity::new(&selected_pair.server_url, &selected_pair.account_email);
+    state.active_remote_session = Some(
+        shellx_drive_desktop_core::RemoteSessionRecord::new(
+            &identity.server_url,
+            &identity.email,
+            "rejected-session",
+            chrono::Utc::now() + chrono::Duration::days(20),
+        )
+        .unwrap(),
+    );
     StateStore::new(&state_path).save(&state).unwrap();
     let credentials = Arc::new(FakeCredentialStore::default());
-    let identity = SessionIdentity::new(&selected_pair.server_url, &selected_pair.account_email);
     credentials
-        .set(&identity.credential_key(), "captured")
+        .set(&identity.credential_key(), REJECTED_BEARER)
         .unwrap();
     let runtime = Runtime::from_loaded_state(
         Box::new(TestPlatform(Arc::clone(&credentials))),
@@ -106,13 +121,17 @@ fn rejected_captured_bearer_requires_reconnect_without_touching_pair_state() {
         &mut run,
         &selected_pair_id,
         &identity,
-        "captured",
+        REJECTED_BEARER,
         unauthorized(),
     ))
     .expect_err("a proven 401 must require sign-in again");
     assert!(matches!(error, DesktopError::NeedsReconnect));
     let preserved = runtime.coordinator.snapshot();
     assert_eq!(preserved.pair.as_ref(), Some(&selected_pair));
+    assert!(
+        preserved.active_remote_session.is_none(),
+        "removing this connection must not wait for a sign-out Drive already did"
+    );
     assert!(preserved.inactive_pairs.iter().any(|profile| {
         profile.pair == completed_pair && profile.baseline.contains_key("kept")
     }));
@@ -149,7 +168,7 @@ fn rejected_captured_bearer_requires_reconnect_without_touching_pair_state() {
         persist_terminal_failure(&runtime, error).unwrap(),
         TerminalFailure::Admission(DesktopError::NeedsReconnect)
     ));
-    assert_eq!(runtime.status(), SyncStatus::Synced);
+    assert_eq!(runtime.status(), SyncStatus::Syncing, "no completed sync");
     assert_eq!(runtime.coordinator.snapshot(), preserved);
     assert_eq!(StateStore::new(&state_path).load().unwrap(), preserved);
 

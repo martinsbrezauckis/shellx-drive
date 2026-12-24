@@ -38,12 +38,9 @@ fn initial_child_root_stays_bound_to_selected_base_and_preserves_empty_rule() {
         .ensure_child_root(Path::new("Shared with me/Avery"))
         .unwrap();
     child.ensure_empty_root().unwrap();
-    assert_eq!(
-        child.identity(),
-        &guard
-            .local_directory_identity(Path::new("Shared with me/Avery"))
-            .unwrap()
-    );
+    // A root is saved without its birth time.
+    let as_folder = guard.local_directory_identity(Path::new("Shared with me/Avery"));
+    assert_eq!(child.identity(), &as_folder.unwrap().born(0));
     let marker = PairMarker {
         schema_version: 2,
         workspace_id: "workspace".to_string(),

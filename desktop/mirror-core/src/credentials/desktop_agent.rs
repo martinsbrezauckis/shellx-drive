@@ -3,8 +3,7 @@
 use crate::{CredentialStore, DesktopError, Result};
 
 use super::{
-    delete_all_service_credentials_for, delete_and_verify_service_credential_for,
-    entry_for_service, service_account_keys_for,
+    delete_and_verify_service_credential_for, entry_for_service, service_account_keys_for,
 };
 
 use super::{
@@ -26,10 +25,6 @@ impl WindowsDesktopAgentCredentialStore {
 
     pub fn service_account_keys() -> Result<Vec<String>> {
         service_account_keys_for(DEVICE_SERVICE)
-    }
-
-    pub fn delete_all_service_credentials() -> Result<()> {
-        delete_all_service_credentials_for(DEVICE_SERVICE)
     }
 }
 
@@ -62,10 +57,6 @@ impl WindowsDesktopAgentDisconnectCredentialStore {
 
     pub fn service_account_keys() -> Result<Vec<String>> {
         service_account_keys_for(DISCONNECT_SERVICE)
-    }
-
-    pub fn delete_all_service_credentials() -> Result<()> {
-        delete_all_service_credentials_for(DISCONNECT_SERVICE)
     }
 }
 

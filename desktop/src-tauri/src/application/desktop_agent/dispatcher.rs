@@ -443,6 +443,12 @@ fn agent_sync_result_after_completion(
     runtime: &Runtime,
     view: &DesktopView,
 ) -> CoreResult<shellx_drive_desktop_core::DesktopAgentResultPayload> {
+    let work_left = runtime.coordinator.snapshot().has_work_left();
+    if work_left && matches!(view.status, "syncing" | "needs_review") {
+        return Err(DesktopError::InvalidState(
+            "Drive changed during this sync; request it again".to_string(),
+        ));
+    }
     require_completed_sync_status(view.status)?;
     agent_sync_result(runtime)
 }
@@ -533,8 +539,7 @@ async fn dispatch_sync(
     #[cfg(target_os = "windows")]
     {
         if recheck_reviews {
-            crate::application::windows::sync_runtime::recheck_reviews_impl(app, runtime, true)
-                .await
+            crate::application::windows::sync_runtime::recheck_reviews_impl(app, runtime).await
         } else {
             crate::application::windows::sync_runtime::sync_now_impl(app, runtime).await
         }

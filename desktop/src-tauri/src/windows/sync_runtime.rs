@@ -8,9 +8,7 @@
 mod authority;
 
 use super::*;
-use authority::{
-    finish_baseline, finish_stopped_root, root_access_was_removed, scoped_manifest_for_active_run,
-};
+use authority::{finish_baseline, finish_stopped_root, scoped_manifest_for_active_run};
 
 use crate::application::sync_terminal::{
     failure::{persist_terminal_failure, TerminalFailure},
@@ -19,7 +17,7 @@ use crate::application::sync_terminal::{
 };
 use crate::session_identity::SessionIdentity;
 use root_sync::refresh_authorized_roots;
-use shellx_drive_desktop_core::apply_sync_root_policy;
+use shellx_drive_desktop_core::{apply_sync_root_policy, remove_interrupted_transfers};
 
 /// A conservative state poller replaces a fragile filesystem watcher. It
 /// invokes exactly the same scoped-root paths as the manual commands.
@@ -72,15 +70,8 @@ pub(super) fn start_polling(app: &tauri::AppHandle, runtime: &Runtime) {
             if !runtime.sync_check_delay(interval).is_zero() || !manager.may_sync(&runtime) {
                 continue;
             }
-            match runtime.status() {
-                SyncStatus::NeedsSetup
-                | SyncStatus::NeedsReconnect
-                | SyncStatus::Syncing
-                | SyncStatus::Paused => continue,
-                SyncStatus::Synced
-                | SyncStatus::Offline
-                | SyncStatus::NeedsReview
-                | SyncStatus::Error => {}
+            if !runtime.may_start_scheduled_check() {
+                continue;
             }
             let result = sync_now_pass(&handle, &runtime, Some(generation)).await;
             if runtime.poll_generation.load(Ordering::Acquire) == generation {
@@ -119,7 +110,7 @@ pub(super) async fn recheck_reviews(
     let runtime = manager
         .resolve(connection_id.as_deref())
         .map_err(user_error)?;
-    recheck_reviews_impl(&app, &runtime, true).await
+    recheck_reviews_impl(&app, &runtime).await
 }
 
 pub(crate) async fn sync_now_impl(
@@ -136,9 +127,6 @@ async fn sync_now_pass(
     runtime: &Runtime,
     poll_generation: Option<u64>,
 ) -> Result<DesktopView, String> {
-    recheck_connection_folders(app, runtime)
-        .await
-        .map_err(user_error)?;
     runtime
         .require_candidate_recovery_complete()
         .map_err(user_error)?;
@@ -146,6 +134,9 @@ async fn sync_now_pass(
         .ensure_disconnect_cleanup_complete()
         .map_err(user_error)?;
     let manager = app.state::<ConnectionManager>();
+    if let Err(error) = manager.validate_connection_folders(runtime).await {
+        return settle_reconciliation_result(app, runtime, Err(error));
+    }
     let _permit = manager
         .acquire_sync_permit_for(runtime)
         .await
@@ -175,7 +166,6 @@ async fn sync_now_pass(
         .require_candidate_recovery_complete()
         .and_then(|()| runtime.ensure_disconnect_cleanup_complete())
         .map_err(user_error)?;
-    invalidate_pending_confirmation(runtime);
     // Refresh discovery before reserving a reconciliation run. This is the
     // authority revocation boundary for startup, manual, and periodic sync.
     if let Err(error) = refresh_authorized_roots(runtime).await {
@@ -196,9 +186,8 @@ async fn sync_now_pass(
 pub(crate) async fn recheck_reviews_impl(
     app: &tauri::AppHandle,
     runtime: &Runtime,
-    invalidate_confirmation: bool,
 ) -> Result<DesktopView, String> {
-    let result = recheck_reviews_pass(app, runtime, invalidate_confirmation).await;
+    let result = recheck_reviews_pass(app, runtime).await;
     runtime.mark_sync_check_finished();
     result
 }
@@ -206,11 +195,7 @@ pub(crate) async fn recheck_reviews_impl(
 async fn recheck_reviews_pass(
     app: &tauri::AppHandle,
     runtime: &Runtime,
-    invalidate_confirmation: bool,
 ) -> Result<DesktopView, String> {
-    recheck_connection_folders(app, runtime)
-        .await
-        .map_err(user_error)?;
     runtime
         .require_candidate_recovery_complete()
         .map_err(user_error)?;
@@ -218,6 +203,9 @@ async fn recheck_reviews_pass(
         .ensure_disconnect_cleanup_complete()
         .map_err(user_error)?;
     let manager = app.state::<ConnectionManager>();
+    if let Err(error) = manager.validate_connection_folders(runtime).await {
+        return settle_reconciliation_result(app, runtime, Err(error));
+    }
     let _permit = manager
         .acquire_sync_permit_for(runtime)
         .await
@@ -226,9 +214,6 @@ async fn recheck_reviews_pass(
         .require_candidate_recovery_complete()
         .and_then(|()| runtime.ensure_disconnect_cleanup_complete())
         .map_err(user_error)?;
-    if invalidate_confirmation {
-        invalidate_pending_confirmation(runtime);
-    }
     if let Err(error) = refresh_authorized_roots(runtime).await {
         if matches!(error, DesktopError::SyncAlreadyRunning) {
             return Err(user_error(error));
@@ -237,25 +222,6 @@ async fn recheck_reviews_pass(
     }
     let run = runtime.coordinator.begin_run().map_err(user_error)?;
     recheck_reviews_with_run(app, runtime, run).await
-}
-
-pub(super) async fn recheck_connection_folders(
-    app: &tauri::AppHandle,
-    runtime: &Runtime,
-) -> CoreResult<()> {
-    let manager = app.state::<ConnectionManager>();
-    let id = manager
-        .id_for_runtime(runtime)
-        .ok_or_else(|| DesktopError::InvalidState("unknown server connection".to_string()))?;
-    let _admission = manager.admission.lock().await;
-    let state = runtime.coordinator.snapshot();
-    if let Some(base) = state.sync_root_base.as_ref() {
-        manager.validate_existing_connection_folder(&id, base)?;
-    }
-    for pair in state.pairs() {
-        manager.validate_existing_connection_folder(&id, &pair.local_root)?;
-    }
-    Ok(())
 }
 
 pub(super) async fn recheck_reviews_with_run(
@@ -327,6 +293,7 @@ async fn reconcile_all_roots_with_captured_session(
 ) -> CoreResult<()> {
     let selected_pair_id = run.selected_pair_id()?;
     let mut terminal = SyncCycleTerminal::default();
+    run.save_progress_in(&runtime.store);
     let mut local_read_budget =
         ReadBudget::new_cycle(shellx_drive_desktop_core::sync_cycle_local_read_limit());
     run.ensure_not_cancelled()?;
@@ -338,7 +305,6 @@ async fn reconcile_all_roots_with_captured_session(
         {
             continue;
         }
-        let pair = run.state().pair.clone().ok_or(DesktopError::NeedsSetup)?;
         match reconcile_scoped_root(
             run,
             recheck_only,
@@ -363,21 +329,6 @@ async fn reconcile_all_roots_with_captured_session(
                     error,
                 )
                 .await;
-            }
-            Err(error) if root_access_was_removed(&error) => {
-                run.mark_active_root_removed(
-                    shellx_drive_desktop_core::SyncRootAccessRemovalReason::RevokedOrRemoved,
-                    Utc::now(),
-                )?;
-                finish_stopped_root(run, &pair);
-                run.append_active_activity(ActivityEntry {
-                    at: Utc::now(),
-                    direction: "Drive".to_string(),
-                    relative_path: PathBuf::new(),
-                    result:
-                        "Access was removed during this sync; local files were retained for review."
-                            .to_string(),
-                });
             }
             Err(error @ DesktopError::SyncCycleBudgetExceeded(_)) => {
                 terminal.record_budget_exhaustion(run, error);
@@ -409,6 +360,9 @@ async fn reconcile_scoped_root(
     let state = run.state().clone();
     let pair = state.pair.clone().ok_or(DesktopError::NeedsSetup)?;
     let _pair_root_guard = guard_configured_pair_roots(&state, &pair.local_root)?;
+    if !recheck_only {
+        remove_interrupted_transfers(&pair.local_root);
+    }
     let Some((client, token, metadata, remote)) =
         scoped_manifest_for_active_run(run, session, captured_bearer, cycle_budget).await?
     else {
@@ -424,7 +378,7 @@ async fn reconcile_scoped_root(
     let mut plan = apply_sync_root_policy(
         &metadata,
         apply_local_path_compatibility_reviews(
-            run.plan(&remote, &local.entries, Utc::now())?,
+            run.plan(&remote, &local, Utc::now())?,
             &local.issues,
         ),
         Utc::now(),
@@ -441,7 +395,10 @@ async fn reconcile_scoped_root(
         conflict_actions.as_deref().unwrap_or(&plan.actions),
     )?;
     if recheck_only {
-        return finish_recheck_plan(run, &pair, &state, &remote, plan, local_read_budget);
+        if run.record_recheck_plan(plan, Utc::now()) {
+            finish_baseline(run, &pair, &remote, &remote, local_read_budget)?;
+        }
+        return Ok(());
     }
     if !plan.reviews.is_empty() {
         // Viewer policy removes WriteRemoteConflictCopy before this call.
@@ -452,15 +409,17 @@ async fn reconcile_scoped_root(
             &pair,
             &remote,
             conflict_actions.as_deref().unwrap_or(&[]),
-            &mut plan.reviews,
+            &mut plan,
             local_read_budget,
         )
         .await?;
         run.ensure_not_cancelled()?;
-        run.record_reviews(plan.reviews);
+        if !plan.reviews.is_empty() {
+            run.record_reviews(plan.reviews);
+        }
         return Ok(());
     }
-    match execute_non_delete_actions(
+    let result = execute_non_delete_actions(
         run,
         &client,
         &token,
@@ -470,59 +429,27 @@ async fn reconcile_scoped_root(
         &plan,
         local_read_budget,
     )
-    .await?
-    {
+    .await;
+    let execution = match result {
+        Err(error) if run.record_refused_item(&error, &remote, Utc::now()) => {
+            NonDeleteExecution::Complete
+        }
+        result => result?,
+    };
+    match execution {
         NonDeleteExecution::Complete => {
             run.ensure_not_cancelled()?;
             let refreshed = client.sync_root_manifest(&token, &metadata.root).await?;
             run.ensure_not_cancelled()?;
             run.refresh_active_sync_root(refreshed.root, Utc::now())?;
-            let refreshed_remote = refreshed
+            let current = refreshed
                 .files
                 .into_iter()
                 .map(remote_entry)
                 .collect::<CoreResult<Vec<_>>>()?;
-            finish_baseline(run, &pair, &state, &refreshed_remote, local_read_budget)?;
+            finish_baseline(run, &pair, &remote, &current, local_read_budget)?;
         }
         NonDeleteExecution::NeedsReview(reviews) => run.record_reviews(reviews),
-    }
-    Ok(())
-}
-
-fn finish_recheck_plan(
-    run: &mut SyncRun,
-    pair: &SyncPair,
-    state: &DesktopState,
-    remote: &[RemoteEntry],
-    plan: ReconcilePlan,
-    local_read_budget: &mut ReadBudget,
-) -> CoreResult<()> {
-    let path_compatibility_only = state.reviews.iter().all(is_path_compatibility_review);
-    if !plan.reviews.is_empty() {
-        run.append_active_activity(ActivityEntry {
-            at: Utc::now(),
-            direction: "Review".to_string(),
-            relative_path: PathBuf::new(),
-            result: "Rechecked current Drive and local state; a decision is still needed."
-                .to_string(),
-        });
-        run.record_reviews(plan.reviews);
-    } else if plan.requires_transfer() {
-        if path_compatibility_only {
-            run.append_active_activity(ActivityEntry {
-                at: Utc::now(), direction: "Review".to_string(), relative_path: PathBuf::new(),
-                result: "Drive paths are compatible again. Recheck changed no files; Sync now is ready to apply the planned work.".to_string(),
-            });
-            run.record_recheck_compatible();
-        } else {
-            run.append_active_activity(ActivityEntry {
-                at: Utc::now(), direction: "Review".to_string(), relative_path: PathBuf::new(),
-                result: "Recheck found additional changes; the recorded review remains pending without moving data.".to_string(),
-            });
-            run.record_recheck_pending();
-        }
-    } else {
-        finish_baseline(run, pair, state, remote, local_read_budget)?;
     }
     Ok(())
 }

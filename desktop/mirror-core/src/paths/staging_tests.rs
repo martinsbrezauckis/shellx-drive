@@ -122,3 +122,37 @@ fn sibling_pairs_have_independent_owned_staging_roots() {
         second_area.validate_root().unwrap();
     }
 }
+
+#[test]
+fn a_killed_transfer_is_removed_before_the_next_pass_and_kept_bytes_stay() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("Drive");
+    fs::create_dir(&root).unwrap();
+    remove_interrupted_transfers(&root);
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+
+    let mut left = Vec::new();
+    for (kind, staging) in [
+        ("download", download_staging_root(&root).unwrap()),
+        ("upload", upload_staging_root(&root).unwrap()),
+    ] {
+        let area = initialize_owned_staging_root(&root, &staging, kind).unwrap();
+        let killed = area.create_batch(1).unwrap();
+        fs::write(killed.join("payload"), b"half a file").unwrap();
+        let kept = area.create_batch(2).unwrap();
+        fs::write(kept.join("local-recovery"), b"mine").unwrap();
+        area.retain_batch(&kept).unwrap();
+        // Killed after the exchange and before anybody judged it: the payload is
+        // the file of the person now, and nothing says so but the recovery copy.
+        let exchanged = area.create_batch(3).unwrap();
+        fs::write(exchanged.join("local-recovery"), b"before").unwrap();
+        fs::write(exchanged.join("payload"), b"mine").unwrap();
+        left.push((killed, kept, exchanged));
+    }
+    remove_interrupted_transfers(&root);
+    for (killed, kept, exchanged) in left {
+        assert!(!killed.exists());
+        assert_eq!(fs::read(kept.join("local-recovery")).unwrap(), b"mine");
+        assert_eq!(fs::read(exchanged.join("payload")).unwrap(), b"mine");
+    }
+}

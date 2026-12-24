@@ -660,68 +660,6 @@ impl Storage {
             .optional()?)
     }
 
-    pub fn rotate_agent_principal_token(
-        &self,
-        principal_id: &str,
-        token_digest: &str,
-        expires_at: &str,
-        actor: &Actor,
-        source_credential: &DriveCredential,
-    ) -> ApiResult<(AgentPrincipal, Receipt)> {
-        let creator_authority_kind = agent_creator_authority_kind(actor, source_credential);
-        let token_id = Uuid::now_v7().to_string();
-        let now = Utc::now().to_rfc3339();
-        let receipt = new_receipt("agent_principal.rotate", &actor.email, Some(principal_id));
-        {
-            let mut conn = self.conn.lock().unwrap();
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            ensure_source_credential_active(&tx, actor, source_credential)?;
-            let disabled_at = tx
-                .query_row(
-                    "SELECT disabled_at FROM agent_principals
-                     WHERE id = ?1 AND created_by = ?2 AND creator_authority_kind = ?3
-                       AND EXISTS (SELECT 1 FROM agent_tokens t
-                                   WHERE t.principal_id = agent_principals.id
-                                     AND t.delegation_kind = 'folder')",
-                    params![principal_id, &actor.email, creator_authority_kind],
-                    |row| row.get::<_, Option<String>>(0),
-                )
-                .optional()?
-                .ok_or(ApiError::Forbidden)?;
-            if disabled_at.is_some() {
-                return Err(ApiError::Validation(
-                    "disabled AI agents cannot rotate keys".to_string(),
-                ));
-            }
-            tx.execute(
-                "UPDATE agent_tokens SET revoked_at = ?2
-                 WHERE principal_id = ?1 AND delegation_kind = 'folder' AND revoked_at IS NULL",
-                params![principal_id, now],
-            )?;
-            tx.execute(
-                "INSERT INTO agent_tokens (
-                    id, principal_id, token_hash, expires_at, last_used_at,
-                    revoked_at, created_at
-                ) VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5)",
-                params![token_id, principal_id, token_digest, expires_at, now],
-            )?;
-            insert_receipt_rows(&tx, &receipt)?;
-            tx.commit()?;
-        }
-        let principal = {
-            let conn = self.conn.lock().unwrap();
-            query_agent_principal_page_locked(
-                &conn,
-                principal_id,
-                &actor.email,
-                creator_authority_kind,
-                DEFAULT_AGENT_PRINCIPAL_PAGE_LIMIT,
-            )?
-            .ok_or(ApiError::NotFound)?
-        };
-        Ok((principal, receipt))
-    }
-
     pub fn revoke_agent_access(
         &self,
         grant_id: &str,

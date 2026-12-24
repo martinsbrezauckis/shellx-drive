@@ -77,7 +77,7 @@ async fn public_share_view(
         Ok((record, target)) => Ok(render_share_page(
             &share_id,
             &target,
-            record.password_required,
+            record.share.password_required,
         )),
         // A browser capability URL must not reveal whether the identifier was
         // unknown, revoked, expired, or has exhausted its visit budget. API

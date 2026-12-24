@@ -285,19 +285,24 @@ fn validate_handle(file: &fs::File, expected_flags: u8) -> Result<()> {
     // Windows maps GENERIC_ALL to FILE_ALL_ACCESS while applying some file
     // descriptors, so compare the single ACE structurally rather than by raw
     // bytes. Any second, inherited, foreign, or differently scoped ACE fails.
-    let acl = unsafe { &*(dacl as *const windows_sys::Win32::Security::ACL) };
+    let acl = unsafe { dacl.cast::<windows_sys::Win32::Security::ACL>().as_ref() };
     let mut ace = null_mut();
-    let got_ace = acl.AceCount == 1 && unsafe { GetAce(dacl.cast(), 0, &mut ace) } != 0;
-    let valid_ace = if got_ace && !ace.is_null() {
-        let allowed = unsafe { &*(ace as *const ACCESS_ALLOWED_ACE) };
-        let sid = (&allowed.SidStart as *const u32).cast_mut().cast();
+    let got_ace = acl.is_some_and(|acl| acl.AceCount == 1)
+        && unsafe { GetAce(dacl.cast(), 0, &mut ace) } != 0;
+    let allowed = if got_ace {
+        unsafe { ace.cast::<ACCESS_ALLOWED_ACE>().as_ref() }
+    } else {
+        None
+    };
+    let valid_ace = allowed.is_some_and(|allowed| {
+        // Derive the variable-length SID from the ACE pointer, not from the
+        // four-byte SidStart field.
+        let sid = ace.wrapping_byte_add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart));
         allowed.Header.AceType == ACCESS_ALLOWED_ACE_TYPE as u8
             && allowed.Header.AceFlags == expected_flags
             && (allowed.Mask == GENERIC_ALL || allowed.Mask == FILE_ALL_ACCESS)
             && unsafe { EqualSid(sid, current.sid) } != 0
-    } else {
-        false
-    };
+    });
     if !valid_ace {
         return Err(DesktopError::UnsafePath(
             "private staging object has a foreign or permissive DACL".to_string(),

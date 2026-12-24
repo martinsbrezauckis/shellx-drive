@@ -1,4 +1,4 @@
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, TransactionBehavior};
 use serde::Serialize;
 
 use super::{authorization, Storage};
@@ -317,18 +317,6 @@ impl Storage {
         let mut statement = conn.prepare(&format!("{union} ORDER BY hash ASC LIMIT ?1"))?;
         let rows = statement.query_map(params![limit], |row| row.get(0))?;
         Ok((total, rows.collect::<rusqlite::Result<Vec<_>>>()?))
-    }
-
-    pub fn debug_last_import_receipt_at(&self) -> ApiResult<Option<String>> {
-        let conn = self.conn.lock().unwrap();
-        Ok(conn
-            .query_row(
-                "SELECT created_at FROM import_runs
-                 ORDER BY created_at DESC LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?)
     }
 }
 

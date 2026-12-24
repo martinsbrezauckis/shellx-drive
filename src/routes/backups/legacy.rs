@@ -15,14 +15,16 @@ use crate::model::BackupBlob;
 use crate::{
     backup_v2,
     error::{ApiError, ApiResult},
+    fs_private,
     model::{BackupBundle, BackupMetadata, BackupTable},
     server::AppState,
+    storage::Storage,
 };
 
-#[cfg(test)]
-use crate::fs_private;
-
-use super::catalog::{backup_dir, validate_backup_id, CatalogMetadataBudget};
+use super::{
+    catalog::{backup_dir, validate_backup_id, CatalogMetadataBudget},
+    worker::{remove_restore_stage, restore_stage},
+};
 
 pub(super) const BACKUP_FORMAT: &str = "shellx-drive-backup-v1";
 /// `BackupBundle` serializes its small metadata object before tables and blobs.
@@ -520,7 +522,38 @@ fn read_file_bounded(path: &Path, max_bytes: u64, label: &str) -> ApiResult<Vec<
 }
 
 pub(super) fn backup_validation_issues(state: &AppState, bundle: &BackupBundle) -> Vec<String> {
-    validate_backup_bundle_once(state, bundle).issues
+    let LegacyValidation {
+        mut issues,
+        decoded_blobs,
+    } = validate_backup_bundle_once(state, bundle);
+    if issues.is_empty() {
+        if let Err(error) = rehearse_restore(&state.data_dir(), bundle, &decoded_blobs) {
+            push_legacy_issue(&mut issues, error.to_string());
+        }
+    }
+    issues
+}
+
+fn rehearse_restore(
+    data_dir: &Path,
+    bundle: &BackupBundle,
+    blobs: &[(String, Vec<u8>)],
+) -> ApiResult<()> {
+    let stage = restore_stage(data_dir, &uuid::Uuid::now_v7().to_string());
+    fs_private::create_dir_all_private(&stage)?;
+    let result =
+        Storage::rehearse_legacy_restore(&stage, &bundle.tables, &verified_blob_sizes(blobs));
+    remove_restore_stage(&stage);
+    result
+}
+
+fn verified_blob_sizes(blobs: &[(String, Vec<u8>)]) -> Vec<(String, u64)> {
+    let mut sizes = blobs
+        .iter()
+        .map(|(hash, bytes)| (hash.clone(), bytes.len() as u64))
+        .collect::<Vec<_>>();
+    sizes.sort_by(|left, right| left.0.cmp(&right.0));
+    sizes
 }
 
 struct LegacyValidation {
@@ -680,11 +713,7 @@ pub(super) fn prepare_legacy_restore(
 ) -> ApiResult<LegacyRestorePreparation> {
     let bundle = read_backup_bundle(data_dir, backup_id)?;
     let blobs = validated_backup_blobs(state, &bundle)?;
-    let mut verified_blobs = blobs
-        .iter()
-        .map(|(hash, bytes)| (hash.clone(), bytes.len() as u64))
-        .collect::<Vec<_>>();
-    verified_blobs.sort_by(|left, right| left.0.cmp(&right.0));
+    let verified_blobs = verified_blob_sizes(&blobs);
     let table_bytes = serde_json::to_vec(&bundle.tables)
         .map_err(|error| {
             ApiError::Validation(format!("failed to size legacy restore tables: {error}"))

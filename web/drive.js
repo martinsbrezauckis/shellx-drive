@@ -1542,7 +1542,6 @@ function setAdminSection(section) {
       target.textContent = error.message;
     });
   }
-  if (nextSection === "sharing") everyoneGrantPolicyController.load().catch((error) => { document.getElementById("admin-everyone-grant-policy-output").textContent = error.message; });
   if (nextSection === "maintenance" && !state.maintenanceStatus) {
     loadReadinessStatus().catch((error) => {
       els.maintenanceOutput.textContent = error.message;
@@ -1592,20 +1591,6 @@ function setAdminSection(section) {
       els.adminEmailSummary.textContent = error.message;
     });
   }
-}
-
-function fileMatchesFilter(file) {
-  if (state.activeFileFilter === "all") return true;
-  if (state.activeFileFilter === "folders") return file.kind === "folder";
-  const ext = fileExtension(file);
-  if (state.activeFileFilter === "docs") {
-    return file.kind === "file" && ["doc", "docx", "odt", "ppt", "pptx", "odp", "md", "rtf", "txt"].includes(ext);
-  }
-  if (state.activeFileFilter === "sheets") {
-    return file.kind === "file" && ["csv", "xls", "xlsx", "ods"].includes(ext);
-  }
-  if (state.activeFileFilter === "pdfs") return file.kind === "file" && ext === "pdf";
-  return true;
 }
 
 function filterFilesForContent(files) {
@@ -1870,34 +1855,10 @@ function renderFileIcon(file) {
   return `<span class="file-icon ${escapeHtml(info.hueClass)}${info.isFolder ? " folder" : ""}" aria-hidden="true"><svg class="icon"><use href="#${escapeHtml(info.icon)}"/></svg></span>`;
 }
 
-function renderStatusChip(file) {
-  if (file.trashed) return `<span class="status-chip danger">Trash</span>`;
-  if (file.starred) return `<span class="status-chip warning">Starred</span>`;
-  return `<span class="status-chip active">Ready</span>`;
-}
-
-function fileStateText(file) {
-  if (file.trashed) return "Trash";
-  if (file.starred) return "Starred";
-  return "Ready";
-}
-
-function fileSyncText(file) {
-  if (file.kind === "folder") return "Sync ready";
-  if (isOfflineMarked(file)) return "Marked for mobile download";
-  return "Sync ready";
-}
-
 function isOfflineMarked(file) {
   return Boolean(
     state.mobileManifest?.files?.some((entry) => entry.id === file.id && entry.offline_marked),
   );
-}
-
-function renderSyncChip(file) {
-  if (file.kind === "folder") return `<span class="sync-chip ready">Sync ready</span>`;
-  if (isOfflineMarked(file)) return `<span class="sync-chip ready">Marked for mobile download</span>`;
-  return `<span class="sync-chip ready">Sync ready</span>`;
 }
 
 function renderStorageSummary() {
@@ -1909,7 +1870,8 @@ function renderStorageSummary() {
   els.storageSummaryMode.textContent = workspace
     ? "Drive storage"
     : "Connect to begin";
-  els.storageSummaryUsed.textContent = `${total} items · ${folders} folders`;
+  // The all-workspaces view does not load the workspace's file list.
+  els.storageSummaryUsed.textContent = isAccountBrowseView() ? "" : `${total} items · ${folders} folders`;
   renderStorageUsage();
   renderWorkspaceLifecycleControls();
 }
@@ -5492,21 +5454,6 @@ function deriveUiState() {
   return "workspace_files_no_selection";
 }
 
-function actionStateForSelection() {
-  const file = state.selectedFile;
-  const info = file ? fileTypeInfo(file) : null;
-  return {
-    hasFile: Boolean(file),
-    isFolder: file?.kind === "folder",
-    isFile: Boolean(file) && file.kind !== "folder",
-    trashed: Boolean(file?.trashed),
-    starred: Boolean(file?.starred),
-    canWrite: canWriteSelectedFile(),
-    previewable: Boolean(info?.previewable),
-    editable: Boolean(info?.editable),
-  };
-}
-
 function applyViewChrome() {
   document.body.dataset.driveView = state.activeView || "my-drive";
 }
@@ -5813,6 +5760,9 @@ function openWorkspaceSettings() {
   if (els.workspaceSettingsDrawer) els.workspaceSettingsDrawer.hidden = false;
   if (!settingsController?.applyWorkspaceScope()) return;
   loadWorkspacePolicyAndUsage().catch((error) => showToast(error.message));
+  // The everyone policy belongs to server administrators, not workspace managers.
+  everyoneGrantPolicyController.setAvailable(hasAdminTools());
+  if (hasAdminTools()) everyoneGrantPolicyController.load().catch((error) => showToast(error.message));
   settingsController?.loadWorkspaceStatistics().catch((error) => showToast(error.message));
   loadManagedShares({ workspaceWide: true }).catch((error) => {
     renderAdminLiveList(els.shareManagementList, [["Shared links", error.message]]);

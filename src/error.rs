@@ -51,7 +51,7 @@ impl From<rusqlite::Error> for ApiError {
         let bounded_resource = match &error {
             rusqlite::Error::SqliteFailure(_, Some(message)) => match message.as_str() {
                 "file revision limit exceeded" => {
-                    Some("file revision history reached its bounded limit")
+                    Some("this file has 512 versions and every old one is pinned; unpin or delete an old version, then save again")
                 }
                 "pinned file revision limit exceeded" => {
                     Some("pinned file revision history reached its bounded limit")
@@ -82,6 +82,13 @@ impl From<rusqlite::Error> for ApiError {
 }
 
 impl ApiError {
+    /// The one answer when a workspace quota is reached. It has no numbers:
+    /// many people and agents may add files to a workspace whose quota and usage
+    /// they may not see. Readers get both from `/workspaces/{id}/usage`.
+    pub(crate) fn workspace_full() -> Self {
+        Self::Validation("not enough space left in this workspace".to_string())
+    }
+
     pub fn status_code(&self) -> StatusCode {
         match self {
             Self::Unauthenticated => StatusCode::UNAUTHORIZED,

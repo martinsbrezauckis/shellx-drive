@@ -18,6 +18,7 @@ use crate::{
 };
 
 mod archive_binding;
+mod maintenance;
 mod retention;
 
 fn test_state(data_dir: PathBuf) -> AppState {

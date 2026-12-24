@@ -15,7 +15,7 @@ mod native;
 
 pub(crate) use confirmation::{
     ensure_review_confirmation_pair, prepare_review_confirmation,
-    prepare_review_confirmation_for_pair,
+    prepare_review_confirmation_for_pair, take_review_confirmation,
 };
 use native::{execute_after_native_choice, native_review_prompt, show_native_review_dialog};
 

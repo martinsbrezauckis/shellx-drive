@@ -230,6 +230,27 @@ impl DesktopState {
         self.active_remote_session = Some(record);
     }
 
+    /// Drive answered 401 to this bearer, so its session has ended. Removing
+    /// the connection later has no sign-out left to do for it.
+    pub fn forget_rejected_session(&mut self, server_url: &str, email: &str, bearer: &str) {
+        if let Some(ended) = RemoteSessionRecord::from_local_bearer(server_url, email, bearer) {
+            self.remove_remote_session_record(&ended);
+        }
+    }
+
+    /// The person removes a connection that Drive could not sign out. Its
+    /// sessions may stay active there until they expire or are revoked. False,
+    /// with nothing changed, while remote agent control is still on.
+    pub fn abandon_remote_sessions(&mut self) -> bool {
+        if self.desktop_agent_control.enabled {
+            return false;
+        }
+        self.active_remote_session = None;
+        self.pending_candidate_session = None;
+        self.pending_remote_revocations.clear();
+        true
+    }
+
     pub fn prune_remote_sessions(&mut self, now: DateTime<Utc>) {
         if self
             .active_remote_session

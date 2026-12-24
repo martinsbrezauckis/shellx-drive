@@ -13,7 +13,7 @@ const STATUS_COPY = Object.freeze({
   needs_setup: { label: "Needs setup", action: "Set up Drive", detail: "Connect one Drive account to one local Drive folder." },
   needs_reconnect: { label: "Needs reconnect", action: "Sign in again", detail: "Your pair and local files are retained. Sign in to resume it without choosing folders again." },
   synced: { label: "Synced", action: "Open folder", detail: "Last sync completed successfully." },
-  syncing: { label: "Syncing", action: "Show activity", detail: "A serialized pass is reconciling configured Drive locations. Exact file progress is not estimated." },
+  syncing: { label: "Syncing", action: "Show activity", detail: "Drive is still working on your configured locations. Exact file progress is not estimated." },
   paused: { label: "Paused", action: "Resume", detail: "Changes are retained until you resume." },
   offline: { label: "Offline", action: "Retry now", detail: "Local changes are safe and will be retried." },
   needs_review: { label: "Needs review", action: "Review", detail: "Drive needs your decision before any deletion, overwrite, or incompatible path." },
@@ -31,8 +31,10 @@ export function trayTooltip(view) {
   return `ShellX Drive — ${copy.label}`;
 }
 
-export function mayRunSync(status) {
-  return status !== "needs_setup" && status !== "needs_reconnect" && status !== "syncing" && status !== "paused" && status !== "needs_review";
+// Between two passes the status stays "syncing" while work is left, and then
+// Sync now starts the next pass at once.
+export function mayRunSync(status, running = status === "syncing") {
+  return !running && !["needs_setup", "needs_reconnect", "paused", "needs_review"].includes(status);
 }
 
 // A pending deletion review may be safely replanned after reconnecting, but
@@ -66,6 +68,14 @@ export function deletionReviewChoices(item) {
   return kind === "access_removed"
     ? choices.filter((action) => action === "remove_local_copy")
     : choices;
+}
+
+/** What to do in the folder for a review that has no button. */
+export function reviewGuidance(item) {
+  const path = String(item.relativePath ?? item.relative_path ?? "");
+  return item.kind === "content_conflict" && path.includes(" (Drive conflict ")
+    ? "This is the version from Drive; the file with the original name is yours. To keep both, rename yours, give this one the original name, and choose Recheck review. To keep only the Drive version, move yours out of the Drive folder instead of renaming it."
+    : "Use Open folder to inspect or safely rename the item, then choose Recheck review. Drive will not guess a destructive resolution.";
 }
 
 export function reviewActionLabel(action) {

@@ -291,19 +291,21 @@ fn verify_private_dacl(handle: HANDLE, current_sid: PSID) -> io::Result<()> {
     let mut current_seen = false;
     for index in 0..acl_info.AceCount {
         let mut raw_ace: *mut c_void = ptr::null_mut();
-        if unsafe { GetAce(dacl, index, &mut raw_ace) } == 0 || raw_ace.is_null() {
+        if unsafe { GetAce(dacl, index, &mut raw_ace) } == 0 {
             return Err(last_error("failed to inspect a private Windows DACL entry"));
         }
-        let ace = raw_ace.cast::<ACCESS_ALLOWED_ACE>();
-        if unsafe { (*ace).Header.AceType } != ACCESS_ALLOWED_ACE_TYPE as u8
-            || unsafe { (*ace).Mask } & FILE_ALL_ACCESS != FILE_ALL_ACCESS
+        let Some(ace) = (unsafe { raw_ace.cast::<ACCESS_ALLOWED_ACE>().as_ref() }) else {
+            return Err(last_error("failed to inspect a private Windows DACL entry"));
+        };
+        if ace.Header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8
+            || ace.Mask & FILE_ALL_ACCESS != FILE_ALL_ACCESS
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "private Windows DACL contains an unexpected access entry",
             ));
         }
-        let sid = unsafe { ptr::addr_of_mut!((*ace).SidStart).cast::<c_void>() };
+        let sid = raw_ace.wrapping_byte_add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart));
         let is_current = unsafe { EqualSid(sid, current_sid) != 0 };
         let allowed = is_current
             || unsafe { IsWellKnownSid(sid, WinLocalSystemSid) != 0 }

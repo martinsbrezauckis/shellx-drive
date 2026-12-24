@@ -117,14 +117,15 @@ pub use local_scan::{
     LocalTreeUsage,
 };
 pub use mirror::{
-    apply_local_path_compatibility_reviews, capture_folder_remote_witness,
-    download_precondition_matches, download_publication_disposition, folder_remote_witness_matches,
-    folder_subtree_matches_precondition, hex_digest, is_path_compatibility_review,
-    plan_reconciliation, reviewed_local_subtree_matches_baseline,
-    reviewed_remote_subtree_matches_baseline, scan_local_tree, upload_precondition_matches,
-    DownloadPrecondition, DownloadPublicationDisposition, FolderMoveEntry, FolderMovePrecondition,
-    FolderRemoteWitness, FolderRemoteWitnessEntry, FolderRemoteWitnessNode, LocalEntry,
-    LocalPathIssue, LocalTreeInspection, ReconcilePlan, RemoteEntry, RemoteEntryKind, SyncAction,
+    apply_local_path_compatibility_reviews, capture_folder_remote_witness, download_is_current,
+    download_precondition_matches, download_publication_disposition,
+    ensure_reviewed_item_is_restorable, folder_remote_witness_matches,
+    folder_subtree_matches_precondition, hex_digest, plan_reconciliation,
+    reviewed_local_subtree_matches_baseline, reviewed_remote_subtree_matches_baseline,
+    scan_local_tree, upload_precondition_matches, DownloadPrecondition,
+    DownloadPublicationDisposition, FolderMoveEntry, FolderMovePrecondition, FolderRemoteWitness,
+    FolderRemoteWitnessEntry, FolderRemoteWitnessNode, LocalEntry, LocalPathIssue,
+    LocalTreeInspection, ReconcilePlan, RemoteEntry, RemoteEntryKind, SyncAction,
     SIMPLE_EXISTING_REPLACEMENT_LIMIT,
 };
 pub use model::{
@@ -133,16 +134,19 @@ pub use model::{
     PairMarker, ReviewAction, ReviewDecision, ReviewItem, ReviewKind, SyncPair, SyncPairState,
     SyncStatus, WindowsDirectoryIdentity, CANDIDATE_RECOVERY_PAUSED_ERROR, STATUS_STATES,
 };
-pub use pair_profiles::{sync_pair_id, MAX_SYNC_PAIRS};
+pub use pair_profiles::{
+    is_missing_local_folder, missing_local_folder, sync_pair_id, MAX_SYNC_PAIRS,
+};
 #[cfg(target_os = "windows")]
 pub use paths::windows_absolute_path_wide;
 pub use paths::{
     capture_local_operation_boundary, download_staging_root, ensure_empty_local_root,
     ensure_local_operation_boundary, ensure_single_linked_regular_file, ensure_tree_has_no_links,
-    initialize_owned_staging_root, inspect_remote_paths, map_remote_paths, restore_staging_root,
-    upload_staging_root, validate_local_relative, validate_windows_compatible_relative,
-    verify_local_operation_boundary, windows_paths_equal_ignore_case, LocalOperationBoundary,
-    OwnedStagingRoot, PathIssue, RemotePathIssue, RemotePathMapping,
+    initialize_owned_staging_root, inspect_remote_paths, map_remote_paths,
+    remove_interrupted_transfers, restore_staging_root, upload_staging_root,
+    validate_local_relative, validate_windows_compatible_relative, verify_local_operation_boundary,
+    windows_paths_equal_ignore_case, LocalOperationBoundary, OwnedStagingRoot, PathIssue,
+    RemotePathIssue, RemotePathMapping,
 };
 pub use paths::{ensure_private_staging_directory, validate_private_staging_file};
 pub use pending_retirement::{
@@ -150,8 +154,7 @@ pub use pending_retirement::{
     pending_record_requires_retirement, select_pending_retirement_authorizer,
 };
 pub use response_binding::{
-    created_remote_response_matches, remote_move_response_matches,
-    restored_remote_response_matches, trashed_remote_response_matches,
+    created_remote_response_matches, remote_move_response_matches, trashed_remote_response_matches,
     updated_remote_response_matches,
 };
 pub use session_revocations::{

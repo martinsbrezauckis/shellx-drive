@@ -81,23 +81,18 @@ pub(super) fn local_entries_with_directory_identities(
     Ok(local.entries)
 }
 
-/// Final hashing consumes the same cycle budget as planning and retries.
-pub(super) fn final_local_entries(
+/// Final hashing consumes the same cycle budget as planning. A name that cannot
+/// sync stays in the result as an issue; the next plan asks about it.
+pub(super) fn final_local_tree(
     run: &SyncRun,
     local_reads: &mut ReadBudget,
     guard: &UnixRootGuard,
     pair: &SyncPair,
-) -> CoreResult<Vec<LocalEntry>> {
-    ensure_tree_has_no_links(&pair.local_root)?;
+) -> CoreResult<shellx_drive_desktop_core::LocalTreeInspection> {
     let mut local =
         inspect_local_tree_with_budget_and_cancellation(&pair.local_root, local_reads, || {
             run.ensure_not_cancelled()
         })?;
-    if !local.issues.is_empty() {
-        return Err(DesktopError::UnsafePath(
-            "local Drive tree contains an unsupported path during final reconciliation".to_string(),
-        ));
-    }
     guard.observe_directory_identities(&mut local, || run.ensure_not_cancelled())?;
-    Ok(local.entries)
+    Ok(local)
 }

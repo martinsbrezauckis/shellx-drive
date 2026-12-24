@@ -2,13 +2,10 @@
 
 use super::*;
 
-pub(super) fn replacement_review(path: &Path, retained_batch: Option<&Path>) -> ReviewItem {
-    let summary = retained_batch.map_or_else(
-        || "Drive or local state changed before publication. The local destination was left untouched; the downloaded body was discarded and sync can retry after recheck.".to_string(),
-        |batch| format!(
-            "Drive downloaded and verified a newer body, but publication needs review. Inspect the local destination and the retained private recovery batch at {}.",
-            batch.display()
-        ),
+pub(super) fn replacement_review(path: &Path, retained_batch: &Path) -> ReviewItem {
+    let summary = format!(
+        "Drive downloaded and verified a newer body, but publication needs review. Inspect the local destination and the retained private recovery batch at {}.",
+        retained_batch.display()
     );
     ReviewItem {
         id: format!("linux-inbound-replacement:{}", path.display()),
@@ -80,12 +77,11 @@ pub(super) fn remote_parent(
         .filter(|parent| !parent.as_os_str().is_empty())
     {
         None => Ok(pair.remote_root_id.clone()),
-        Some(parent) => folders.get(parent).cloned().map(Some).ok_or_else(|| {
-            DesktopError::InvalidState(format!(
-                "Drive parent folder is unavailable for {}",
-                path.display()
-            ))
-        }),
+        // The plan had this folder, so it was moved or trashed since.
+        Some(parent) => match folders.get(parent) {
+            Some(id) => Ok(Some(id.clone())),
+            None => Err(DesktopError::ChangedDuringSync),
+        },
     }
 }
 

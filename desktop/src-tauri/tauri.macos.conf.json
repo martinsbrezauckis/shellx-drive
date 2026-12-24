@@ -5,7 +5,8 @@
     "createUpdaterArtifacts": true,
     "icon": ["icons/icon.icns"],
     "resources": [
-      "../../docs/public/MACOS_DESKTOP.md"
+      "../../docs/public/MACOS_DESKTOP.md",
+      "../../THIRD-PARTY-NOTICES.txt"
     ],
     "macOS": {
       "bundleName": "ShellX Drive Desktop",

@@ -28,6 +28,9 @@ The selected root shown as **Current status details** is only the root whose
 summary is visible in the main panel; all configured roots continue syncing.
 Viewer roots download only. If access is revoked, Drive stops remote access and
 retains local bytes for review.
+Files and folders whose name begins with a dot, such as `.DS_Store`, and Office
+owner files whose name begins with `~$` are not synced: Drive leaves them where
+they are.
 
 ## Manage connections
 
@@ -43,7 +46,8 @@ sync check interval. **Update sign-in** renews the same account's session and
 retains its folder and settings. To replace the local folder, use **Browse…**
 in the editor, select a new separate empty folder, confirm the fresh sync, and
 choose **Save server**. Resolve pending reviews first. The old files stay in
-place while Drive starts syncing in the new folder.
+place while Drive starts syncing in the new folder. If the old folder is missing,
+you can replace it with reviews still open; they end with that change.
 
 Upgrading an existing setup retains its sign-in, local paths, history, pause
 state, launch preference, and remote-agent enrollment.
@@ -58,11 +62,25 @@ their value. Checks wait for the chosen delay after a pass finishes. Offline
 retries wait at least one minute. Use **Sync now** for an immediate request, or
 **Pause sync** and **Resume sync** for the selected connection.
 
-The third tab, **History**, combines connection activity with connection/account
-and time-frame filters, search, and paging. **App settings** also shows the exact
+The third tab, **History**, combines connection activity. Choose a connection
+listed with its friendly name and account, then filter by time frame or search
+and use the page controls. **App settings** also shows the exact
 available desktop update, release notes, signature trust guidance, and progress.
 Select **Download and install** to authorize that displayed update. The app
 verifies the signed package before handing it to the installer and restarting.
+
+## Settle a conflict
+
+When a file changes both on this computer and in Drive, your folder keeps both
+versions: `report.txt` is yours, and `report (Drive conflict <date>).txt` is the
+one from Drive. To keep both, rename yours, give the Drive version the original
+name `report.txt`, and choose **Recheck review**. To keep only the Drive version,
+move yours out of the Drive folder instead of renaming it. To keep only yours,
+first keep only the Drive version, choose **Sync now**, and copy your file over
+`report.txt` once the status is **Synced**. If you only rename, move or delete
+yours, the version from Drive comes back as `report.txt` with the next sync, and
+the conflict copy stays as one more file. Deleting only the conflict copy does
+not settle the conflict.
 
 ## Remove a server and recover safely
 
@@ -76,6 +94,16 @@ its session, and removes its saved credential and connection metadata. Local
 files stay in place, and other connections and app preferences remain
 available. Keep the server reachable during retirement and use the displayed
 retry action if completion needs attention.
+
+## Remove the app
+
+1. Choose **Remove server** for each connection.
+2. In **App settings**, turn off **Launch at login**. Otherwise macOS keeps an
+   entry that points to the missing app.
+3. Quit ShellX Drive from its menu and move it to the Trash.
+
+Your synced files stay in their folders. The app's preferences stay in your
+Library folder and are used again if you install the app later.
 
 See [Support and compatibility](https://github.com/martinsbrezauckis/shellx-drive/blob/main/docs/public/SUPPORT_AND_COMPATIBILITY.md) for runtime
 requirements and safe issue reporting.

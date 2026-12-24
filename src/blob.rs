@@ -218,16 +218,6 @@ pub fn put_blob_with_outcome(root: &Path, content: &[u8]) -> io::Result<BlobFile
     })
 }
 
-/// Copy an already-written file into the content-addressed store without
-/// loading it into memory. The source remains intact so callers can retry a
-/// later database failure; remove it only after metadata commits successfully.
-/// Reference-publishing callers must retain a shared [`BlobLifecycleLock`]
-/// from this call through their database commit.
-pub fn put_blob_file(root: &Path, source: &Path) -> io::Result<(String, u64)> {
-    let publication = put_blob_file_with_outcome(root, source)?;
-    Ok((publication.hash, publication.size))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobFilePublication {
     pub hash: String,

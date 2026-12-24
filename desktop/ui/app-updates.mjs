@@ -39,7 +39,7 @@ export function renderDesktopUpdateRecoveryNotice(targetVersion, currentVersion,
 export function renderDesktopUpdate(state, currentVersion, escape) {
   const version = escape(currentVersion || "version unavailable");
   const signedCopy = "Updates are accepted only when their signature matches this installed app.";
-  let body = `<p class="when">${signedCopy}</p>`;
+  let body = `<p class="when">${signedCopy}</p><p class="when">Third-party licences: THIRD-PARTY-NOTICES.txt, installed with the app.</p>`;
   if (state.status === "checking") {
     body += `<p class="when" role="status">Checking the official release…</p>`;
   } else if (state.status === "current") {

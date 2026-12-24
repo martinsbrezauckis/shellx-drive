@@ -5,8 +5,14 @@ use std::fs;
 use super::*;
 use crate::{DesktopState, DirectoryIdentity, MirrorCoordinator, SyncPair, SyncStatus};
 
+#[path = "mirror_tests/convergence.rs"]
+mod convergence;
+
 #[path = "mirror_tests/upload_plan_witness.rs"]
 mod upload_plan_witness;
+
+#[path = "mirror_tests/unsynced_names.rs"]
+mod unsynced_names;
 
 const WHEN: &str = "2026-08-12T17:30:45Z";
 
@@ -38,6 +44,13 @@ fn local_at(path: &str, hash: &str, size_bytes: u64) -> LocalEntry {
         size_bytes,
         is_directory: false,
         directory_identity: None,
+    }
+}
+
+fn scan(entries: &[LocalEntry]) -> LocalTreeInspection {
+    LocalTreeInspection {
+        entries: entries.to_vec(),
+        issues: Vec::new(),
     }
 }
 
@@ -408,7 +421,7 @@ fn unchanged_exact_baseline_path_is_not_mistaken_for_another_missing_file() {
 }
 
 #[test]
-fn ambiguous_same_hash_file_rename_is_reviewed_without_uploading_candidates() {
+fn ambiguous_same_hash_file_rename_is_a_deletion_to_decide() {
     let plan = plan_reconciliation(
         &baseline(),
         None,
@@ -420,9 +433,12 @@ fn ambiguous_same_hash_file_rename_is_reviewed_without_uploading_candidates() {
         timestamp(),
     )
     .unwrap();
-    assert!(plan.actions.is_empty());
+    assert!(plan
+        .actions
+        .iter()
+        .all(|action| matches!(action, SyncAction::UploadNew { .. })));
     assert!(plan.reviews.iter().any(|review| {
-        review.kind == ReviewKind::PathConflict && review.relative_path == Path::new("report.pdf")
+        review.kind == ReviewKind::LocalDeletion && review.relative_path == Path::new("report.pdf")
     }));
 }
 
@@ -671,188 +687,74 @@ fn interrupted_inbound_file_move_resumes_the_download_at_the_new_path() {
     assert!(converged.reviews.is_empty());
 }
 
-#[test]
-fn inbound_folder_rename_freezes_unchanged_and_changed_descendants() {
+/// A folder with an unchanged file, one that changed on one side, and a new
+/// local one, as `Projects` and as `Renamed`.
+fn renamed_projects(drive: &str, body: &str, here: &str, mine: &str) -> ReconcilePlan {
     let baseline = BTreeMap::from([
         (
             "folder".to_string(),
-            BaselineEntry {
-                remote_id: "folder".to_string(),
-                parent_id: None,
-                relative_path: PathBuf::from("Projects"),
-                kind: "folder".to_string(),
-                content_hash: None,
-                revision: 1,
-                directory_identity: None,
-            },
+            folder_baseline("folder", "Projects", 1, Some(1)),
         ),
         (
             "steady".to_string(),
-            BaselineEntry {
-                remote_id: "steady".to_string(),
-                parent_id: Some("folder".to_string()),
-                relative_path: PathBuf::from("Projects/steady.md"),
-                kind: "file".to_string(),
-                content_hash: Some("steady".to_string()),
-                revision: 1,
-                directory_identity: None,
-            },
+            file_baseline("steady", "folder", "Projects/steady.md", "steady", 1),
         ),
         (
             "changed".to_string(),
-            BaselineEntry {
-                remote_id: "changed".to_string(),
-                parent_id: Some("folder".to_string()),
-                relative_path: PathBuf::from("Projects/changed.md"),
-                kind: "file".to_string(),
-                content_hash: Some("base".to_string()),
-                revision: 1,
-                directory_identity: None,
-            },
+            file_baseline("changed", "folder", "Projects/changed.md", "base", 1),
         ),
     ]);
+    let file = |id: &str, hash: &str| RemoteEntry {
+        parent_id: Some("folder".to_string()),
+        name: format!("{id}.md"),
+        ..remote(id, hash, if hash == "remote-change" { 2 } else { 1 })
+    };
+    let revision = if drive == "Projects" { 1 } else { 2 };
     let remote = vec![
-        RemoteEntry {
-            id: "folder".to_string(),
-            parent_id: None,
-            name: "Renamed Projects".to_string(),
-            kind: RemoteEntryKind::Folder,
-            revision: 2,
-            content_hash: None,
-            size_bytes: None,
-            trashed: false,
-        },
-        RemoteEntry {
-            id: "steady".to_string(),
-            parent_id: Some("folder".to_string()),
-            name: "steady.md".to_string(),
-            kind: RemoteEntryKind::File,
-            revision: 1,
-            content_hash: Some("steady".to_string()),
-            size_bytes: Some(6),
-            trashed: false,
-        },
-        RemoteEntry {
-            id: "changed".to_string(),
-            parent_id: Some("folder".to_string()),
-            name: "changed.md".to_string(),
-            kind: RemoteEntryKind::File,
-            revision: 2,
-            content_hash: Some("remote-change".to_string()),
-            size_bytes: Some(13),
-            trashed: false,
-        },
+        folder_remote("folder", drive, revision),
+        file("steady", "steady"),
+        file("changed", body),
     ];
     let local = [
-        local_directory("Projects"),
-        local_at("Projects/steady.md", "steady", 6),
-        local_at("Projects/changed.md", "base", 4),
-        local_at("Projects/local-only.md", "local-only", 10),
+        local_directory_with_identity(here, 1),
+        local_at(&format!("{here}/steady.md"), "steady", 6),
+        local_at(&format!("{here}/changed.md"), mine, 4),
+        local_at(&format!("{here}/local-only.md"), "local-only", 10),
     ];
-
-    let plan = plan_reconciliation(&baseline, None, &remote, &local, timestamp()).unwrap();
-    assert!(plan.actions.is_empty());
-    assert!(matches!(
-        plan.reviews.as_slice(),
-        [ReviewItem {
-            kind: ReviewKind::PathConflict,
-            relative_path,
-            is_directory: true,
-            ..
-        }] if relative_path == Path::new("Projects")
-    ));
+    plan_reconciliation(&baseline, None, &remote, &local, timestamp()).unwrap()
 }
 
 #[test]
-fn outbound_folder_rename_claims_the_whole_local_candidate_subtree() {
-    let baseline = BTreeMap::from([
-        (
-            "folder".to_string(),
-            BaselineEntry {
-                remote_id: "folder".to_string(),
-                parent_id: None,
-                relative_path: PathBuf::from("Projects"),
-                kind: "folder".to_string(),
-                content_hash: None,
-                revision: 1,
-                directory_identity: None,
-            },
-        ),
-        (
-            "steady".to_string(),
-            BaselineEntry {
-                remote_id: "steady".to_string(),
-                parent_id: Some("folder".to_string()),
-                relative_path: PathBuf::from("Projects/steady.md"),
-                kind: "file".to_string(),
-                content_hash: Some("steady".to_string()),
-                revision: 1,
-                directory_identity: None,
-            },
-        ),
-        (
-            "changed".to_string(),
-            BaselineEntry {
-                remote_id: "changed".to_string(),
-                parent_id: Some("folder".to_string()),
-                relative_path: PathBuf::from("Projects/changed.md"),
-                kind: "file".to_string(),
-                content_hash: Some("base".to_string()),
-                revision: 1,
-                directory_identity: None,
-            },
-        ),
-    ]);
-    let remote = vec![
-        RemoteEntry {
-            id: "folder".to_string(),
-            parent_id: None,
-            name: "Projects".to_string(),
-            kind: RemoteEntryKind::Folder,
-            revision: 1,
-            content_hash: None,
-            size_bytes: None,
-            trashed: false,
-        },
-        RemoteEntry {
-            id: "steady".to_string(),
-            parent_id: Some("folder".to_string()),
-            name: "steady.md".to_string(),
-            kind: RemoteEntryKind::File,
-            revision: 1,
-            content_hash: Some("steady".to_string()),
-            size_bytes: Some(6),
-            trashed: false,
-        },
-        RemoteEntry {
-            id: "changed".to_string(),
-            parent_id: Some("folder".to_string()),
-            name: "changed.md".to_string(),
-            kind: RemoteEntryKind::File,
-            revision: 1,
-            content_hash: Some("base".to_string()),
-            size_bytes: Some(4),
-            trashed: false,
-        },
-    ];
-    let local = [
-        local_directory("Renamed Projects"),
-        local_at("Renamed Projects/steady.md", "steady", 6),
-        local_at("Renamed Projects/changed.md", "local-change", 12),
-        local_at("Renamed Projects/local-only.md", "local-only", 10),
-    ];
+fn inbound_folder_rename_takes_changed_and_new_files_along() {
+    let plan = renamed_projects("Renamed", "remote-change", "Projects", "base");
+    assert!(plan.reviews.is_empty(), "{:?}", plan.reviews);
+    assert!(
+        matches!(plan.actions.as_slice(), [
+            SyncAction::MoveLocal { folder_precondition: Some(folder), .. },
+            SyncAction::Download { relative_path: changed, .. },
+            SyncAction::UploadNew { relative_path: new, .. },
+        ] if folder.entries.contains_key(Path::new("local-only.md"))
+            && changed == Path::new("Renamed/changed.md")
+            && new == Path::new("Renamed/local-only.md")),
+        "{:?}",
+        plan.actions
+    );
+}
 
-    let plan = plan_reconciliation(&baseline, None, &remote, &local, timestamp()).unwrap();
-    assert!(plan.actions.is_empty());
-    assert!(matches!(
-        plan.reviews.as_slice(),
-        [ReviewItem {
-            kind: ReviewKind::PathConflict,
-            relative_path,
-            is_directory: true,
-            ..
-        }] if relative_path == Path::new("Projects")
-    ));
+#[test]
+fn outbound_folder_rename_takes_changed_and_new_files_along() {
+    let plan = renamed_projects("Projects", "base", "Renamed", "local-change");
+    assert!(plan.reviews.is_empty(), "{:?}", plan.reviews);
+    assert!(
+        matches!(plan.actions.as_slice(), [
+            SyncAction::MoveRemote { folder_precondition: Some(_), .. },
+            SyncAction::UploadNew { relative_path: new, .. },
+            SyncAction::UploadExisting { relative_path: changed, .. },
+        ] if changed == Path::new("Renamed/changed.md")
+            && new == Path::new("Renamed/local-only.md")),
+        "{:?}",
+        plan.actions
+    );
 }
 
 #[test]
@@ -1095,6 +997,8 @@ fn inbound_folder_remote_witness_binds_the_selected_root_effective_location() {
     ));
 }
 
+/// The folder is gone, and another one or two copies are new. Its ID stays with
+/// the folder in Drive, which can be restored here.
 #[test]
 fn delete_recreate_or_copy_never_reuses_a_folder_remote_id() {
     let baseline = BTreeMap::from([(
@@ -1116,11 +1020,14 @@ fn delete_recreate_or_copy_never_reuses_a_folder_remote_id() {
             timestamp(),
         )
         .unwrap();
-        assert!(plan.actions.is_empty());
+        assert!(plan
+            .actions
+            .iter()
+            .all(|action| matches!(action, SyncAction::UploadNew { .. })));
         assert!(matches!(
             plan.reviews.as_slice(),
             [ReviewItem {
-                kind: ReviewKind::PathConflict,
+                kind: ReviewKind::LocalDeletion,
                 is_directory: true,
                 ..
             }]
@@ -1142,8 +1049,11 @@ fn legacy_identity_missing_never_auto_moves_then_future_identity_enables_empty_r
         timestamp(),
     )
     .unwrap();
-    assert!(legacy_plan.actions.is_empty());
-    assert_eq!(legacy_plan.reviews.len(), 1);
+    assert!(matches!(
+        legacy_plan.actions.as_slice(),
+        [SyncAction::UploadNew { .. }]
+    ));
+    assert_eq!(legacy_plan.reviews[0].kind, ReviewKind::LocalDeletion);
 
     // This represents the baseline persisted after an unchanged v1 pair
     // was scanned by the checked Windows handle path.
@@ -1169,36 +1079,37 @@ fn legacy_identity_missing_never_auto_moves_then_future_identity_enables_empty_r
 }
 
 #[test]
-fn stale_remote_root_revision_or_inbound_collision_freezes_the_root_only() {
+fn a_folder_whose_new_name_is_taken_here_is_one_review_that_names_it() {
     let baseline = BTreeMap::from([(
         "folder".to_string(),
         folder_baseline("folder", "Projects", 1, Some(1)),
     )]);
-    let cases = [
-        (
-            vec![folder_remote("folder", "Projects", 2)],
-            vec![local_directory_with_identity("Renamed", 1)],
-        ),
-        (
-            vec![folder_remote("folder", "Renamed", 2)],
-            vec![
-                local_directory_with_identity("Projects", 1),
-                local_directory_with_identity("Renamed", 2),
-            ],
-        ),
+    let taken = [
+        local_directory_with_identity("Projects", 1),
+        local_directory_with_identity("Renamed", 2),
     ];
-    for (remote, local) in cases {
-        let plan = plan_reconciliation(&baseline, None, &remote, &local, timestamp()).unwrap();
-        assert!(plan.actions.is_empty());
-        assert!(matches!(
-            plan.reviews.as_slice(),
-            [ReviewItem {
-                kind: ReviewKind::PathConflict,
-                is_directory: true,
-                ..
-            }]
-        ));
-    }
+    let remote = [folder_remote("folder", "Renamed", 2)];
+    let plan = plan_reconciliation(&baseline, None, &remote, &taken, timestamp()).unwrap();
+    assert!(plan.actions.is_empty());
+    let [review] = plan.reviews.as_slice() else {
+        panic!("{:?}", plan.reviews);
+    };
+    assert!(review.kind == ReviewKind::PathConflict && review.is_directory);
+    assert!(review.summary.contains("\u{201c}Renamed\u{201d}"));
+    assert!(review.summary.contains("Rename that item here"));
+
+    // Drive changed the folder but not its place: the local name is sent.
+    let remote = [folder_remote("folder", "Projects", 2)];
+    let local = [local_directory_with_identity("Mine", 1)];
+    let plan = plan_reconciliation(&baseline, None, &remote, &local, timestamp()).unwrap();
+    assert!(plan.reviews.is_empty());
+    assert!(matches!(
+        plan.actions.as_slice(),
+        [SyncAction::MoveRemote {
+            base_revision: 2,
+            ..
+        }]
+    ));
 }
 
 #[test]
@@ -1245,8 +1156,10 @@ fn interrupted_inbound_folder_move_resumes_at_the_identity_bound_destination() {
     ));
 }
 
+/// The folder has its new name already, here as in Drive. What is in it is
+/// planned there in the ordinary way.
 #[test]
-fn interrupted_folder_move_with_recreated_extra_or_missing_child_stays_one_root_review() {
+fn a_folder_with_its_new_name_on_both_sides_is_planned_there() {
     let baseline = BTreeMap::from([
         (
             "folder".to_string(),
@@ -1255,58 +1168,355 @@ fn interrupted_folder_move_with_recreated_extra_or_missing_child_stays_one_root_
         (
             "child".to_string(),
             BaselineEntry {
-                remote_id: "child".to_string(),
                 parent_id: Some("folder".to_string()),
-                relative_path: PathBuf::from("Projects/Child"),
-                kind: "folder".to_string(),
-                content_hash: None,
-                revision: 1,
-                directory_identity: Some(directory_identity(2)),
+                ..folder_baseline("child", "Projects/Child", 1, Some(2))
             },
         ),
     ]);
     let remote = vec![
         folder_remote("folder", "Renamed", 2),
         RemoteEntry {
-            id: "child".to_string(),
             parent_id: Some("folder".to_string()),
-            name: "Child".to_string(),
-            kind: RemoteEntryKind::Folder,
-            revision: 1,
-            content_hash: None,
-            size_bytes: None,
-            trashed: false,
+            ..folder_remote("child", "Child", 1)
         },
     ];
-    let cases = [
-        vec![
-            local_directory_with_identity("Renamed", 1),
-            local_directory_with_identity("Renamed/Child", 3),
-        ],
-        vec![
-            local_directory_with_identity("Renamed", 1),
-            local_directory_with_identity("Renamed/Child", 2),
-            local_at("Renamed/extra.txt", "extra", 5),
-        ],
-        vec![local_directory_with_identity("Renamed", 1)],
-    ];
-    for local in cases {
-        let plan = plan_reconciliation(&baseline, None, &remote, &local, timestamp()).unwrap();
-        assert!(plan.actions.is_empty());
-        assert!(matches!(
-            plan.reviews.as_slice(),
-            [ReviewItem {
-                relative_path,
-                is_directory: true,
-                descendant_count: 1,
-                ..
-            }] if relative_path == Path::new("Projects")
-        ));
-    }
+    let plan = |inside: &[LocalEntry]| {
+        let mut local = vec![local_directory_with_identity("Renamed", 1)];
+        local.extend_from_slice(inside);
+        plan_reconciliation(&baseline, None, &remote, &local, timestamp()).unwrap()
+    };
+    let extra = plan(&[
+        local_directory_with_identity("Renamed/Child", 2),
+        local_at("Renamed/extra.txt", "extra", 5),
+    ]);
+    assert!(extra.reviews.is_empty(), "{:?}", extra.reviews);
+    assert!(matches!(
+        extra.actions.as_slice(),
+        [SyncAction::UploadNew { .. }]
+    ));
+    let missing = plan(&[]);
+    assert_eq!(missing.reviews[0].kind, ReviewKind::LocalDeletion);
+    assert_eq!(missing.reviews[0].relative_path, Path::new("Renamed/Child"));
+    let made_again = plan(&[local_directory_with_identity("Renamed/Child", 3)]);
+    assert!(made_again.actions.is_empty() && made_again.reviews.is_empty());
 }
 
+/// Somebody deletes a shared folder and makes a private one. Drive must not
+/// rename the shared one to it: its people could then open the private files.
 #[test]
-fn moved_root_with_recreated_child_directory_is_one_review_with_no_child_actions() {
+fn another_folder_never_takes_the_place_of_a_deleted_one() {
+    let known = BTreeMap::from([
+        (
+            "folder".to_string(),
+            folder_baseline("folder", "shared", 1, Some(1)),
+        ),
+        (
+            "file".to_string(),
+            file_baseline("file", "folder", "shared/plan.txt", "plan", 1),
+        ),
+    ]);
+    let row = RemoteEntry {
+        parent_id: Some("folder".to_string()),
+        name: "plan.txt".to_string(),
+        ..remote("file", "plan", 1)
+    };
+    let remote = [folder_remote("folder", "shared", 1), row];
+    let plan = |local: &[LocalEntry]| {
+        let plan = plan_reconciliation(&known, None, &remote, local, timestamp()).unwrap();
+        let mut actions = plan.actions.iter();
+        let renamed = actions.any(|action| matches!(action, SyncAction::MoveRemote { .. }));
+        assert!(!renamed, "{:?}", plan.actions);
+        assert_eq!(plan.reviews.len(), 1, "{:?}", plan.reviews);
+        assert_eq!(plan.reviews[0].kind, ReviewKind::LocalDeletion);
+        plan
+    };
+    let private = plan(&[
+        local_directory_with_identity("private", 2),
+        local_at("private/salary.txt", "salary", 6),
+    ]);
+    assert_eq!(private.reviews[0].relative_path, Path::new("shared"));
+
+    // The same name again is the same folder. Only what is missing is asked.
+    let again = plan(&[
+        local_directory_with_identity("shared", 2),
+        local_at("shared/new.txt", "new", 3),
+    ]);
+    assert_eq!(again.reviews[0].relative_path, Path::new("shared/plan.txt"));
+    assert!(matches!(
+        again.actions.as_slice(),
+        [SyncAction::UploadNew { relative_path, .. }]
+            if relative_path == Path::new("shared/new.txt")
+    ));
+
+    // A file has its name now.
+    let file = plan(&[local_at("shared", "a file", 6)]);
+    assert!(file.actions.is_empty(), "{:?}", file.actions);
+    assert_eq!(file.reviews[0].relative_path, Path::new("shared"));
+}
+
+/// Folders that go around in a circle are asked about once. Nothing in them
+/// moves to another folder, and the answer lets every folder follow.
+#[test]
+fn folders_in_a_circle_are_one_question_that_names_what_to_rename() {
+    let known = BTreeMap::from([
+        ("a".to_string(), folder_baseline("a", "Private", 1, Some(1))),
+        (
+            "x".to_string(),
+            file_baseline("x", "a", "Private/secret.txt", "secret", 1),
+        ),
+        ("b".to_string(), folder_baseline("b", "Shared", 1, Some(2))),
+    ]);
+    let secret = RemoteEntry {
+        parent_id: Some("a".to_string()),
+        name: "secret.txt".to_string(),
+        ..remote("x", "secret", 1)
+    };
+    let here = |private: &str, shared: &str| {
+        [
+            local_directory_with_identity(private, 1),
+            local_at(&format!("{private}/secret.txt"), "secret", 6),
+            local_directory_with_identity(shared, 2),
+        ]
+    };
+    let plan = |a: RemoteEntry, others: &[RemoteEntry], local: &[LocalEntry]| {
+        let mut remote = vec![a, secret.clone()];
+        remote.extend_from_slice(others);
+        plan_reconciliation(&known, None, &remote, local, timestamp()).unwrap()
+    };
+    let question = |plan: ReconcilePlan| {
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        let [review] = plan.reviews.as_slice() else {
+            panic!("{:?}", plan.reviews);
+        };
+        assert_eq!(review.kind, ReviewKind::PathConflict);
+        assert!(review.summary.contains("then choose Recheck review"));
+        review.clone()
+    };
+    let row = |id: &str, name: &str| folder_remote(id, name, 2);
+
+    // The names were swapped here. One of the two gets another name.
+    let unchanged = [folder_remote("b", "Shared", 1)];
+    let review = question(plan(
+        folder_remote("a", "Private", 1),
+        &unchanged,
+        &here("Shared", "Private"),
+    ));
+    assert!(review.summary.contains("Rename one of the two"));
+    let next = plan(
+        folder_remote("a", "Private", 1),
+        &unchanged,
+        &here("Other", "Private"),
+    );
+    assert!(next.reviews.is_empty(), "{:?}", next.reviews);
+    assert!(
+        matches!(next.actions.as_slice(), [
+            SyncAction::MoveRemote { remote_id: a, .. },
+            SyncAction::MoveRemote { remote_id: b, .. },
+        ] if a == "a" && b == "b"),
+        "{:?}",
+        next.actions
+    );
+
+    // They were swapped in Drive.
+    let swapped = [row("b", "Private")];
+    let review = question(plan(
+        row("a", "Shared"),
+        &swapped,
+        &here("Private", "Shared"),
+    ));
+    assert!(review.summary.contains("\u{201c}Shared\u{201d}"));
+    assert!(review.summary.contains("Rename that item here"));
+    let next = plan(row("a", "Shared"), &swapped, &here("Private", "Other"));
+    assert!(next.reviews.is_empty(), "{:?}", next.reviews);
+
+    // Drive has a new folder with the same name around the old one.
+    let inside = RemoteEntry {
+        parent_id: Some("n".to_string()),
+        ..row("a", "Private")
+    };
+    let around = [row("n", "Private"), folder_remote("b", "Shared", 1)];
+    let review = question(plan(inside.clone(), &around, &here("Private", "Shared")));
+    assert_eq!(review.relative_path, Path::new("Private"));
+    assert!(review.summary.contains("Rename the one here"));
+    let next = plan(inside, &around, &here("Other", "Shared"));
+    assert!(next.reviews.is_empty(), "{:?}", next.reviews);
+    assert!(
+        matches!(next.actions.as_slice(), [
+            SyncAction::EnsureLocalDirectory { remote_id: n, .. },
+            SyncAction::MoveLocal { remote_id: a, to, .. },
+        ] if n == "n" && a == "a" && to == Path::new("Private/Private")),
+        "{:?}",
+        next.actions
+    );
+}
+
+/// Thousands of folders that wait for each other, in a tree of 50,000 items. The
+/// bound is far above what this takes, and far below a search per folder.
+#[test]
+fn many_folders_that_wait_for_each_other_are_planned_quickly() {
+    let name = |number: usize| format!("Day {number:05}");
+    let tree = |folders: usize| {
+        let files = 50_000 / folders - 1;
+        let mut known = BTreeMap::new();
+        let mut remote = Vec::new();
+        for number in 0..folders {
+            let (id, path) = (format!("d{number}"), name(number));
+            let mut saved = folder_baseline(&id, &path, 1, None);
+            saved.directory_identity = Some(DirectoryIdentity::unix(1, number as u64));
+            known.insert(id.clone(), saved);
+            remote.push(folder_remote(&id, &path, 1));
+            for file in 0..files {
+                let file_id = format!("{id}-{file}");
+                let at = format!("{path}/{file}");
+                known.insert(
+                    file_id.clone(),
+                    file_baseline(&file_id, &id, &at, &file_id, 1),
+                );
+                remote.push(RemoteEntry {
+                    parent_id: Some(id.clone()),
+                    name: file.to_string(),
+                    ..super::tests::remote(&file_id, &file_id, 1)
+                });
+            }
+        }
+        (known, remote)
+    };
+    let here = |known: &BTreeMap<String, BaselineEntry>, to: &dyn Fn(usize) -> usize| {
+        let entries = known.values().map(|saved| {
+            let path = saved.relative_path.to_str().unwrap();
+            let number = path[4..9].parse().unwrap();
+            let path = format!("{}{}", name(to(number)), &path[9..]);
+            match (&saved.directory_identity, &saved.content_hash) {
+                (Some(identity), _) => LocalEntry::directory(path.as_ref(), identity.clone()),
+                (None, hash) => local_at(&path, hash.as_ref().unwrap(), 5),
+            }
+        });
+        entries.collect::<Vec<_>>()
+    };
+    let quickly =
+        |known: &BTreeMap<String, BaselineEntry>, remote: &[RemoteEntry], local: &[LocalEntry]| {
+            let started = std::time::Instant::now();
+            let plan = plan_reconciliation(known, None, remote, local, timestamp()).unwrap();
+            let took = started.elapsed();
+            println!(
+                "{took:?}, {} steps, {} questions",
+                plan.actions.len(),
+                plan.reviews.len()
+            );
+            assert!(took < std::time::Duration::from_secs(30), "{took:?}");
+            plan
+        };
+
+    let (known, mut remote) = tree(5_000);
+    let swap = |number| number ^ 1;
+    let plan = quickly(&known, &remote, &here(&known, &swap));
+    assert!(plan.actions.is_empty() && plan.reviews.len() == 2_500);
+    for row in remote
+        .iter_mut()
+        .filter(|row| row.id.starts_with('d') && !row.id.contains('-'))
+    {
+        (row.name, row.revision) = (name(swap(row.id[1..].parse().unwrap())), 2);
+    }
+    let plan = quickly(&known, &remote, &here(&known, &|number| number));
+    assert!(plan.actions.is_empty() && plan.reviews.len() == 2_500);
+
+    // One after the other, from the free end.
+    let (known, mut remote) = tree(2_000);
+    let plan = quickly(&known, &remote, &here(&known, &|number| number + 1));
+    assert!(plan.reviews.is_empty() && plan.actions.len() == 2_000);
+    for row in remote.iter_mut().filter(|row| !row.id.contains('-')) {
+        (row.name, row.revision) = (name(row.id[1..].parse::<usize>().unwrap() + 1), 2);
+    }
+    let plan = quickly(&known, &remote, &here(&known, &|number| number));
+    assert!(plan.reviews.is_empty() && plan.actions.len() == 2_000);
+}
+
+/// Up to 0.1.15 the saved identity of a Linux folder had no birth time.
+#[test]
+fn a_folder_saved_without_its_birth_time_is_the_same_at_its_path() {
+    let number = DirectoryIdentity::unix(1, 5);
+    let mut saved = folder_baseline("folder", "Projects", 1, Some(1));
+    saved.directory_identity = Some(number.clone());
+    let known = BTreeMap::from([("folder".to_string(), saved)]);
+    let born = number.clone().born(77);
+    let here = |path: &str| LocalEntry::directory(path.as_ref(), born.clone());
+    let plan = |remote: &[RemoteEntry], local: LocalEntry| {
+        plan_from_shared(&known, None, remote, &scan(&[local]), timestamp()).unwrap()
+    };
+
+    let unchanged = [folder_remote("folder", "Projects", 1)];
+    let (quiet, next) = plan(&unchanged, here("Projects"));
+    assert!(quiet.actions.is_empty() && quiet.reviews.is_empty());
+    assert_eq!(next["folder"].directory_identity, Some(born.clone()));
+
+    let (renamed, _) = plan(&[folder_remote("folder", "Neu", 2)], here("Projects"));
+    assert!(renamed.reviews.is_empty());
+    assert!(matches!(
+        renamed.actions.as_slice(),
+        [SyncAction::MoveLocal { .. }]
+    ));
+
+    // Trashed in Drive: a question that was open can still be answered.
+    let (trashed, next) = plan(&[], here("Projects"));
+    let [question] = trashed.reviews.as_slice() else {
+        panic!("{:?}", trashed.reviews);
+    };
+    assert_eq!(question.kind, ReviewKind::RemoteDeletion);
+    for baseline in [&known, &next] {
+        reviewed_local_subtree_matches_baseline(question, baseline, &[here("Projects")]).unwrap();
+    }
+    let other = DirectoryIdentity::unix(1, 6).born(77);
+    let other = [LocalEntry::directory("Projects".as_ref(), other)];
+    assert!(reviewed_local_subtree_matches_baseline(question, &known, &other).is_err());
+
+    // At another path the number alone proves nothing. A person is asked, once
+    // for all that came along, and nothing is planned.
+    let mut inside = folder_baseline("inside", "Projects/Sub", 1, None);
+    inside.parent_id = Some("folder".to_string());
+    inside.directory_identity = Some(DirectoryIdentity::unix(1, 6));
+    let mut state = DesktopState {
+        pair: Some(SyncPair {
+            server_url: "https://drive.example".into(),
+            account_email: "owner@example.test".into(),
+            workspace_id: "workspace".into(),
+            workspace_name: "Workspace".into(),
+            remote_root_id: None,
+            remote_root_name: None,
+            local_root: "/tmp/Drive".into(),
+            local_root_identity: None,
+        }),
+        baseline: known.clone(),
+        ..DesktopState::default()
+    };
+    state.baseline.insert("inside".to_string(), inside);
+    let coordinator = MirrorCoordinator::new(state);
+    let sub = DirectoryIdentity::unix(1, 6).born(5);
+    let moved = [
+        here("Private"),
+        LocalEntry::directory("Private/Sub".as_ref(), sub),
+    ];
+    let mut run = coordinator.begin_run().unwrap();
+    let asked = run.plan(&unchanged, &scan(&moved), timestamp()).unwrap();
+    assert!(asked.actions.is_empty(), "{:?}", asked.actions);
+    let [question] = asked.reviews.as_slice() else {
+        panic!("{:?}", asked.reviews);
+    };
+    assert_eq!(question.relative_path, Path::new("Projects"));
+    assert!(question.summary.contains("give it its old name and place"));
+    assert!(question.summary.contains("delete \u{201c}Private\u{201d}"));
+
+    // A file system without birth times has nothing but the number, as before.
+    let here = LocalEntry::directory("Private".as_ref(), number.clone());
+    let (followed, _) = plan(&unchanged, here);
+    assert!(matches!(
+        followed.actions.as_slice(),
+        [SyncAction::MoveRemote { .. }]
+    ));
+}
+
+/// The folder in it was deleted and made again under its name.
+#[test]
+fn moved_root_with_recreated_child_directory_moves_as_one() {
     let baseline = BTreeMap::from([
         (
             "folder".to_string(),
@@ -1315,13 +1525,8 @@ fn moved_root_with_recreated_child_directory_is_one_review_with_no_child_actions
         (
             "child-folder".to_string(),
             BaselineEntry {
-                remote_id: "child-folder".to_string(),
                 parent_id: Some("folder".to_string()),
-                relative_path: PathBuf::from("Projects/Child"),
-                kind: "folder".to_string(),
-                content_hash: None,
-                revision: 1,
-                directory_identity: Some(directory_identity(2)),
+                ..folder_baseline("child-folder", "Projects/Child", 1, Some(2))
             },
         ),
     ]);
@@ -1331,14 +1536,8 @@ fn moved_root_with_recreated_child_directory_is_one_review_with_no_child_actions
         &[
             folder_remote("folder", "Projects", 1),
             RemoteEntry {
-                id: "child-folder".to_string(),
                 parent_id: Some("folder".to_string()),
-                name: "Child".to_string(),
-                kind: RemoteEntryKind::Folder,
-                revision: 1,
-                content_hash: None,
-                size_bytes: None,
-                trashed: false,
+                ..folder_remote("child-folder", "Child", 1)
             },
         ],
         &[
@@ -1348,16 +1547,12 @@ fn moved_root_with_recreated_child_directory_is_one_review_with_no_child_actions
         timestamp(),
     )
     .unwrap();
-    assert!(plan.actions.is_empty());
-    assert!(matches!(
-        plan.reviews.as_slice(),
-        [ReviewItem {
-            relative_path,
-            is_directory: true,
-            descendant_count: 1,
-            ..
-        }] if relative_path == Path::new("Projects")
-    ));
+    assert!(plan.reviews.is_empty(), "{:?}", plan.reviews);
+    assert!(
+        matches!(plan.actions.as_slice(), [SyncAction::MoveRemote { remote_id, .. }] if remote_id == "folder"),
+        "{:?}",
+        plan.actions
+    );
 }
 
 #[test]
@@ -1484,25 +1679,92 @@ fn missing_remote_folder_subtree_is_one_root_review_without_upload_resurrection(
             kind: ReviewKind::RemoteDeletion,
             relative_path,
             descendant_count: 1,
+            // Both review actions pick the folder or file route from this.
+            is_directory: true,
             ..
         }] if relative_path == Path::new("Projects")
     ));
 }
 
 #[test]
-fn inbound_remote_move_with_a_local_edit_stays_reviewed() {
+fn inbound_remote_move_takes_a_local_edit_along() {
     let mut moved = remote("f1", "base", 2);
     moved.name = "renamed.pdf".to_string();
-    let plan = plan_reconciliation(
-        &baseline(),
-        None,
-        &[moved],
-        &[local("local-edit", 10)],
-        timestamp(),
-    )
-    .unwrap();
+    let edited = [local("local-edit", 10)];
+    let plan = plan_reconciliation(&baseline(), None, &[moved.clone()], &edited, timestamp());
+    let plan = plan.unwrap();
+    assert!(plan.reviews.is_empty(), "{:?}", plan.reviews);
+    assert!(
+        matches!(plan.actions.as_slice(), [
+            SyncAction::MoveLocal { .. },
+            SyncAction::UploadExisting { relative_path, base_revision: 2, local, .. },
+        ] if relative_path == Path::new("renamed.pdf") && local.relative_path == *relative_path),
+        "{:?}",
+        plan.actions
+    );
+
+    // Both bodies changed as well: that is a decision, and nothing moves.
+    moved.content_hash = Some("drive-edit".to_string());
+    let plan = plan_reconciliation(&baseline(), None, &[moved], &edited, timestamp()).unwrap();
     assert!(plan.actions.is_empty());
     assert_eq!(plan.reviews[0].kind, ReviewKind::PathConflict);
+}
+
+/// Gone here and changed in Drive: the version in Drive comes back, a folder as
+/// well as a file. Gone here and unchanged in Drive is a question with a button.
+#[test]
+fn what_is_gone_here_and_changed_in_drive_comes_back() {
+    let plan = |remote: &[RemoteEntry]| {
+        plan_reconciliation(&baseline(), None, remote, &[], timestamp()).unwrap()
+    };
+    let file = plan(&[remote("f1", "newer", 2)]);
+    assert!(file.reviews.is_empty(), "{:?}", file.reviews);
+    assert!(matches!(
+        file.actions.as_slice(),
+        [SyncAction::Download {
+            precondition: DownloadPrecondition::Absent,
+            ..
+        }]
+    ));
+    assert_eq!(
+        plan(&[remote("f1", "base", 1)]).reviews[0].kind,
+        ReviewKind::LocalDeletion
+    );
+
+    let known = BTreeMap::from([
+        (
+            "folder".to_string(),
+            folder_baseline("folder", "Projects", 1, Some(1)),
+        ),
+        (
+            "f1".to_string(),
+            file_baseline("f1", "folder", "Projects/report.pdf", "base", 1),
+        ),
+    ]);
+    // Restored from the trash, renamed, or with another body in it.
+    for (name, folder_revision, body) in [
+        ("Projects", 3, "base"),
+        ("Renamed", 2, "base"),
+        ("Projects", 1, "newer"),
+    ] {
+        let child = RemoteEntry {
+            parent_id: Some("folder".to_string()),
+            ..remote("f1", body, folder_revision)
+        };
+        let remote = [folder_remote("folder", name, folder_revision), child];
+        let unrelated = [local_directory_with_identity("Other", 9)];
+        let plan = plan_reconciliation(&known, None, &remote, &unrelated, timestamp()).unwrap();
+        assert!(plan.reviews.is_empty(), "{name}: {:?}", plan.reviews);
+        assert!(
+            matches!(plan.actions.as_slice(), [
+                SyncAction::EnsureLocalDirectory { relative_path, .. },
+                SyncAction::Download { .. },
+                SyncAction::UploadNew { .. },
+            ] if relative_path == Path::new(name)),
+            "{name}: {:?}",
+            plan.actions
+        );
+    }
 }
 
 #[test]
@@ -1552,7 +1814,7 @@ fn remote_trash_refuses_a_new_descendant_after_confirmation() {
             },
         ),
     ]);
-    let review = remote_deletion_review(Path::new("Projects"), 1);
+    let review = remote_deletion_review(Path::new("Projects"), 1, true);
     let remote = vec![
         RemoteEntry {
             id: "folder".to_string(),
@@ -1585,7 +1847,7 @@ fn remote_trash_refuses_a_new_descendant_after_confirmation() {
             trashed: false,
         },
     ];
-    let wrong_impact = remote_deletion_review(Path::new("Projects"), 0);
+    let wrong_impact = remote_deletion_review(Path::new("Projects"), 0, true);
     let error =
         reviewed_remote_subtree_matches_baseline(&wrong_impact, &baseline, None, &remote[..2])
             .expect_err("review impact must bind the exact saved descendant count");
@@ -1634,7 +1896,7 @@ fn run_guard_serializes_watcher_and_poller() {
         Err(DesktopError::SyncAlreadyRunning)
     ));
     drop(run);
-    assert_eq!(coordinator.status(true), SyncStatus::Synced);
+    assert!(coordinator.begin_run().is_ok());
 }
 
 #[test]
@@ -1774,13 +2036,18 @@ fn recheck_keeps_a_review_until_a_planning_only_pass_can_converge() {
             local_root_identity: None,
         }),
         baseline: baseline(),
-        reviews: vec![remote_deletion_review(Path::new("report.pdf"), 0)],
+        reviews: vec![remote_deletion_review(Path::new("report.pdf"), 0, false)],
         ..DesktopState::default()
     };
     let coordinator = MirrorCoordinator::new(state);
 
     let mut recheck = coordinator.begin_run().unwrap();
-    recheck.finish_recheck_pending();
+    let same_plan = recheck
+        .plan(&[], &scan(&[local("base", 2)]), timestamp())
+        .unwrap();
+    assert!(!recheck.record_recheck_plan(same_plan, timestamp()));
+    let state = recheck.state().clone();
+    recheck.finish_state(state);
     let retained = coordinator.snapshot();
     assert_eq!(retained.baseline, baseline());
     assert_eq!(retained.reviews.len(), 1);
@@ -1828,7 +2095,7 @@ fn incompatible_remote_paths_project_stable_reviews_without_planned_mutation() {
     }];
 
     let mut first = coordinator.begin_run().unwrap();
-    let first_plan = first.plan(&incompatible, &[], timestamp()).unwrap();
+    let first_plan = first.plan(&incompatible, &scan(&[]), timestamp()).unwrap();
     assert!(first_plan.actions.is_empty());
     assert_eq!(first_plan.reviews.len(), 1);
     assert_eq!(first_plan.reviews[0].kind, ReviewKind::UnsafePath);
@@ -1843,7 +2110,7 @@ fn incompatible_remote_paths_project_stable_reviews_without_planned_mutation() {
     assert!(first_plan.reviews[0]
         .summary
         .contains("No local files were changed"));
-    assert!(is_path_compatibility_review(&first_plan.reviews[0]));
+    assert_eq!(first_plan.reviews[0].kind, ReviewKind::UnsafePath);
     let after_plan = fs::read_dir(local_root.path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -1857,7 +2124,7 @@ fn incompatible_remote_paths_project_stable_reviews_without_planned_mutation() {
     // and remains pure: there are still no transfer actions to execute.
     let mut same_manifest_recheck = coordinator.begin_run().unwrap();
     let same_plan = same_manifest_recheck
-        .plan(&incompatible, &[], timestamp())
+        .plan(&incompatible, &scan(&[]), timestamp())
         .unwrap();
     assert_eq!(same_plan.reviews, persisted.reviews);
     assert!(same_plan.actions.is_empty());
@@ -1879,11 +2146,13 @@ fn incompatible_remote_paths_project_stable_reviews_without_planned_mutation() {
     }];
     let mut compatible_recheck = coordinator.begin_run().unwrap();
     let compatible_plan = compatible_recheck
-        .plan(&compatible, &[], timestamp())
+        .plan(&compatible, &scan(&[]), timestamp())
         .unwrap();
     assert!(compatible_plan.reviews.is_empty());
     assert!(compatible_plan.requires_transfer());
-    compatible_recheck.finish_recheck_compatible();
+    assert!(!compatible_recheck.record_recheck_plan(compatible_plan, timestamp()));
+    let state = compatible_recheck.state().clone();
+    compatible_recheck.finish_state(state);
     let cleared = coordinator.snapshot();
     assert!(cleared.reviews.is_empty());
     assert!(cleared.baseline.is_empty());
@@ -1971,7 +2240,7 @@ fn local_incompatible_paths_project_stable_reviews_without_uploading() {
 
     let mut first = coordinator.begin_run().unwrap();
     let first_plan = apply_local_path_compatibility_reviews(
-        first.plan(&remote, &local.entries, timestamp()).unwrap(),
+        first.plan(&remote, &local, timestamp()).unwrap(),
         &local.issues,
     );
     assert!(first_plan.actions.is_empty());
@@ -1980,7 +2249,7 @@ fn local_incompatible_paths_project_stable_reviews_without_uploading() {
     assert!(first_plan.reviews[0]
         .summary
         .contains("No local files were uploaded"));
-    assert!(is_path_compatibility_review(&first_plan.reviews[0]));
+    assert_eq!(first_plan.reviews[0].kind, ReviewKind::UnsafePath);
     first.finish_with_reviews(first_plan.reviews.clone());
     let persisted = coordinator.snapshot();
     assert_eq!(coordinator.status(true), SyncStatus::NeedsReview);
@@ -1989,7 +2258,7 @@ fn local_incompatible_paths_project_stable_reviews_without_uploading() {
     let mut same_recheck = coordinator.begin_run().unwrap();
     let same_plan = apply_local_path_compatibility_reviews(
         same_recheck
-            .plan(&remote, &local_recheck.entries, timestamp())
+            .plan(&remote, &local_recheck, timestamp())
             .unwrap(),
         &local_recheck.issues,
     );
@@ -2002,13 +2271,15 @@ fn local_incompatible_paths_project_stable_reviews_without_uploading() {
     let mut compatible_recheck = coordinator.begin_run().unwrap();
     let compatible_plan = apply_local_path_compatibility_reviews(
         compatible_recheck
-            .plan(&remote, &compatible_local.entries, timestamp())
+            .plan(&remote, &compatible_local, timestamp())
             .unwrap(),
         &compatible_local.issues,
     );
     assert!(compatible_plan.reviews.is_empty());
     assert!(compatible_plan.requires_transfer());
-    compatible_recheck.finish_recheck_compatible();
+    assert!(!compatible_recheck.record_recheck_plan(compatible_plan, timestamp()));
+    let state = compatible_recheck.state().clone();
+    compatible_recheck.finish_state(state);
     assert!(coordinator.snapshot().reviews.is_empty());
 }
 
@@ -2029,7 +2300,10 @@ fn local_case_collisions_are_inspected_as_needs_review_data() {
     let plan = apply_local_path_compatibility_reviews(ReconcilePlan::default(), &inspection.issues);
     assert!(plan.actions.is_empty());
     assert_eq!(plan.reviews.len(), 2);
-    assert!(plan.reviews.iter().all(is_path_compatibility_review));
+    assert!(plan
+        .reviews
+        .iter()
+        .all(|item| item.kind == ReviewKind::UnsafePath));
 }
 
 #[test]
@@ -2058,7 +2332,7 @@ fn local_ambiguous_unicode_is_reviewed_without_an_upload_action() {
     );
     assert!(plan.actions.is_empty());
     assert_eq!(plan.reviews.len(), 1);
-    assert!(is_path_compatibility_review(&plan.reviews[0]));
+    assert_eq!(plan.reviews[0].kind, ReviewKind::UnsafePath);
 }
 
 #[test]
@@ -2089,7 +2363,7 @@ fn recovery_refuses_a_local_subtree_edited_after_the_review() {
             },
         ),
     ]);
-    let review = remote_deletion_review(Path::new("Projects"), 1);
+    let review = remote_deletion_review(Path::new("Projects"), 1, true);
     let local = vec![
         LocalEntry {
             relative_path: PathBuf::from("Projects"),
@@ -2109,7 +2383,7 @@ fn recovery_refuses_a_recreated_directory_identity_after_review() {
         "folder".to_string(),
         folder_baseline("folder", "Projects", 1, Some(1)),
     )]);
-    let review = remote_deletion_review(Path::new("Projects"), 0);
+    let review = remote_deletion_review(Path::new("Projects"), 0, true);
     let recreated = [local_directory_with_identity("Projects", 2)];
     assert!(reviewed_local_subtree_matches_baseline(&review, &baseline, &recreated).is_err());
 }

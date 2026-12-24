@@ -17,7 +17,7 @@ use crate::application::{
 };
 use crate::session_identity::SessionIdentity;
 
-use super::{lifecycle, root_access_was_removed, sync_run};
+use super::sync_run;
 
 /// Visit every root materialized under the one signed-in account while a
 /// single coordinator reservation is held. The profile chosen in the UI is
@@ -51,6 +51,7 @@ async fn sync_all_roots_with_captured_session(
 ) -> CoreResult<()> {
     let selected_pair_id = run.selected_pair_id()?;
     let mut terminal = SyncCycleTerminal::default();
+    run.save_progress_in(&runtime.store);
     let mut budget = SyncCycleBudget::new(SyncPassLimits::default());
     run.ensure_not_cancelled()?;
     for pair_id in run.cycle_pair_ids()? {
@@ -61,7 +62,6 @@ async fn sync_all_roots_with_captured_session(
         {
             continue;
         }
-        let pair = run.state().pair.clone().ok_or(DesktopError::NeedsSetup)?;
         match sync_run(run, recheck_only, session, captured_bearer, &mut budget).await {
             Ok(()) => (),
             Err(DesktopError::SyncCancelledForDisconnect) => {
@@ -77,21 +77,6 @@ async fn sync_all_roots_with_captured_session(
                     error,
                 )
                 .await;
-            }
-            Err(error) if root_access_was_removed(&error) => {
-                run.mark_active_root_removed(
-                    SyncRootAccessRemovalReason::RevokedOrRemoved,
-                    Utc::now(),
-                )?;
-                lifecycle::finish_stopped_root(run, &pair)?;
-                run.append_active_activity(ActivityEntry {
-                    at: Utc::now(),
-                    direction: "Drive".to_string(),
-                    relative_path: PathBuf::new(),
-                    result:
-                        "Access was removed during this sync; local files were retained for review."
-                            .to_string(),
-                });
             }
             Err(error @ DesktopError::SyncCycleBudgetExceeded(_)) => {
                 terminal.record_budget_exhaustion(run, error);

@@ -254,11 +254,13 @@ impl Storage {
     }
 }
 
+// bm25 takes one weight per FTS column, counting the unindexed file_id and
+// workspace_id first; then name, labels, metadata and content.
 const SEARCH_SELECT: &str =
     "SELECT files.id, files.workspace_id, files.parent_id, files.name, files.kind,
             files.revision, files.trashed, files.starred, files.content_hash,
             files.created_at, files.updated_at, files.content_bytes, files.cover_hash,
-            bm25(file_search_fts, 6.0, 3.0, 2.0, 1.0) AS rank,
+            bm25(file_search_fts, 0.0, 0.0, 6.0, 3.0, 2.0, 1.0) AS rank,
             snippet(file_search_fts, 5, '<mark>', '</mark>', '…', 12) AS snippet,
             instr(snippet(file_search_fts, 2, char(31), char(30), '', 1), char(31)) > 0,
             instr(snippet(file_search_fts, 3, char(31), char(30), '', 1), char(31)) > 0,

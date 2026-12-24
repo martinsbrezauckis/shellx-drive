@@ -30,7 +30,8 @@ disagree, the code wins — report the drift. The public prose catalog is
   administrator diagnostic, not a universal verification prerequisite.
 - **`DriveFile`**: `{ id, workspace_id, parent_id?, name, kind:"file"|"folder",
   revision, trashed, starred, content_hash?, created_at, updated_at, size_bytes?
-  (stored content byte length; `null` for folders), has_cover (folder has a custom
+  (stored content byte length; `null` for folders), folder_size_bytes? (current
+  content below a folder; `null` for files), has_cover (folder has a custom
   cover image; always `false` for files) }`.
 - **`Workspace`**: `{ id, name, storage_mode:"open", created_at,
   updated_at, archived, archived_at?, tenant_id?, role? }`.
@@ -57,6 +58,7 @@ disagree, the code wins — report the drift. The public prose catalog is
 | POST | `/workspaces/{id}/leave` | Bearer (self) | — | `WorkspaceLeaveResponse { receipt }` |
 | POST | `/workspaces/{id}/transfer-owner` | Owner | `TransferWorkspaceOwnerRequest { email }` | `TransferWorkspaceOwnerResponse { old_owner, new_owner, receipt }` |
 | POST | `/workspaces/{id}/archive` \| `/unarchive` | Manage | — | `WorkspaceMutationResponse` |
+| GET | `/workspaces/{id}/file-statistics` | Manage | — | View and download counts, at most 200 files |
 | GET | `/workspaces/{id}/usage` | Read | — | `WorkspaceUsage { workspace_id, quota_bytes?, current_file_bytes, revision_bytes, trashed_file_bytes, remaining_bytes? }` |
 | GET | `/workspaces/{id}/policy` | Read | — | `WorkspacePolicyReadResponse { policy }` |
 | PATCH | `/workspaces/{id}/policy` | Manage | `UpdateWorkspacePolicyRequest { quota_bytes?, public_links_enabled?, link_password_required?, allow_never_expire?, max_link_ttl_seconds?, drop_password_required?, max_drop_ttl_seconds?, trash_retention_days?, revision_retention_days? }` | `WorkspacePolicyMutationResponse { policy, receipt }` |
@@ -72,7 +74,7 @@ revision_retention_days, updated_at }`. Fresh and migrated workspaces default
 | Method | Path | Auth / perm | Request | Response |
 |---|---|---|---|---|
 | GET | `/workspaces/{id}/invitations` | Manage | — | `WorkspaceInvitationListResponse { invitations }` (accept tokens never listed) |
-| POST | `/workspaces/{id}/invitations` | Manage | `CreateWorkspaceInvitationRequest { email, role }` | `WorkspaceInvitationMutationResponse { invitation, token?(one-time), receipt }` |
+| POST | `/workspaces/{id}/invitations` | Manage | `CreateWorkspaceInvitationRequest { email, role, member_expires_in_seconds? }` | `WorkspaceInvitationMutationResponse { invitation, token?(one-time), receipt }` |
 | POST | `/workspaces/{id}/invitations/{invitation_id}/resend` | Manage | — | `WorkspaceInvitationMutationResponse` (rotates token) |
 | POST | `/workspaces/{id}/invitations/{invitation_id}/cancel` | Manage | — | `WorkspaceInvitationMutationResponse` |
 | GET | `/pub/invitations/accept` | Public | The invitation URL carries `#token=<token>` for the browser. | Invitation landing page; acceptance requires the addressed signed-in account. |
@@ -113,6 +115,29 @@ External SSO delegation is additionally bound to its exact live parent session
 and remains ordinary-user authority. A local delegation follows its owner's
 current administrator role. Folder grants retain their separate `/agent/v1`
 subtree authority.
+
+## Folder-scoped agents
+
+A folder token works only on these `/agent/v1` routes; ordinary routes answer it
+with `401`. It cannot delete, share, comment, search or read revisions.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/agent/v1/access` | Your grants: `grant_id`, `root_file_id`, `permission` (`view`\|`edit`), `expires_at` |
+| GET | `/agent/v1/grants/{grant_id}/tree` | `{ grant, files }`; at most 30 calls a minute |
+| POST | `/agent/v1/grants/{grant_id}/files` | `{ name, kind, parent_id?, content? }` |
+| GET / PATCH | `/agent/v1/grants/{grant_id}/files/{file_id}` | PATCH: `{ name?, parent_id?, base_revision?, collision_policy?, replace_target_id?, replace_target_revision? }` |
+| GET / PUT | `/agent/v1/grants/{grant_id}/files/{file_id}/content` | PUT sends raw bytes, at most 8 MiB, with `?base_revision=N`; stale → `412` |
+
+The owner manages folder agents with these routes:
+
+| Method | Path | Request |
+|---|---|---|
+| GET / POST | `/files/{folder_id}/agent-access` | POST: `{ name, permission, expires_in_seconds? }` for a new agent (token returned once), or `{ principal_id, permission, expires_in_seconds? }` for an existing one |
+| POST | `/agent-access/{grant_id}/revoke` | Remove one folder |
+| GET | `/agent-principals`, `/agent-principals/{principal_id}/grants` | List |
+| POST | `/agent-principals/{principal_id}/rotate` | `{ expires_in_seconds? }`; new key for all its folders |
+| DELETE | `/agent-principals/{principal_id}` | Remove the agent everywhere |
 
 ## Desktop connections
 
@@ -178,6 +203,33 @@ enrollments. Use the corresponding server and owner credential for these routes:
 | GET | `/desktop-agent/commands/{command_id}` | Read lifecycle status, fixed terminal code and bounded action result. Queued, acknowledged, running and relaunch-pending states do not prove success. |
 | POST | `/desktop-agent/commands/{command_id}/cancel` | Request cancellation; already performed effects may remain. |
 
+| GET | `/desktop-agent/commands?limit=&before=` | Command history; pass `next_cursor` as `before`. |
+| POST | `/desktop-agent/devices/{device_id}/revoke` | End remote control of that device. |
+
+`payload` is always required, `{}` when empty; an unknown or missing payload
+field returns only `invalid_desktop_agent_payload`.
+
+| `kind` | `payload` |
+|---|---|
+| `sync_now`, `recheck_reviews`, `validate_server`, `check_desktop_update`, `disconnect` | `{}` |
+| `set_paused` | `{ "paused": true\|false }` |
+| `set_launch_at_login` | `{ "enabled": true\|false }` |
+| `desktop_view` | `{ section?: "pairs"\|"reviews", after?, limit? }` |
+| `discover_roots` | `{ after?, limit? }` |
+| `start_pair` | `{ workspace_id }` |
+| `select_pair` | `{ pair_id }` |
+| `open_local_folder`, `open_drive` | `{ pair_id? }` |
+| `prepare_review_action` | `{ pair_id, review_id, action }`; take `action` from the review row |
+| `confirm_review_action` | the same three fields plus `prepared_confirmation_id` and `fingerprint` from the prepare result |
+| `install_desktop_update` | `{ candidate_id }` from `check_desktop_update` |
+| `continue_login`, `continue_mfa` | `{}`; the person must act at the desktop |
+
+Poll the command every few seconds until `status` is `succeeded`, `failed`,
+`rejected`, `cancelled`, `expired`, `interrupted` or `requires_local_gesture`.
+A command expires after 300 seconds by default (at most 600), and one device
+holds at most 16 open commands; more answer `429`. Check
+`last_seen_at` in the device list first: a desktop that is off never claims it.
+
 Use `desktop_view` and `discover_roots` paging for actionable location/review
 IDs. `select_pair` preserves enrollment within the same server/account.
 `start_pair` with `{ workspace_id }` can refresh usable roots under an existing
@@ -215,20 +267,21 @@ Viewer or Editor access to an account, group, or an administrator-policy-gated
 
 | Method | Path | Auth / perm | Request | Response |
 |---|---|---|---|---|
-| GET | `/files` | Bearer | — | `{ files:[DriveFile] }` (actor-visible) |
-| POST | `/files` | Write | `CreateFileRequest { workspace_id, parent_id?, name, kind("file"\|"folder"), content? }` | `201 FileMutationResponse { file, receipt }` |
+| GET | `/files` | Bearer | — | `{ files:[DriveFile] }` (actor-visible, includes trashed rows; `413` above 10,000) |
+| GET | `/browse/files?scope=&limit=&cursor=` | Bearer | `scope`: `files`\|`mine`\|`shared`\|`recent`; `limit` 1–100; optional `workspace_id`, `folder_id`, `type_filter`, `owner_scope`, `modified_since`, `state_filter` | `{ files, next_cursor, scope }`; live items only. `folder_id` returns the folder and all descendants |
+| POST | `/files` | Write | `CreateFileRequest { workspace_id, parent_id?, name, kind("file"\|"folder"), content?, path? }`; text only, 2 MiB body; a taken name → `409` | `201 FileMutationResponse { file, receipt }` |
 | PATCH | `/files/{id}` | Write | `UpdateFileRequest { base_revision?, name?, parent_id?, move_to_root?, collision_policy?(keep_both\|cancel\|replace), replace_target_id?, replace_target_revision?, labels?, custom_metadata? }`; omitted policy is `keep_both`. `cancel` returns 409 without mutation; file-on-file `replace` needs both exact replacement fields plus `base_revision`, retains the destination ID/history, and trashes the source. | `FileOperationResponse { file, metadata, receipt }`; returned `file` is authoritative |
-| GET | `/files/{id}/content` | Read | — | file bytes; **NEW**: `Content-Type` by extension, `Content-Disposition: inline`, `Accept-Ranges: bytes`, `Range`→`206` |
+| GET | `/files/{id}/content` | Read | — | file bytes; `Content-Type` by extension, `Content-Disposition: inline`, `Accept-Ranges: bytes`, `Range`→`206` |
 | PUT | `/files/{id}/content` | Write | `PutContentRequest { base_revision, content }` | match→`FileMutationResponse`; stale→`409 StaleRevisionResponse { error, file_id, attempted_base_revision, current_revision, conflict_file_id, receipt }` |
-| GET | `/files/{id}/download` | Read | — | **NEW**: attachment (`Content-Disposition: attachment; filename*=…`) |
+| GET | `/files/{id}/download` | Read | — | attachment (`Content-Disposition: attachment; filename*=…`) |
 | POST | `/files/{id}/download` | Read | — | Mint a short-lived one-use file capability: `{ download_url, expires_in_seconds }` |
-| DELETE | `/files/{id}` | Write | — | **NEW**: `204`; permanent, recursive for folders, ref-counted blob cleanup |
+| DELETE | `/files/{id}` | Write | — | `204`; permanent, recursive for folders, ref-counted blob cleanup |
 | GET | `/files/{id}/preview` | Read | — | `FilePreviewResponse { preview }` |
 | POST | `/files/{id}/preview` | Read | — | Mint a short-lived reusable range-preview capability: `{ content_url, expires_in_seconds }` |
 | GET | `/files/{id}/thumbnail` | Read | — | preview PNG (`image/png`); `404` when none |
-| PUT | `/files/{id}/cover` | Write | raw image bytes (PNG/JPEG/GIF/WebP, signature-validated, ≤8 MiB) | **NEW**: `FileMutationResponse` (folder now `has_cover:true`); non-folder / empty / unsupported → `400` |
-| GET | `/files/{id}/cover` | Read | — | **NEW**: cover image bytes with detected type + `nosniff`; `404` when no cover |
-| DELETE | `/files/{id}/cover` | Write | — | **NEW**: `FileMutationResponse` (clears cover, ref-counts the blob); idempotent |
+| PUT | `/files/{id}/cover` | Write | raw image bytes (PNG/JPEG/GIF/WebP, signature-validated, ≤8 MiB) | `FileMutationResponse` (folder now `has_cover:true`); non-folder / empty / unsupported → `400` |
+| GET | `/files/{id}/cover` | Read | — | cover image bytes with detected type + `nosniff`; `404` when no cover |
+| DELETE | `/files/{id}/cover` | Write | — | `FileMutationResponse` (clears cover, ref-counts the blob); idempotent |
 | GET | `/files/{id}/metadata` | Read | — | `FileMetadata { labels:[String], custom_metadata:Json, size_bytes? }` |
 | POST | `/files/{id}/copy` | Write | `CopyFileRequest { name?, parent_id? }`: omit `parent_id` to retain the source parent; use JSON `null` for the workspace root; use a string for that destination folder. An occupied name is atomically derived as `name (copy).ext`, then `name (copy2).ext`. | `201 FileOperationResponse`; returned `file.name` and `file.parent_id` are final |
 | GET | `/files/{id}/revisions` | Read | — | `FileRevisionsResponse { revisions:[FileRevision] }` |
@@ -243,7 +296,7 @@ Viewer or Editor access to an account, group, or an administrator-policy-gated
 | POST | `/files/bulk` | Write | `BulkFileActionRequest { action("trash"\|"restore"\|"star"\|"unstar"), file_ids:[String] }` | `BulkFileActionResponse { files, receipt }` |
 | POST | `/files/{id}/trash` \| `/restore` | Write | — | `FileMutationResponse` |
 | POST | `/files/{id}/star` \| `/unstar` | Write | — | `FileMutationResponse` |
-| POST | `/workspaces/{id}/trash/empty` | Write | — | **NEW**: permanently purges only subtrees past workspace retention; returns `{ deleted:N, retained:N, retained_items:[{file_id,name}] }` |
+| POST | `/workspaces/{id}/trash/empty` | Write | — | permanently purges only subtrees past workspace retention; returns `{ deleted:N, retained:N, retained_items:[{file_id,name}] }` |
 
 `FileRevision`: `{ file_id, revision, has_content, content_bytes, created_at,
 conflict_of_revision?, pinned }`. `FileTreeNode`: `{ id, workspace_id, parent_id?,
@@ -268,7 +321,8 @@ tickets allow only a bounded number of range requests.
 | POST | `/uploads/resumable` | Write | `CreateUploadSessionRequest { workspace_id?, parent_id?, name?, path?, total_size(REQUIRED, 0..=2GiB), duplicate_policy?(keep_both\|cancel\|replace), target_file_id?, base_revision? }`; new files require workspace/name; replacements require the exact target/revision pair and derive their destination from it. | `201 UploadSessionResponse { session }` |
 | POST | `/uploads/preflight` | Write | `UploadPreflightRequest { workspace_id, parent_id?, files:[{name,size,path?}] }` (max 512 files) | Quota fit + duplicate/path conflicts before session creation |
 | GET | `/uploads/resumable/{id}` | Read (session actor) | — | `UploadSessionResponse` |
-| PUT | `/uploads/resumable/{id}` | Write (session actor) | `UploadChunkRequest { offset, content? \| content_base64?, finish? }` | `UploadChunkResponse { session, file?, receipt? }`; wrong offset→`409` |
+| PUT | `/uploads/resumable/{id}/content?offset=&finish=` | Write (session actor) | Raw `application/octet-stream`, at most 8 MiB. Preferred | `UploadChunkResponse { session, file?, receipt?, conflict? }`; wrong offset→`409` |
+| PUT | `/uploads/resumable/{id}` | Write (session actor) | `UploadChunkRequest { offset, content? \| content_base64?, finish? }`; whole JSON body at most 2 MiB | the same |
 | GET | `/workspaces/{id}/uploads` | Read | Caller-owned sessions, or all sessions for an administrator | `UploadSessionListResponse { sessions }` |
 | POST | `/uploads/resumable/{id}/cancel` | Write (session actor) | — | `UploadSessionMutationResponse { session, receipt }` |
 | POST | `/admin/uploads/cleanup` | Admin | `UploadCleanupRequest { older_than_seconds?(default 86400) }` | `UploadCleanupResponse { cleaned_sessions, receipt }` |
@@ -280,9 +334,12 @@ Preflight is advisory. A new-file session retains `keep_both` (default) or
 `cancel` through terminal completion, including concurrent uploads. `skip` is a
 legacy alias for `cancel`. Replacement requires a live regular file and both
 `target_file_id` and `base_revision`; when supplied, policy is omitted or
-`replace`. A stale target at terminal completion returns 409 with a conflict
-copy; it never silently overwrites the newer revision. Terminal retries return
+`replace`. A stale target at terminal completion returns `200` with `conflict`
+set and `file` naming the saved conflict copy; the target is not replaced. Terminal retries return
 the recorded completion outcome without creating another mutation.
+An open session reserves its declared bytes against the quota. The server cancels
+sessions that are idle for 24 hours and limits open sessions per user, workspace
+and server.
 `offset` must equal `received_bytes`; a chunk supplies **either**
 `content` (text) **or** `content_base64`, not both; `finish:true` requires
 `received_bytes == total_size` and creates the file.
@@ -295,7 +352,7 @@ the recorded completion outcome without creating another mutation.
 | GET | `/recent` | Bearer | `{ files:[DriveFile] }` |
 | GET | `/shared` | Bearer | `{ files:[DriveFile] }` (workspaces where actor is a non-owner member) |
 | GET | `/starred` | Bearer | `{ files:[DriveFile] }` |
-| GET | `/activity` | Bearer | **CHANGED**: `{ activity:[Activity { id, kind, actor, target_id?, created_at }] }`, now scoped to the actor's visible workspaces |
+| GET | `/activity` | Bearer | `{ activity:[Activity { id, kind, actor, target_id?, created_at }] }`, now scoped to the actor's visible workspaces |
 
 ## Notifications
 
@@ -323,8 +380,14 @@ related_type?, related_id?, read_at?, created_at }`.
 | PUT | `/sync/files/{id}/delta` | Write | `DeltaContentRequest { base_revision, chunk_size, operations:[Copy{source_index} \| Data{content?,content_base64?}], expected_content_sha256? }` → `DeltaContentResponse { file, receipt, delta }`; stale base → `409` conflict copy; current in-memory base/reconstruction cap is 32 MiB, so use resumable full-content upload for larger files |
 | GET | `/sync/changes`, `/sync/workspaces/{id}/changes` | Bearer | `SyncChangesResponse { cursor, next_cursor, changes:[SyncChange] }` |
 | GET | `/sync/conflicts` | Bearer | `SyncConflictsResponse { conflicts:[SyncConflict] }` |
+| GET | `/sync/roots/page?cursor=&limit=` | Bearer | `{ roots, next_cursor }`, at most 50 a page; use it when the user has many roots |
+| POST | `/sync/roots/revalidate` | Bearer | `{ root_ids }`, at most 100 → `{ roots, revoked_ids, replacements }` |
 | GET | `/sync/roots` | Bearer | `SyncRootsResponse { roots:[SyncRoot] }`; each current full-workspace or item-grant root includes opaque `id`, role, action capabilities, and `access_generation` |
 | GET | `/sync/roots/{root_id}/manifest?access_generation=N` | Bearer | `SyncRootManifestResponse { root, mode, next_cursor, files }`; `N` is required, canonical positive unsigned integer with no leading zero, taken from the listed root's `access_generation`; mode is `scoped_desktop_sync` for an item-grant root or `full_desktop_sync` otherwise |
+
+The bundled `shellx-drive-sync sync-once` command is a headless reference client,
+not the desktop app. [API.md](../../docs/public/API.md#sync-api) lists its
+options.
 
 Root discovery is an authenticated ordinary-actor view: it includes only roots
 currently resolved for that actor, never public share or Drop grants. Treat
@@ -342,35 +405,43 @@ uploaded_bytes, reconstructed_bytes, content_sha256, created_at }`.
 
 | Method | Path | Auth | Request | Response |
 |---|---|---|---|---|
-| POST | `/shares` | Write | `CreateShareRequest { file_id, password, expires_in_seconds, notify_email? }` (`file_id` = file OR folder id; `password:""` = none — default policy `link_password_required:false` ALLOWS passwordless links; an admin can PATCH it to `true`, which then rejects empty with 400; `expires_in_seconds<=0` = **never expires** only when workspace policy explicitly has `allow_never_expire:true`, otherwise the request is rejected; permanent links are not capped by `max_link_ttl_seconds`). `notify_email` records legacy capture-outbox metadata; deliver the share link through an approved channel and confirm recipient delivery there. | `CreateShareResponse { share:ShareLink, receipt }` |
+| POST | `/shares` | Write | `CreateShareRequest { file_id, password, expires_in_seconds, notify_email?, allow_download?, recipient_note?, max_uses? }` (a password has at least 12 characters; `file_id` = file OR folder id; `password:""` = none — default policy `link_password_required:false` ALLOWS passwordless links; an admin can PATCH it to `true`, which then rejects empty with 400; `expires_in_seconds<=0` = **never expires** only when workspace policy explicitly has `allow_never_expire:true`, otherwise the request is rejected; permanent links are not capped by `max_link_ttl_seconds`). `notify_email` records legacy capture-outbox metadata; deliver the share link through an approved channel and confirm recipient delivery there. | `CreateShareResponse { share:ShareLink, receipt }` |
 | GET | `/files/{id}/shares` | Write | — | `ShareListResponse { shares }` |
 | GET | `/workspaces/{id}/shares` | Write | — | `ShareListResponse` |
-| PATCH | `/shares/{id}` | Write | `UpdateShareRequest { password?, expires_in_seconds? }` | share mutation |
+| PATCH | `/shares/{id}` | Write | `UpdateShareRequest { password?, expires_in_seconds?, allow_download?, recipient_note?, clear_recipient_note?, max_uses?, clear_max_uses? }` | share mutation |
 | POST | `/shares/{id}/revoke` | Write | — | share mutation |
 | GET | `/pub/shares/{id}` | Public | `Accept: text/html` → guest page; `Accept: application/json` or `?format=json` → `PublicShareMetadata`; password via `X-Share-Password` | dual-use view; finite-use metadata claims one visit and returns a bound `access_token` |
 | GET | `/pub/shares/{id}/content` | Public | `?path=<relpath>` (folder shares); finite-use links require metadata `access_token` in `X-Share-Access-Token` plus its bound client cookie or `X-ShellX-Public-Client-Secret`; unlimited links accept direct `X-Share-Password` | raw bytes (XSS-safe + `Range`); wrong/missing proof → 401; when `allow_download=false`, only safe inline preview types are served |
 | GET | `/pub/shares/{id}/thumbnail` | Public | `?path=<relpath>` (folder shares); same finite-use token/client binding or unlimited password proof as content | capability-scoped PNG thumbnail or 404 |
+| POST | `/pub/shares/{id}/download`, `/pub/shares/{id}/preview` | Public | `{ path? }`; same proof as content | One-use download URL, or a preview URL for media, valid 120 seconds |
+| POST | `/pub/shares/{id}/download-zip` | Public | `{ base_path, paths }`; same proof as content | One-use ZIP URL |
 | POST | `/pub/shares/{id}/content` | Public | `SharePasswordRequest { password, path? }` | disk-streamed, range-capable file content (password-gated); wrong pw → 403 (legacy contract) |
 | POST | `/drops` | Write | `CreateDropRequest { workspace_id, name, password, expires_in_seconds }` | `CreateDropResponse { drop:DropLink, receipt }` |
-| GET | `/workspaces/{id}/drops` | Read | — | `DropListResponse { drops }` |
+| GET | `/workspaces/{id}/drops` | Write | — | `DropListResponse { drops }` |
 | PATCH | `/drops/{id}` | Write | `UpdateDropRequest { name?, password?, expires_in_seconds? }` | drop mutation |
 | POST | `/drops/{id}/revoke` | Write | — | drop mutation |
 | GET | `/pub/drops/{id}` | Public | — | guest upload HTML page |
-| POST | `/pub/drops/{id}/preflight` | Drop password header | — | HMAC-signed one-hour client/Drop authorization-bound grant for `X-ShellX-Drop-Access-Token`; no session or Drop metadata |
-| POST | `/pub/drops/{id}/uploads` | Drop password header | `CreatePublicDropUploadRequest { name, total_size, path?, content_type? }` | `201 PublicDropUploadResponse { session, receipt? }` |
-| PUT | `/pub/drops/{id}/uploads/{session_id}?offset=N&finish=bool` | Drop password header + bound client | `application/octet-stream` chunk (max 8 MiB) | `PublicDropUploadResponse { session, receipt? }` |
-| POST | `/pub/drops/{id}/uploads/{session_id}/cancel` | Drop password header + bound client | — | `PublicDropUploadResponse { session, receipt? }` |
+| POST | `/pub/drops/{id}/preflight` | `X-ShellX-Drop-Password-B64` (Base64) | — | HMAC-signed one-hour client/Drop authorization-bound grant for `X-ShellX-Drop-Access-Token`; no session or Drop metadata |
+| POST | `/pub/drops/{id}/uploads` | `X-ShellX-Drop-Password-B64` (Base64) | `CreatePublicDropUploadRequest { name, total_size, path?, content_type? }` | `201 PublicDropUploadResponse { session, receipt? }` |
+| PUT | `/pub/drops/{id}/uploads/{session_id}?offset=N&finish=bool` | `X-ShellX-Drop-Password-B64` (Base64) + bound client | `application/octet-stream` chunk (max 8 MiB) | `PublicDropUploadResponse { session, receipt? }` |
+| POST | `/pub/drops/{id}/uploads/{session_id}/cancel` | `X-ShellX-Drop-Password-B64` (Base64) + bound client | — | `PublicDropUploadResponse { session, receipt? }` |
 
 `ShareLink`: `{ id, file_id, kind ("file"|"folder"), expires_at (null = never
-expires), revoked, created_at, access_count, last_accessed_at? }`.
-`PublicShareMetadata`: `{ kind, name, size_bytes, updated_at, permission:"read",
-expires_at (null = never expires), requires_password, entries? }` where each `entries[]` is
-`{ path, name, kind, size_bytes, updated_at }`.
+expires), expires_in_seconds?, revoked, created_at, access_count,
+last_accessed_at?, allow_download, recipient_note?, max_uses?, uses_remaining?,
+password_required }`. Every owner response carries `password_required`: `false`
+means that anyone with the link can open it.
+`PublicShareMetadata`: `{ kind, name, size_bytes, folder_size_bytes, updated_at,
+permission:"read", expires_at (null = never expires), allow_download,
+recipient_note?, max_uses?, access_count, uses_remaining?, access_token?,
+requires_password, entries? }` where each `entries[]` is
+`{ path, name, kind, size_bytes, folder_size_bytes, updated_at }`. Without the
+right password the only field is `requires_password`.
 Entries are present for folder shares once the caller is entitled (no password,
 or correct password), and paths are relative to the shared folder root.
 Folder-share content paths resolve strictly inside the subtree (traversal /
 out-of-subtree → 404); revoked / expired shares → 404.
-`DropLink`: `{ id, workspace_id, name, expires_at, revoked,
+`DropLink`: `{ id, workspace_id, name, inbox_file_id?, expires_at, revoked,
 created_at, upload_count, last_uploaded_at? }`. Creation is validated against the
 workspace policy; a policy rejection writes no receipt.
 
@@ -382,6 +453,7 @@ workspace policy; a policy rejection writes no receipt.
 | POST | `/files/{id}/comments` | Write | `CreateCommentRequest { body }` | `CommentMutationResponse { comment, receipt }` |
 | POST | `/comments/{id}/replies` | Write | `CreateCommentReplyRequest { body }` | `CommentReplyMutationResponse { reply, receipt }` |
 | POST | `/comments/{id}/resolve` | Write | — | `CommentMutationResponse` |
+| PATCH / DELETE | `/comments/{id}`, `/comment-replies/{id}` | Author or admin | PATCH: `{ body }` | Edited row, or a tombstone |
 
 ## Folder templates
 
@@ -396,10 +468,8 @@ Item paths must be relative, non-empty, and free of `.`/`..` segments.
 
 ## Office edit bridge
 
-**v0.1.1 scope:** Online Office editing is post-v0.1.1. Leave the provider
-unconfigured and the web affordance hidden for launch. The preparatory routes
-below define later integration; they are not v0.1.1 behavior or acceptance
-evidence.
+No editor is bundled. These routes matter only when the administrator has
+configured a provider; check `GET /office/status` first.
 
 | Method | Path | Auth | Request | Response |
 |---|---|---|---|---|
@@ -423,8 +493,8 @@ returned to the Drive application DOM.
 | Method | Path | Auth | Request | Response |
 |---|---|---|---|---|
 | GET | `/workspaces/{id}/export/rclone` | Read | — | Legacy `RcloneBundle { format, workspace_id?, entries:[{path,kind,mime_type?,content?,size?}] }`. v1 embeds text-shaped bodies in JSON; it remains wire-compatible for existing text clients but is not binary-safe or suitable for large exports. |
-| POST | `/workspaces/{id}/import/rclone/preview` | Write | `RcloneBundle` | `RcloneImportPreviewResponse { dry_run, summary, actions:[{path,kind,action,bytes,message?}], receipt }` |
-| POST | `/workspaces/{id}/import/rclone` | Write | `RcloneBundle` | `RcloneImportResponse { imported:[DriveFile], summary, receipt }` |
+| POST | `/workspaces/{id}/import/rclone/preview` | Write | `RcloneBundle` plus `folder_collision_policy?` (`keep_both` or `cancel`) | `RcloneImportPreviewResponse { dry_run, summary, actions:[{path,kind,action,bytes,message?}], receipt }` |
+| POST | `/workspaces/{id}/import/rclone` | Write | `RcloneBundle` | `RcloneImportResponse { imported:[DriveFile], actions, summary, receipt }`; `actions` has the final `resolved_path` and `file_id` |
 
 ## Google Drive API subset
 
@@ -440,7 +510,7 @@ returned to the Drive application DOM.
 Single handler at `/dav/{workspace_id}` and `/dav/{workspace_id}/{path}` accepting:
 `OPTIONS` (capability headers), `PROPFIND` (`Depth: 0` returns the target only;
 the default `Depth: 1` adds direct children; `Depth: infinity` recurses through
-descendants for both workspace roots and nested folders), `GET`, `PUT`, `MKCOL`, `DELETE` (trashes),
+descendants for both workspace roots and nested folders), `GET`, `HEAD`, `PUT`, `MKCOL`, `DELETE` (trashes),
 `MOVE`, `COPY`, `LOCK`/`UNLOCK` (exclusive write locks are enforced by both
 token and lock owner). Same bearer +
 `x-shellx-actor`; Read for reads, Write for writes. `MOVE`/`COPY` reject a
@@ -466,10 +536,12 @@ and duplicate sibling names fail closed.
 | GET | `/auth/registration/status` | Public | — | `RegistrationStatusResponse { enabled:false }` in v0.1 |
 | POST | `/auth/register` | Public | `RegisterRequest { email, password }` | Reserved compatibility route; returns HTTP `403` in v0.1. Administrators create accounts; verified invitation links bind existing accounts to workspaces. |
 | POST | `/auth/login` | Public | `LoginRequest { email, password, totp_code?, recovery_code? }` | `LoginResponse`; 2FA-needed → `202` with `requires_2fa=true` |
-| POST | `/auth/logout` | Session | — | logout receipt |
-| GET | `/auth/me` | Session | — | `MeResponse { actor, is_admin }` |
+| POST | `/auth/logout` | Session | — | logout receipt; an account-wide agent revokes its own token with this |
+| GET | `/auth/me` | Session | — | `MeResponse { actor, is_admin, auth_mode, totp_enabled, account_security_available, session_management_available, notifications_available, admin_tools_available }` |
 | GET | `/auth/sessions` | Session | — | `AuthSessionListResponse { sessions }` (own sessions only) |
 | POST | `/auth/sessions/{id}/revoke` | Session | — | `AuthSessionMutationResponse` |
+| POST | `/auth/sessions/revoke-others` | Session | — | An agent call signs out all of the owner's browsers |
+| GET | `/auth/security-events` | Session | — | Own recent sign-ins |
 | POST | `/auth/password/change` | Session | `ChangePasswordRequest { current_password, new_password, totp_code?, recovery_code? }` | ok/receipt |
 | POST | `/auth/password/reset/request` | Public | `PasswordResetRequest { email }` | Generic `202 PasswordResetResponse`; at most one active token/email per enabled account, with `debug_token` only for a newly published e2e token |
 | POST | `/auth/password/reset/consume` | Public | `PasswordResetConsumeRequest { token, new_password }` | ok/receipt |
@@ -491,6 +563,13 @@ Cookie callers adopt the new HttpOnly cookie. Explicit-Bearer callers receive no
 session cookie and must adopt `replacement_token`; the other `replacement_*`
 fields describe that session.
 
+A script that must sign in with a password keeps it out of argument lists: write
+the JSON body to a mode-`0600` file, send it with `--data-binary @file`, delete
+it, and put the returned `token` straight into a private header or curl config
+file. On `202` with `requires_2fa:true`, send the same body again with
+`totp_code` or `recovery_code`. For a user's agent, prefer an account-wide
+delegation over the user's password.
+
 ### Admin-token identity session bridge
 
 A trusted external component verifies identity first, then an administrator
@@ -506,6 +585,11 @@ bounded Drive session.
 
 | Method | Path | Auth | Request | Response |
 |---|---|---|---|---|
+| GET | `/admin/workspaces` | Admin | — | Every workspace with usage |
+| DELETE | `/admin/workspaces/{id}` | Admin | — | Only an archived, empty workspace |
+| GET | `/admin/security-events` | Admin | `category`, `outcome`, `query`, `before`, `limit` | Security ledger |
+| GET | `/admin/auth/attempts` | Admin | — | Failed sign-in, share and drop password counters |
+| POST | `/admin/auth/attempts/unlock` | Admin | `{ key }` from that list | Clear one lockout |
 | GET | `/admin/summary` | Admin | — | `AdminSummary { service, totals, job_totals, recent_receipts, recent_activity }` |
 | GET | `/admin/canonical-content?limit=&cursor=&query=` | Admin | — | `CanonicalContentResponse { items:[CanonicalContentItem], next_cursor?, access_generation }`; active canonical files appear once, never once per recipient/grant. `limit`: 1–100 (default 50); `cursor`: canonical file UUID; trimmed `query`: at most 120 bytes |
 | GET | `/admin/canonical-content/{file_id}/share-details?kind=human\|guest\|ai&limit=&cursor=` | Admin | — | `CanonicalShareDetailsResponse { item, kind, entries, next_cursor?, access_generation }`; required `kind`; `limit`: 1–50 (default 25); `cursor`: canonical UUID |
@@ -513,7 +597,9 @@ bounded Drive session.
 | POST | `/admin/hosted/tenants` | Admin | `CreateHostedTenantRequest { name, owner_email, plan?, billing_status? }` | `HostedTenantResponse { tenant, receipt }` |
 | GET | `/admin/auth/users` | Admin | — | `AuthAccountListResponse { accounts }` (redacted) |
 | POST | `/admin/auth/users` | Admin | `CreateAuthAccountRequest { email, password, is_admin? }` | `AuthAccountMutationResponse { account, receipt }` |
-| PATCH | `/admin/auth/users/{email}` | Admin | `UpdateAuthAccountRequest { disabled?, is_admin?, reset_password?, reset_2fa? }` | `AuthAccountMutationResponse` |
+| PATCH | `/admin/auth/users/{email}` | Admin | `UpdateAuthAccountRequest { disabled?, is_admin?, reset_password?, reset_2fa?, confirm_email?, current_password? }`; disabling or demoting yourself needs the last two | `AuthAccountMutationResponse` |
+| POST / DELETE | `/admin/auth/users/{email}/password-reset-link` | Admin | POST: `{ expires_in_seconds? }` (300–86400, default 3600) | One-time link, returned once; DELETE revokes it. Drive does not send it |
+| POST | `/admin/email` | Admin | — | Process the capture queue now; `sent` means captured, not delivered |
 | GET | `/admin/email` | Admin | — | outbox status with opaque `email_ref`/`related_ref`; raw capability relations and bodies omitted |
 | GET | `/admin/registration-policy` | Admin | — | `RegistrationPolicyResponse { enabled:false, receipt? }` in v0.1 |
 | PATCH | `/admin/registration-policy` | Admin | `RegistrationPolicyRequest { enabled }` | Persist the disabled posture; attempts to enable return HTTP `400` until verified-email enrollment exists |
@@ -550,7 +636,7 @@ concurrent session revoke or role loss denies that response.
 | PATCH | `/admin/sandbox` | Admin | `UpdateSandboxProfileRequest { mode?, data_dir?, bind?, read_write_paths?, read_only_paths?, network_policy? }` | `SandboxProfileMutationResponse` |
 | POST | `/admin/sandbox/preview` | Admin | — | `SandboxPreviewResponse { profile, commands, unit_preview }` |
 | POST | `/admin/sandbox/apply-intent` | Admin | — | `SandboxApplyIntentResponse { profile, commands, unit_preview, receipt }` (records intent; does not mutate the host) |
-| GET | `/admin/maintenance` | Admin | — | `MaintenanceStatusResponse { maintenance, receipt }` |
+| GET | `/admin/maintenance` | Admin | — | `MaintenanceStatusResponse { maintenance }` |
 | POST | `/admin/maintenance/blobs/gc?min_age_seconds=` | Admin | — | Reference-aware orphan/temp blob sweep with counts, reclaimed bytes, and receipt |
 | GET | `/admin/support-bundle` | Admin | — | `SupportBundleResponse { bundle, receipt }` (strict operational allowlist and log metadata; excludes user content, names, paths, identities, secrets, and the richer Debug export) |
 
@@ -581,7 +667,7 @@ Responses are redacted per the contract in
 | Method | Path | Response focus |
 |---|---|---|
 | GET | `/debug/state` | `DebugState { service, data_dir, e2e_enabled }` |
-| GET | `/debug/receipts` | receipts with opaque receipt/actor/target refs |
+| GET | `/debug/receipts` | newest 1,000 receipts, newest first, with opaque receipt/actor/target refs |
 | GET | `/debug/activity` | paginated activity audit rows |
 | GET | `/debug/agent-access?limit=` | bounded redacted agent-principal, current-token, and grant-health snapshot; accepts `limit` only (1–200, default 50) |
 | GET | `/debug/app-tokens` | paginated app-token metadata without credentials |
@@ -589,7 +675,7 @@ Responses are redacted per the contract in
 | GET | `/debug/comments` | all comment threads + replies |
 | GET | `/debug/folder-templates` | template metadata, opaque refs, and content presence/size; no item bodies |
 | GET | `/debug/jobs` | background jobs + `BackgroundJobTotals { queued, running, succeeded, failed, skipped }` |
-| POST | `/debug/jobs/run` | `BackgroundJobRunResponse { processed, succeeded, failed, skipped, jobs }` |
+| POST | `/debug/jobs/run` | Run queued preview, thumbnail and index work now; the server also does it about every 4 seconds. `BackgroundJobRunResponse { processed, succeeded, failed, skipped, jobs }` |
 | GET | `/debug/previews/{id}` | preview status/dimensions/presence metadata; no preview or thumbnail body |
 | GET | `/debug/downloads` | bounded file/preview/archive capability health and counters |
 | GET | `/debug/browse` | bounded browse, page, and large-folder diagnostics without paths |

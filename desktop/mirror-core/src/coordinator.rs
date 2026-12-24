@@ -1,17 +1,24 @@
 //! Serialized lifecycle and sync-run coordination around the pure mirror planner.
 
 mod disconnect;
+mod finish_pass;
 mod pair_management;
 mod sync_run;
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 
 use crate::{
     sync_pair_id, ActivityEntry, DesktopAgentControlState, DesktopError, DesktopState, Result,
-    SyncStatus,
+    StateStore, SyncAction, SyncStatus,
 };
+pub(crate) use finish_pass::already_shared;
+use finish_pass::Unfinished;
 
 pub use disconnect::DisconnectRequest;
 
@@ -24,6 +31,29 @@ pub(super) struct CoordinatorInner {
     next_disconnect_request: u64,
     sync_cancellation: Option<(u64, u64)>,
     offline: bool,
+    notified: BTreeSet<OpenItem>,
+    unfinished: BTreeMap<String, Unfinished>,
+}
+
+/// A location and one of its reviews, or its error when there is no review ID.
+type OpenItem = (String, Option<String>);
+
+fn open_items(state: &DesktopState) -> BTreeSet<OpenItem> {
+    let selected = (state.pair.as_ref(), &state.reviews, &state.last_error);
+    let others = state
+        .inactive_pairs
+        .iter()
+        .map(|profile| (Some(&profile.pair), &profile.reviews, &profile.last_error));
+    std::iter::once(selected)
+        .chain(others)
+        .flat_map(|(pair, reviews, error)| {
+            let location = pair.map(sync_pair_id).unwrap_or_default();
+            let reviews = reviews.iter().map(|review| Some(review.id.clone()));
+            reviews
+                .chain(error.iter().map(|_| None))
+                .map(move |item| (location.clone(), item))
+        })
+        .collect()
 }
 
 /// One coherent coordinator image for a browser-facing runtime projection.
@@ -57,6 +87,8 @@ impl MirrorCoordinator {
                 next_disconnect_request: 0,
                 sync_cancellation: None,
                 offline: false,
+                notified: BTreeSet::new(),
+                unfinished: BTreeMap::new(),
             })),
         }
     }
@@ -116,6 +148,9 @@ impl MirrorCoordinator {
             cycle_order,
             active: true,
             generation,
+            cut_short: false,
+            current_item: None,
+            progress: None,
         })
     }
 
@@ -183,12 +218,9 @@ impl MirrorCoordinator {
         inner.state.last_error = Some(redact_error(&message.into()));
     }
 
-    pub fn clear_error(&self) {
-        self.inner
-            .lock()
-            .expect("mirror coordinator lock")
-            .state
-            .last_error = None;
+    pub fn clear_missing_local_folder(&self) {
+        let mut inner = self.inner.lock().expect("mirror coordinator lock");
+        inner.state.clear_missing_local_folder();
     }
 
     pub fn record_pending_remote_revocation(
@@ -203,6 +235,16 @@ impl MirrorCoordinator {
             .record_pending_remote_revocation(record, now);
     }
 
+    /// See `DesktopState::forget_rejected_session`. A sync that is still running
+    /// keeps this change when it publishes its own result.
+    pub fn forget_rejected_session(&self, server_url: &str, email: &str, bearer: &str) {
+        self.inner
+            .lock()
+            .expect("mirror coordinator lock")
+            .state
+            .forget_rejected_session(server_url, email, bearer);
+    }
+
     pub fn record_pending_candidate_session(
         &self,
         record: crate::RemoteSessionRecord,
@@ -215,9 +257,20 @@ impl MirrorCoordinator {
             .record_pending_candidate_session(record, now);
     }
 
+    /// True when something needs the person that no earlier notification
+    /// covered. Every check asks this, so an open item must not repeat; once
+    /// it is solved it is forgotten and notifies again if it comes back.
     pub fn should_notify(&self, error_is_persistent: bool) -> bool {
-        let inner = self.inner.lock().expect("mirror coordinator lock");
-        inner.state.has_any_reviews() || (error_is_persistent && inner.state.has_any_pair_error())
+        let mut inner = self.inner.lock().expect("mirror coordinator lock");
+        let open = open_items(&inner.state);
+        inner.notified.retain(|item| open.contains(item));
+        let before = inner.notified.len();
+        let is_error = |item: &OpenItem| item.1.is_none();
+        inner.notified.extend(
+            open.into_iter()
+                .filter(|item| error_is_persistent || !is_error(item)),
+        );
+        inner.notified.len() > before
     }
 }
 
@@ -227,6 +280,10 @@ pub struct SyncRun {
     cycle_order: Vec<String>,
     active: bool,
     generation: u64,
+    cut_short: bool,
+    current_item: Option<SyncAction>,
+    /// Where to save, and when the last save ended and how long it took.
+    progress: Option<(StateStore, Option<(Instant, Duration)>)>,
 }
 
 /// Exclusive guard for lifecycle work that must not race a sync or setup.

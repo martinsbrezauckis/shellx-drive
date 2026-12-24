@@ -7,8 +7,8 @@ use std::{
 
 use chrono::Utc;
 use shellx_drive_desktop_core::{
-    map_remote_paths, DesktopError, DriveHttpClient, RemoteEntry, RemoteEntryKind,
-    Result as CoreResult, SyncPair, SyncRoot,
+    download_is_current, map_remote_paths, DesktopError, DriveHttpClient, RemoteEntry,
+    RemoteEntryKind, Result as CoreResult, SyncPair, SyncRoot,
 };
 
 use super::super::staging::remote_entry_for_review;
@@ -49,6 +49,20 @@ async fn fresh_manifest(
         .map(remote_entry_for_review)
         .collect::<CoreResult<_>>()?;
     Ok((manifest.root, entries))
+}
+
+/// See `download_is_current`.
+pub(super) async fn download_is_still_current(
+    client: &DriveHttpClient,
+    token: &str,
+    pair: &SyncPair,
+    root: &SyncRoot,
+    file: &RemoteEntry,
+    path: &Path,
+) -> CoreResult<bool> {
+    let current = fresh_entries(client, token, root).await?;
+    let selected = pair.remote_root_id.as_deref();
+    Ok(download_is_current(&current, selected, file, path))
 }
 
 pub(super) async fn fresh_file_matches(
@@ -121,12 +135,11 @@ pub(super) fn parent(
         .filter(|parent| !parent.as_os_str().is_empty())
     {
         None => Ok(pair.remote_root_id.clone()),
-        Some(parent) => folders.get(parent).cloned().map(Some).ok_or_else(|| {
-            DesktopError::InvalidState(format!(
-                "Drive parent folder is unavailable for {}",
-                path.display()
-            ))
-        }),
+        // The plan had this folder, so it was moved or trashed since.
+        Some(parent) => match folders.get(parent) {
+            Some(id) => Ok(Some(id.clone())),
+            None => Err(DesktopError::ChangedDuringSync),
+        },
     }
 }
 

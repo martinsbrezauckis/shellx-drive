@@ -22,6 +22,8 @@ Pairing requires an empty base, preserving pre-existing data. Files inside
 managed roots must be independent
 regular files. Symbolic links, reparse points, and filesystem hard links remain
 in **Needs review** until replaced with ordinary copied files for syncing.
+Files and folders whose name begins with a dot, and Office owner files whose
+name begins with `~$`, are not synced: Drive leaves them where they are.
 
 ## Verify and install
 
@@ -65,9 +67,10 @@ existing connection**.
 Select a server to manage it. Use **Edit server** to rename it, change its sync
 check interval, or choose a new empty local folder with **Browse…**. Confirm the
 fresh sync before saving: files stay in the old folder, and Drive starts syncing
-in the new folder. Resolve pending file reviews before replacing a folder. Use
-**Update sign-in** to renew that same account's session while retaining its
-folder and sync settings.
+in the new folder. Resolve pending file reviews before replacing a folder. If the
+old folder is missing, you can replace it with reviews still open; they end with
+that change. Use **Update sign-in** to renew that same account's session while
+retaining its folder and sync settings.
 
 Each connection supports up to 100 selected locations with non-overlapping
 child folders, each with its own baseline, activity, review state, and access
@@ -91,18 +94,18 @@ check interval. The initial interval is **20 seconds**; choose 20 seconds,
 its own value. The interval is the delay between sync checks after a pass
 finishes. Offline retries wait at least one minute.
 
-The third tab, **History**, combines activity across connections. Filter by
-connection and account, time frame, or search text, and use the page controls
-to browse retained activity.
+The third tab, **History**, combines activity across connections. Choose a
+connection, listed with its friendly name and account, then filter by time
+frame or search text. Use the page controls to browse retained activity.
 
 ## Understand status
 
 | Status | Meaning and action |
 | --- | --- |
 | **Synced** | The last complete comparison converged. |
-| **Syncing** | A serialized sync pass is active; wait for it to finish. |
+| **Syncing** | Files are being compared or copied. It stays between two sync checks while files keep changing; wait for **Synced**. |
 | **Paused** | Automatic transfers are paused; select **Resume sync** when ready. |
-| **Offline** | Local edits remain local; restore network and use **Retry now**. |
+| **Offline** | Local edits remain local; restore network and use **Retry connection**. |
 | **Needs reconnect** | Select **Reconnect** to sign in again. Pairing and local files are retained. |
 | **Needs review** | Drive detected a conflict, deletion, or unsafe path. Choose the explicit review action. |
 | **Error** | Follow the displayed bounded recovery step. Destructive choices require explicit review confirmation. |
@@ -132,8 +135,19 @@ operation. Server-update controls are reserved for server administrators.
 
 ## Conflicts, deletion, and offline work
 
-Simultaneous edits preserve both bodies and enter **Needs review**. Deletions
-require explicit confirmation, including folder deletion. While
+Simultaneous edits preserve both bodies and enter **Needs review**.
+When a file changes both on this computer and in Drive, your folder keeps both
+versions: `report.txt` is yours, and `report (Drive conflict <date>).txt` is the
+one from Drive. To keep both, rename yours, give the Drive version the original
+name `report.txt`, and choose **Recheck review**. To keep only the Drive version,
+move yours out of the Drive folder instead of renaming it. To keep only yours,
+first keep only the Drive version, choose **Sync now**, and copy your file over
+`report.txt` once the status is **Synced**. If you only rename, move or delete
+yours, the version from Drive comes back as `report.txt` with the next sync, and
+the conflict copy stays as one more file. Deleting only the conflict copy does
+not settle the conflict.
+
+Deletions require explicit confirmation, including folder deletion. While
 offline, keep edits inside the managed local root, reconnect, and let Drive compare
 before editing the same paths elsewhere. Use the app's reconnect, review, or
 removal flow while preserving client state and Credential Manager entries.

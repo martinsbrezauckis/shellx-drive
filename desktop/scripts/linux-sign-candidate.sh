@@ -38,6 +38,9 @@ mapfile -t appimages < <("$TOOL_FIND" "$output" -maxdepth 1 -type f -name '*.App
 mapfile -t debs < <("$TOOL_FIND" "$output" -maxdepth 1 -type f -name '*.deb' -print)
 [[ ${#appimages[@]} == 1 && ${#debs[@]} == 1 ]] || linux_release_fail "output must have one AppImage and one Debian package"
 appimage="${appimages[0]}"; deb="${debs[0]}"; appimage_updater_signature="$appimage.sig"; deb_updater_signature="$deb.sig"
+# The contents are checked, without running them, before this script signs or hands on anything.
+layout_observation="$output/linux-package-layout-observation.v1.json"
+"$TOOL_PYTHON3" -I /dev/fd/103 --deb "$deb" --appimage "$appimage" --dpkg-deb "$TOOL_DPKG_DEB" --unsquashfs "$TOOL_UNSQUASHFS" --work-root "$output" --out "$layout_observation"
 linux_release_sign_debian_package "$TOOL_DPKG_SIG" "$deb" "$SHELLX_DRIVE_LINUX_RELEASE_KEY_FINGERPRINT"
 deb_status="$(linux_release_verify_debian_package "$TOOL_DPKG_SIG" "$deb" 2>&1)" || linux_release_fail "Debian signature did not verify"
 "$TOOL_GREP" -Fqi "$SHELLX_DRIVE_LINUX_RELEASE_KEY_FINGERPRINT" <<<"$deb_status" || linux_release_fail "Debian signer identity drifted"
@@ -51,8 +54,6 @@ linux_release_require_regular "$appimage_updater_signature" "AppImage Tauri upda
 linux_release_require_regular "$deb_updater_signature" "Debian Tauri updater signature"
 "$TOOL_TAURI_UPDATER_VERIFIER" --config /dev/fd/110 --installer "$appimage" --signature "$appimage_updater_signature"
 "$TOOL_TAURI_UPDATER_VERIFIER" --config /dev/fd/110 --installer "$deb" --signature "$deb_updater_signature"
-layout_observation="$output/linux-package-layout-observation.v1.json"
-"$TOOL_PYTHON3" -I /dev/fd/103 --deb "$deb" --appimage "$appimage" --dpkg-deb "$TOOL_DPKG_DEB" --unsquashfs "$TOOL_UNSQUASHFS" --work-root "$output" --out "$layout_observation"
 "$TOOL_RM" -rf -- "$output/build-target" "$output/debian-verifier-resources" "$GENERATED_TAURI_CONFIG"
 manifest="$output/linux-candidate-manifest.v1.json"
 "$TOOL_NODE" /dev/fd/104 --source-commit "$ADMISSION_SOURCE_COMMIT" --source-tree "$ADMISSION_SOURCE_TREE" --appimage "$appimage" --deb "$deb" --appimage-updater-signature "$appimage_updater_signature" --deb-updater-signature "$deb_updater_signature" --release-key-fingerprint "$SHELLX_DRIVE_LINUX_RELEASE_KEY_FINGERPRINT" --out "$manifest"

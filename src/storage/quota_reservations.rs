@@ -73,9 +73,7 @@ pub(super) fn enforce_workspace_quota_with_reservations(
         .and_then(|value| value.checked_add(additional_bytes))
         .ok_or_else(|| ApiError::Validation("workspace quota usage overflow".to_string()))?;
     if projected > quota_bytes {
-        return Err(ApiError::Validation(format!(
-            "quota exceeded: {projected} bytes including active upload reservations would exceed workspace quota {quota_bytes} bytes"
-        )));
+        return Err(ApiError::workspace_full());
     }
     Ok(())
 }

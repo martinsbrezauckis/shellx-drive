@@ -30,10 +30,11 @@ pub(super) use provenance::read_v2_backup_metadata_for_state;
 const V2_SIDECAR_LIMIT: u64 = 64 * 1024;
 const V2_SIDECAR_KEY_BYTES: usize = 32;
 const V2_INCOMPLETE_MARKER_SUFFIX: &str = ".v2-incomplete";
-/// Per-request metadata budget, charged before each candidate file open.
-const MAX_BACKUP_CATALOG_METADATA_BYTES: u64 = 16 * 1024 * 1024;
-/// Conservative manifest, integrity-envelope, and framing charge for a
-/// sidecar-less portable archive.
+/// Per-request metadata budget, charged before each candidate is read. It has
+/// room for one archive with the largest permitted manifest.
+const MAX_BACKUP_CATALOG_METADATA_BYTES: u64 = 48 * 1024 * 1024;
+/// Smallest charge for a sidecar-less portable archive: a usual manifest, the
+/// integrity envelope, and framing. A larger manifest is charged at its size.
 const V2_PORTABLE_METADATA_WORK_BYTES: u64 = 2 * 1024 * 1024;
 /// The single retention worker can scan the full documented item ceiling.
 const MAX_RETENTION_CATALOG_METADATA_BYTES: u64 =
@@ -190,7 +191,9 @@ pub(super) fn list_v2_backup_metadata_from_paths(
                 continue;
             }
         }
-        budget.reserve(V2_PORTABLE_METADATA_WORK_BYTES)?;
+        let manifest_bytes =
+            backup_v2::portable_manifest_bytes(path, backup_v2::V2Limits::default());
+        budget.reserve(manifest_bytes.max(V2_PORTABLE_METADATA_WORK_BYTES))?;
         match read_portable_metadata(path) {
             Ok(Some(metadata)) if metadata.backup_id == backup_id => backups.push(metadata),
             Ok(Some(_)) => tracing::warn!(
@@ -657,6 +660,15 @@ mod tests {
             error,
             ApiError::PayloadTooLarge(message) if message.contains("metadata scan")
         ));
+    }
+
+    #[test]
+    fn listing_budget_covers_an_archive_with_the_largest_manifest() {
+        let mut budget = CatalogMetadataBudget::default();
+        budget
+            .reserve(backup_v2::V2Limits::default().max_manifest_bytes)
+            .unwrap();
+        budget.reserve(8 * V2_PORTABLE_METADATA_WORK_BYTES).unwrap();
     }
 
     #[test]

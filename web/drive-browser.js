@@ -122,7 +122,7 @@
   function typeGroup(file) {
     if (file?.kind === "folder") return "folders";
     const ext = extension(file);
-    if (["doc", "docx", "md", "odt", "rtf", "txt"].includes(ext)) return "docs";
+    if (["doc", "docx", "md", "odp", "odt", "ppt", "pptx", "rtf", "txt"].includes(ext)) return "docs";
     if (["csv", "ods", "xls", "xlsx"].includes(ext)) return "sheets";
     if (ext === "pdf") return "pdfs";
     if (["bmp", "gif", "jpeg", "jpg", "png", "webp"].includes(ext)) return "images";

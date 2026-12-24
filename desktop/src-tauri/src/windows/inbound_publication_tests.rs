@@ -14,6 +14,7 @@ use std::{
 use super::verified_staging::{move_verified_staged_file, VerifiedStagedFile};
 
 use super::*;
+use shellx_drive_desktop_core::{MirrorCoordinator, SyncRootKind, SyncRootRole};
 
 #[path = "inbound_recovery_tests.rs"]
 mod recovery;
@@ -83,84 +84,26 @@ fn root_level_staged_payload_reuses_its_verified_batch_directory() {
     assert!(batch.path().is_dir());
 }
 
-fn witness_precondition() -> FolderMovePrecondition {
-    let identity = WindowsDirectoryIdentity::windows(42, [7; 16]);
-    FolderMovePrecondition {
-        identity: identity.clone(),
-        entries: BTreeMap::from([(
-            PathBuf::new(),
-            shellx_drive_desktop_core::FolderMoveEntry {
-                content_hash: None,
-                is_directory: true,
-                directory_identity: Some(identity),
-            },
-        )]),
-        remote_witness: None,
-    }
-}
-
-#[test]
-fn executor_preflight_witness_mismatch_runs_no_native_folder_move() {
-    let moved = Cell::new(false);
-    let precondition = witness_precondition();
-    let outcome = execute_inbound_folder_move_preflight(
-        Path::new("P"),
-        Path::new("Q"),
-        &precondition,
-        false,
-        || {
-            moved.set(true);
-            Ok(())
-        },
-    )
-    .unwrap();
-    assert!(!moved.get());
-    assert!(matches!(
-        outcome,
-        NonDeleteExecution::NeedsReview(reviews)
-            if reviews.len() == 1
-                && reviews[0].id.contains("drive-preflight")
-                && reviews[0].descendant_count == 0
-    ));
-}
-
-#[test]
-fn executor_postflight_witness_mismatch_stops_descendant_and_baseline_work() {
-    let root_moved = Cell::new(false);
-    let descendant_or_baseline_advanced = Cell::new(false);
-    let precondition = witness_precondition();
-    let root_outcome = execute_inbound_folder_move_preflight(
-        Path::new("P"),
-        Path::new("Q"),
-        &precondition,
-        true,
-        || {
-            root_moved.set(true);
-            Ok(())
-        },
-    )
-    .unwrap();
-    assert!(matches!(root_outcome, NonDeleteExecution::Complete));
-    assert!(root_moved.get());
-
-    match finish_inbound_folder_move_postflight(
-        Path::new("P"),
-        Path::new("Q"),
-        &precondition,
-        false,
-    ) {
-        NonDeleteExecution::NeedsReview(reviews) => {
-            assert_eq!(reviews.len(), 1);
-            assert!(reviews[0].id.contains("drive-postmove"));
-            assert!(reviews[0].summary.contains("P to Q completed"));
-        }
-        NonDeleteExecution::Complete => {
-            // The real executor only reaches descendant actions and
-            // final baseline construction on Complete.
-            descendant_or_baseline_advanced.set(true);
-        }
-    }
-    assert!(!descendant_or_baseline_advanced.get());
+/// End a pass over the files that are in the pair's folder now. Returns whether
+/// both sides were equal, and the baseline it leaves.
+fn end_pass(
+    pair: &SyncPair,
+    planned: &[RemoteEntry],
+    current: &[RemoteEntry],
+    prior: &BTreeMap<String, BaselineEntry>,
+) -> (bool, BTreeMap<String, BaselineEntry>) {
+    let coordinator = shellx_drive_desktop_core::MirrorCoordinator::new(DesktopState {
+        pair: Some(pair.clone()),
+        baseline: prior.clone(),
+        ..DesktopState::default()
+    });
+    let local = inspect_local_tree_with_directory_identities(&pair.local_root).unwrap();
+    let mut run = coordinator.begin_run().unwrap();
+    let complete = run
+        .finish_pass(planned, current, &local, Utc::now())
+        .expect("a change during a pass is no failure");
+    assert!(run.state().reviews.is_empty() && run.state().last_error.is_none());
+    (complete, run.state().baseline.clone())
 }
 
 #[test]
@@ -308,7 +251,7 @@ fn verified_staged_handle_rejects_writers_through_native_publication() {
 }
 
 #[test]
-fn replacement_race_keeps_local_bytes_and_returns_needs_review() {
+fn replacement_race_keeps_local_bytes_and_asks_nobody() {
     let parent = TestDirectory::new("replacement-race");
     let root = parent.path().join("pair");
     fs::create_dir(&root).unwrap();
@@ -326,10 +269,9 @@ fn replacement_race_keeps_local_bytes_and_returns_needs_review() {
         &replacement,
         &precondition,
         &boundary,
-    )
-    .unwrap();
+    );
 
-    assert!(matches!(outcome, DownloadPublication::NeedsReview { .. }));
+    assert!(matches!(outcome, Err(DesktopError::ChangedDuringSync)));
     assert_eq!(
         fs::read(&destination).unwrap(),
         b"local-edit-after-download"
@@ -337,35 +279,120 @@ fn replacement_race_keeps_local_bytes_and_returns_needs_review() {
     assert_eq!(fs::read(&replacement).unwrap(), b"remote-body");
 }
 
+/// Files beside it were renamed, edited and deleted while it was downloaded.
 #[test]
-fn conflict_copy_publication_race_replaces_the_optimistic_review_claim() {
-    let conflict_path = Path::new("report (Drive conflict 2026-09-03 120000).bin");
-    let mut reviews = vec![ReviewItem {
-        id: "ContentConflict:report.bin".to_string(),
-        kind: ReviewKind::ContentConflict,
-        relative_path: conflict_path.to_path_buf(),
-        descendant_count: 0,
-        is_directory: false,
-        summary: "Both copies changed. The Drive copy is written beside the local copy."
-            .to_string(),
-        actions: vec![ReviewAction::OpenConflictCopies],
-    }];
+fn a_download_arrives_although_other_files_in_its_folder_change() {
+    let parent = TestDirectory::new("busy-folder");
+    let root = parent.path().join("pair");
+    fs::create_dir_all(root.join("d")).unwrap();
+    for name in ["d1.bin", "d2.bin", "d3.bin"] {
+        fs::write(root.join("d").join(name), b"synced").unwrap();
+    }
+    let relative = Path::new("d/d4.bin");
+    let destination = root.join(relative);
+    let boundary = capture_local_operation_boundary(&root, &destination).unwrap();
+    let body = staged(&root, "verified-remote.bin", b"remote-body");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::rename(root.join("d/d1.bin"), root.join("d/d1-renamed.bin")).unwrap();
+    fs::write(root.join("d/d2.bin"), b"edited here").unwrap();
+    fs::remove_file(root.join("d/d3.bin")).unwrap();
 
-    merge_conflict_copy_publication_review(
-        &mut reviews,
-        conflict_path,
-        DownloadPublication::NeedsReview {
-            review: download_race_review(conflict_path),
-        },
+    let outcome = publish_staged_download(
+        &root,
+        relative,
+        &destination,
+        &body,
+        &DownloadPrecondition::Absent,
+        &boundary,
     )
     .unwrap();
 
-    assert_eq!(reviews.len(), 1);
-    assert_eq!(reviews[0].id, "ContentConflict:report.bin");
-    assert_eq!(reviews[0].relative_path, conflict_path);
-    assert!(reviews[0].summary.contains("Local state changed"));
-    assert!(!reviews[0].summary.contains("Drive copy is written"));
-    assert_eq!(reviews[0].actions, vec![ReviewAction::OpenConflictCopies]);
+    assert!(matches!(outcome, DownloadPublication::Published));
+    assert_eq!(fs::read(&destination).unwrap(), b"remote-body");
+}
+
+/// Drive renamed the folder and moved one file out of it. An edit and a new
+/// file here move along.
+#[test]
+fn a_folder_that_drive_renamed_moves_with_everything_in_it() {
+    let parent = TestDirectory::new("renamed-folder");
+    let root = parent.path().join("pair");
+    fs::create_dir_all(root.join("c")).unwrap();
+    fs::write(root.join("c/c1.bin"), b"moved out").unwrap();
+    fs::write(root.join("c/c2.bin"), b"synced").unwrap();
+    let row = |id: &str, parent: Option<&str>, name: &str, revision| {
+        let folder = id == "folder";
+        let synced = (!folder).then(|| entry(&root, &Path::new("c").join(name)));
+        RemoteEntry {
+            id: id.to_string(),
+            parent_id: parent.map(str::to_string),
+            name: name.to_string(),
+            kind: if folder {
+                RemoteEntryKind::Folder
+            } else {
+                RemoteEntryKind::File
+            },
+            revision,
+            content_hash: synced.as_ref().and_then(|entry| entry.content_hash.clone()),
+            size_bytes: synced.map(|entry| entry.size_bytes),
+            trashed: false,
+        }
+    };
+    let synced = [
+        row("folder", None, "c", 1),
+        row("one", Some("folder"), "c1.bin", 1),
+        row("two", Some("folder"), "c2.bin", 1),
+    ];
+    let current = [
+        row("folder", None, "c-ren", 2),
+        row("one", None, "c1.bin", 2),
+        synced[2].clone(),
+    ];
+    let pair = SyncPair {
+        server_url: "https://drive.example.test".to_string(),
+        account_email: "owner@example.test".to_string(),
+        workspace_id: "workspace".to_string(),
+        workspace_name: "Workspace".to_string(),
+        remote_root_id: None,
+        remote_root_name: None,
+        local_root: root.clone(),
+        local_root_identity: None,
+    };
+    let (complete, baseline) = end_pass(&pair, &synced, &synced, &BTreeMap::new());
+    assert!(complete);
+    fs::write(root.join("c/c2.bin"), b"edited here").unwrap();
+    fs::write(root.join("c/mine.txt"), b"only here").unwrap();
+
+    let local = inspect_local_tree_with_directory_identities(&root).unwrap();
+    let plan = shellx_drive_desktop_core::plan_reconciliation(
+        &baseline,
+        None,
+        &current,
+        &local.entries,
+        Utc::now(),
+    )
+    .unwrap();
+    assert!(plan.reviews.is_empty(), "{:?}", plan.reviews);
+    for action in &plan.actions {
+        if let SyncAction::MoveLocal {
+            from,
+            to,
+            precondition,
+            folder_precondition,
+            ..
+        } = action
+        {
+            match folder_precondition {
+                Some(folder) => move_unchanged_local_folder(&root, from, to, precondition, folder),
+                None => move_unchanged_local_path(&root, from, to, precondition),
+            }
+            .unwrap();
+        }
+    }
+    assert!(!root.join("c").exists());
+    assert_eq!(fs::read(root.join("c1.bin")).unwrap(), b"moved out");
+    assert_eq!(fs::read(root.join("c-ren/c2.bin")).unwrap(), b"edited here");
+    assert_eq!(fs::read(root.join("c-ren/mine.txt")).unwrap(), b"only here");
 }
 
 #[test]
@@ -447,10 +474,9 @@ fn replacement_refuses_a_reparse_target_without_touching_its_target() {
         &replacement,
         &precondition,
         &boundary,
-    )
-    .unwrap();
+    );
 
-    assert!(matches!(outcome, DownloadPublication::NeedsReview { .. }));
+    assert!(matches!(outcome, Err(DesktopError::ChangedDuringSync)));
     assert_eq!(fs::read(&outside).unwrap(), b"outside-bytes");
     assert_eq!(fs::read(&replacement).unwrap(), b"remote-body");
 }
@@ -498,24 +524,18 @@ fn verified_baseline_persists_checked_directory_identity_for_future_moves() {
         local_root: root.clone(),
         local_root_identity: None,
     };
-    let baseline = verify_and_build_baseline(
-        &pair,
-        &[RemoteEntry {
-            id: "folder".to_string(),
-            parent_id: None,
-            name: "Projects".to_string(),
-            kind: RemoteEntryKind::Folder,
-            revision: 1,
-            content_hash: None,
-            size_bytes: None,
-            trashed: false,
-        }],
-        &BTreeMap::new(),
-    )
-    .unwrap();
-    let BaselineFinalization::Complete(baseline) = baseline else {
-        panic!("a new folder must establish its first checked identity");
-    };
+    let listing = [RemoteEntry {
+        id: "folder".to_string(),
+        parent_id: None,
+        name: "Projects".to_string(),
+        kind: RemoteEntryKind::Folder,
+        revision: 1,
+        content_hash: None,
+        size_bytes: None,
+        trashed: false,
+    }];
+    let (complete, baseline) = end_pass(&pair, &listing, &listing, &BTreeMap::new());
+    assert!(complete);
     assert_eq!(
         baseline["folder"].directory_identity,
         Some(capture_directory_identity(&root, Path::new("Projects")).unwrap())
@@ -548,11 +568,8 @@ fn finalization_refuses_a_recreated_folder_and_keeps_the_prior_baseline() {
         size_bytes: None,
         trashed: false,
     }];
-    let BaselineFinalization::Complete(prior) =
-        verify_and_build_baseline(&pair, &remote, &BTreeMap::new()).unwrap()
-    else {
-        panic!("initial checked baseline must complete");
-    };
+    let (complete, prior) = end_pass(&pair, &remote, &remote, &BTreeMap::new());
+    assert!(complete, "initial checked baseline must complete");
     let original_identity = prior["folder"]
         .directory_identity
         .clone()
@@ -567,24 +584,19 @@ fn finalization_refuses_a_recreated_folder_and_keeps_the_prior_baseline() {
         original_identity
     );
 
-    let result = verify_and_build_baseline(&pair, &remote, &prior).unwrap();
-    assert!(matches!(
-        result,
-        BaselineFinalization::NeedsReview(ReviewItem {
-            relative_path,
-            is_directory: true,
-            descendant_count: 0,
-            ..
-        }) if relative_path == Path::new("Projects")
-    ));
-    // `verify_and_build_baseline` only received an immutable prior
-    // map, and the local replacement remains untouched for review.
-    assert_eq!(prior["folder"].directory_identity, Some(original_identity));
+    // The next plan asks about it, see the core test of the same rule.
+    let (complete, baseline) = end_pass(&pair, &remote, &remote, &prior);
+    assert!(!complete);
+    assert_eq!(baseline, prior);
+    assert_eq!(
+        baseline["folder"].directory_identity,
+        Some(original_identity)
+    );
     assert!(root.join("Projects").is_dir());
 }
 
 #[test]
-fn finalization_reports_an_intermediate_folder_move_when_drive_moves_again() {
+fn a_completed_folder_move_is_recorded_when_drive_moves_the_folder_again() {
     let parent = TestDirectory::new("finalization-folder-moved-again");
     let root = parent.path().join("pair");
     fs::create_dir(&root).unwrap();
@@ -623,26 +635,20 @@ fn finalization_reports_an_intermediate_folder_move_when_drive_moves_again() {
         trashed: false,
     }];
 
-    let result = verify_and_build_baseline(&pair, &remote, &prior).unwrap();
-    assert!(matches!(
-        result,
-        BaselineFinalization::NeedsReview(ReviewItem {
-            relative_path,
-            descendant_count: 0,
-            is_directory: true,
-            summary,
-            ..
-        }) if relative_path == Path::new("Q")
-            && summary.contains("from P to Q completed")
-            && summary.contains("again to R")
-    ));
-    assert_eq!(prior["folder"].directory_identity, Some(identity));
+    // The pass moved the folder from P to Q, as planned.
+    let mut planned = remote.clone();
+    (planned[0].name, planned[0].revision) = ("Q".to_string(), 2);
+    let (complete, baseline) = end_pass(&pair, &planned, &remote, &prior);
+    assert!(!complete);
+    assert_eq!(baseline["folder"].relative_path, Path::new("Q"));
+    assert_eq!(baseline["folder"].revision, 2);
+    assert_eq!(baseline["folder"].directory_identity, Some(identity));
     assert!(root.join("Q").is_dir());
     assert!(!root.join("R").exists());
 }
 
 #[test]
-fn finalization_reports_moved_again_when_new_drive_path_has_a_local_collision() {
+fn a_folder_moved_again_onto_a_local_item_leaves_both_in_place() {
     let parent = TestDirectory::new("finalization-folder-moved-again-collision");
     let root = parent.path().join("pair");
     fs::create_dir(&root).unwrap();
@@ -682,21 +688,14 @@ fn finalization_reports_moved_again_when_new_drive_path_has_a_local_collision() 
         trashed: false,
     }];
 
-    let result = verify_and_build_baseline(&pair, &remote, &prior).unwrap();
-    assert!(matches!(
-        result,
-        BaselineFinalization::NeedsReview(ReviewItem {
-            relative_path,
-            descendant_count: 0,
-            is_directory: true,
-            summary,
-            ..
-        }) if relative_path == Path::new("Q")
-            && summary.contains("from P to Q completed")
-            && summary.contains("again to R")
-            && summary.contains("already occupied by a different local item")
-    ));
-    assert_eq!(prior["folder"].directory_identity, Some(identity));
+    // The pass moved the folder from P to Q, as planned.
+    let mut planned = remote.clone();
+    (planned[0].name, planned[0].revision) = ("Q".to_string(), 2);
+    let (complete, baseline) = end_pass(&pair, &planned, &remote, &prior);
+    assert!(!complete);
+    assert_eq!(baseline["folder"].relative_path, Path::new("Q"));
+    assert_eq!(baseline["folder"].revision, 2);
+    assert_eq!(baseline["folder"].directory_identity, Some(identity));
     assert!(root.join("Q").is_dir());
     assert_eq!(fs::read(root.join("R")).unwrap(), b"different local item");
 }
@@ -769,11 +768,11 @@ fn finalization_allows_a_remote_child_body_update_when_folder_identity_is_stable
         },
     ];
 
-    let BaselineFinalization::Complete(baseline) =
-        verify_and_build_baseline(&pair, &remote, &prior).unwrap()
-    else {
-        panic!("a remote child body update must not look like a folder identity swap");
-    };
+    let (complete, baseline) = end_pass(&pair, &remote, &remote, &prior);
+    assert!(
+        complete,
+        "a remote child body update must not look like a folder identity swap"
+    );
     assert_eq!(baseline["folder"].directory_identity, Some(folder_identity));
     assert_eq!(baseline["child"].content_hash, body.content_hash);
 }
@@ -1080,4 +1079,228 @@ fn native_moves_refuse_a_reparse_parent_without_creating_outside_children() {
     assert_eq!(fs::read(root.join("before.txt")).unwrap(), b"baseline");
     assert!(!outside.join("Projects").exists());
     assert!(!outside.join("after.txt").exists());
+}
+
+/// “k” was renamed here after the plan was made. The pass ends there, and makes
+/// no second folder under the old name.
+#[tokio::test]
+async fn nothing_goes_into_a_folder_that_was_renamed_meanwhile() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    std::fs::create_dir(root.join("k-here-name")).unwrap();
+    let pair = SyncPair {
+        server_url: "https://drive.example.test".to_string(),
+        account_email: "owner@example.test".to_string(),
+        workspace_id: "workspace".to_string(),
+        workspace_name: "Workspace".to_string(),
+        remote_root_id: None,
+        remote_root_name: None,
+        local_root: root.clone(),
+        local_root_identity: None,
+    };
+    let row = |id: &str, kind, parent: Option<&str>, name: &str| RemoteEntry {
+        id: id.to_string(),
+        parent_id: parent.map(str::to_string),
+        name: name.to_string(),
+        kind,
+        revision: 1,
+        content_hash: Some("hash".to_string()),
+        size_bytes: Some(4),
+        trashed: false,
+    };
+    let remote = [
+        row("k", RemoteEntryKind::Folder, None, "k"),
+        row("sub", RemoteEntryKind::Folder, Some("k"), "sub"),
+        row("file", RemoteEntryKind::File, Some("k"), "k3.bin"),
+    ];
+    let folder = SyncAction::EnsureLocalDirectory {
+        remote_id: "sub".to_string(),
+        relative_path: "k/sub".into(),
+    };
+    let file = SyncAction::Download {
+        remote_id: "file".to_string(),
+        relative_path: "k/k3.bin".into(),
+        revision: 1,
+        precondition: DownloadPrecondition::Absent,
+    };
+    let coordinator = MirrorCoordinator::new(DesktopState {
+        pair: Some(pair.clone()),
+        ..DesktopState::default()
+    });
+    // Nothing listens there: both steps end before the first request.
+    let client = DriveHttpClient::new("https://127.0.0.1:9").unwrap();
+    let sync_root = SyncRoot {
+        id: "workspace-owner".to_string(),
+        kind: SyncRootKind::Workspace,
+        workspace_id: "workspace".to_string(),
+        root_file_id: None,
+        grant_id: None,
+        owner_label: "Owner".to_string(),
+        role: SyncRootRole::Owner,
+        access_generation: 1,
+        expires_at: None,
+        label: "My files".to_string(),
+    };
+    for action in [folder, file] {
+        let mut run = coordinator.begin_run().unwrap();
+        let error = execute_non_delete_actions(
+            &mut run,
+            &client,
+            "",
+            &pair,
+            &sync_root,
+            &remote,
+            &ReconcilePlan {
+                actions: vec![action],
+                ..ReconcilePlan::default()
+            },
+            &mut local_read_budget_for_sync_pass(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            run.record_refused_item(&error, &remote, Utc::now()),
+            "{error}"
+        );
+        assert_eq!(run.state().last_error, None);
+        assert!(!root.join("k").exists());
+    }
+}
+
+/// Only upper and lower case change. Windows finds the item under its new name
+/// as well, and that is no other item.
+#[test]
+fn a_name_that_changes_only_in_case_is_applied_both_ways() {
+    let parent = TestDirectory::new("case-only");
+    let root = parent.path().join("pair");
+    fs::create_dir_all(root.join("h/Report")).unwrap();
+    fs::create_dir_all(root.join("h/Empty")).unwrap();
+    fs::write(root.join("h/Report/one.txt"), b"one").unwrap();
+    fs::write(root.join("h/File.txt"), b"file").unwrap();
+    let rows = |change: fn(&str) -> String, revision| {
+        let row = |id: &str, parent: Option<&str>, name: &str, path: &str| {
+            let here = entry(&root, Path::new(path));
+            RemoteEntry {
+                id: id.to_string(),
+                parent_id: parent.map(str::to_string),
+                name: name.to_string(),
+                kind: if here.is_directory {
+                    RemoteEntryKind::Folder
+                } else {
+                    RemoteEntryKind::File
+                },
+                revision,
+                content_hash: here.content_hash.clone(),
+                size_bytes: (!here.is_directory).then_some(here.size_bytes),
+                trashed: false,
+            }
+        };
+        [
+            row("h", None, "h", "h"),
+            row("report", Some("h"), &change("Report"), "h/Report"),
+            row("one", Some("report"), "one.txt", "h/Report/one.txt"),
+            row("empty", Some("h"), &change("Empty"), "h/Empty"),
+            row("file", Some("h"), &change("File.txt"), "h/File.txt"),
+        ]
+    };
+    let pair = SyncPair {
+        server_url: "https://drive.example.test".to_string(),
+        account_email: "owner@example.test".to_string(),
+        workspace_id: "workspace".to_string(),
+        workspace_name: "Workspace".to_string(),
+        remote_root_id: None,
+        remote_root_name: None,
+        local_root: root.clone(),
+        local_root_identity: None,
+    };
+    let names = || {
+        let names = fs::read_dir(root.join("h")).unwrap();
+        let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names = names.collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let plan = |baseline: &BTreeMap<String, _>, remote: &[RemoteEntry]| {
+        let local = inspect_local_tree_with_directory_identities(&root).unwrap();
+        let plan = shellx_drive_desktop_core::plan_reconciliation(
+            baseline,
+            None,
+            remote,
+            &local.entries,
+            Utc::now(),
+        )
+        .unwrap();
+        assert!(plan.reviews.is_empty(), "{:?}", plan.reviews);
+        assert_eq!(plan.actions.len(), 3, "{:?}", plan.actions);
+        plan.actions
+    };
+    let synced = rows(|name| name.to_string(), 1);
+    let renamed = rows(|name| name.to_lowercase(), 2);
+    let (complete, baseline) = end_pass(&pair, &synced, &synced, &BTreeMap::new());
+    assert!(complete);
+
+    for action in plan(&baseline, &renamed) {
+        let SyncAction::MoveLocal {
+            from,
+            to,
+            precondition,
+            folder_precondition,
+            ..
+        } = action
+        else {
+            panic!("{action:?}");
+        };
+        match folder_precondition {
+            Some(folder) => move_unchanged_local_folder(&root, &from, &to, &precondition, &folder),
+            None => move_unchanged_local_path(&root, &from, &to, &precondition),
+        }
+        .unwrap();
+    }
+    assert_eq!(names(), ["empty", "file.txt", "report"]);
+    assert_eq!(fs::read(root.join("h/report/one.txt")).unwrap(), b"one");
+    let (complete, baseline) = end_pass(&pair, &renamed, &renamed, &baseline);
+    assert!(complete);
+
+    for (from, to) in [
+        ("report", "REPORT"),
+        ("empty", "Empty"),
+        ("file.txt", "File.TXT"),
+    ] {
+        fs::rename(root.join("h").join(from), root.join("h").join(to)).unwrap();
+    }
+    assert_eq!(names(), ["Empty", "File.TXT", "REPORT"]);
+    for action in plan(&baseline, &renamed) {
+        let SyncAction::MoveRemote {
+            to,
+            folder_precondition,
+            ..
+        } = action
+        else {
+            panic!("{action:?}");
+        };
+        if let Some(folder) = folder_precondition {
+            assert!(folder_move_source_still_matches(&root, &to, &folder).unwrap());
+        }
+    }
+}
+
+/// The parent was still there when the step began.
+#[test]
+fn a_planned_folder_is_made_only_in_a_parent_that_is_there() {
+    let parent = TestDirectory::new("one-folder");
+    let root = parent.path().join("pair");
+    fs::create_dir_all(root.join("k")).unwrap();
+    create_local_directory(&root, Path::new("k/sub")).unwrap();
+    create_local_directory(&root, Path::new("k/sub")).unwrap();
+    assert!(root.join("k/sub").is_dir());
+
+    require_local_parent(&root, Path::new("k/new")).unwrap();
+    fs::rename(root.join("k"), root.join("mine")).unwrap();
+    let error = create_local_directory(&root, Path::new("k/new")).unwrap_err();
+    assert!(
+        matches!(&error, DesktopError::Io(error) if error.kind() == std::io::ErrorKind::NotFound),
+        "{error}"
+    );
+    assert!(!root.join("k").exists());
 }

@@ -1,39 +1,68 @@
-# Reassessed 2026-10-08 against the locked desktop-shell graph and RustSec/OSV.
-# Only these seven active advisories have expiring, advisory-specific dispositions.
-# New advisories remain unfiltered. A passing scan is not release qualification.
-# The ten withdrawn GTK3 notices RUSTSEC-2024-0411..0420 need no ignore.
+# Reassessed 2026-12-23 against both lockfiles (osv-scanner, cargo tree per target).
+# Each active advisory has one expiring disposition. New advisories remain unfiltered.
+# A passing scan is not release qualification.
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2024-0370"
-ignoreUntil = 2026-11-07
-reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. proc-macro-error 1.0.4 enters the desktop-shell graph through Linux glib-macros 0.18.5 and gtk3-macros 0.18.2, both compile-time proc macros. Reassess before expiry or if the GTK macro graph changes."
+ignoreUntil = 2027-02-23
+reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. proc-macro-error 1.0.4 enters desktop-shell through the Linux glib-macros 0.18.5 and gtk3-macros 0.18.2 compile-time proc macros. Cannot be updated now: no patched release exists, and the GTK3 0.18 macro crates that Tauri uses on Linux require it."
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2024-0429"
-ignoreUntil = 2026-11-07
-reason = "The affected glib 0.18.5 is a local path patch with upstream PR 1343's &mut out-pointer correction; scripts/verify_glib_backport.py checks source provenance, lock resolution, and the exact patch. The five VariantStrIter iterator methods are exercised by focused tests; no unpatched registry glib is resolved. OSV matches version only and cannot recognize this backport. Reassess if source or resolution changes."
+ignoreUntil = 2027-02-23
+reason = "glib 0.18.5 is a local path patch carrying upstream PR 1343's &mut out-pointer correction; scripts/verify_glib_backport.py checks provenance, lock resolution and the exact patch. OSV matches the version only. Cannot be updated now: the fix is in glib 0.20, and the GTK3 0.18 bindings that Tauri uses on Linux require glib 0.18."
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2025-0075"
-ignoreUntil = 2026-11-07
-reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. unic-char-range 0.9.0 enters desktop-shell through tauri-utils 2.9.3 -> urlpattern 0.3.0 -> unic-ucd-ident 0.9.0. Reassess before expiry or on a Tauri graph change."
+ignoreUntil = 2027-02-23
+reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. unic-char-range 0.9.0 enters desktop-shell through tauri-utils 2.9.3 -> urlpattern 0.3.0. Cannot be updated now: no patched release exists; the crate leaves the graph only with the Tauri 2.12 desktop shell upgrade, which has not been built or tested on the three desktop platforms."
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2025-0080"
-ignoreUntil = 2026-11-07
-reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. unic-common 0.9.0 enters desktop-shell through tauri-utils 2.9.3 -> urlpattern 0.3.0 -> unic-ucd-ident 0.9.0 -> unic-ucd-version 0.9.0. Reassess before expiry or on a Tauri graph change."
+ignoreUntil = 2027-02-23
+reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. unic-common 0.9.0 enters desktop-shell through tauri-utils 2.9.3 -> urlpattern 0.3.0. Cannot be updated now: no patched release exists; the crate leaves the graph only with the Tauri 2.12 desktop shell upgrade, which has not been built or tested on the three desktop platforms."
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2025-0081"
-ignoreUntil = 2026-11-07
-reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. unic-char-property 0.9.0 enters desktop-shell through tauri-utils 2.9.3 -> urlpattern 0.3.0 -> unic-ucd-ident 0.9.0. Reassess before expiry or on a Tauri graph change."
+ignoreUntil = 2027-02-23
+reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. unic-char-property 0.9.0 enters desktop-shell through tauri-utils 2.9.3 -> urlpattern 0.3.0. Cannot be updated now: no patched release exists; the crate leaves the graph only with the Tauri 2.12 desktop shell upgrade, which has not been built or tested on the three desktop platforms."
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2025-0098"
-ignoreUntil = 2026-11-07
-reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. unic-ucd-version 0.9.0 enters desktop-shell through tauri-utils 2.9.3 -> urlpattern 0.3.0 -> unic-ucd-ident 0.9.0. Reassess before expiry or on a Tauri graph change."
+ignoreUntil = 2027-02-23
+reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. unic-ucd-version 0.9.0 enters desktop-shell through tauri-utils 2.9.3 -> urlpattern 0.3.0. Cannot be updated now: no patched release exists; the crate leaves the graph only with the Tauri 2.12 desktop shell upgrade, which has not been built or tested on the three desktop platforms."
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2025-0100"
-ignoreUntil = 2026-11-07
-reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. unic-ucd-ident 0.9.0 enters desktop-shell through tauri-utils 2.9.3 -> urlpattern 0.3.0. Reassess before expiry or on a Tauri graph change."
+ignoreUntil = 2027-02-23
+reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. unic-ucd-ident 0.9.0 enters desktop-shell through tauri-utils 2.9.3 -> urlpattern 0.3.0. Cannot be updated now: no patched release exists; the crate leaves the graph only with the Tauri 2.12 desktop shell upgrade, which has not been built or tested on the three desktop platforms."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+ignoreUntil = 2027-02-23
+reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. chrono 0.4.45 ships in the server and desktop (direct dependency, also rusqlite's chrono feature); all chrono versions are flagged. Cannot be updated now: no patched release exists, and moving to jiff or time is a code migration."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0374"
+ignoreUntil = 2027-02-23
+reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. basic-toml 0.1.10 is only a dev-dependency (trybuild2, glib compile tests) in the vendored glib crate and is not in any shipped binary. Cannot be updated now: no patched release exists, and changing the vendored crate's dependencies would break its verified source inventory."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0717"
+ignoreUntil = 2027-02-23
+reason = "RustSec INFO/unsound: tao 0.35.3 dereferences a null X11 display in raw display-handle getters on Linux/BSD, only when the backend is not Wayland and XOpenDisplay fails; the result is a desktop process crash. The desktop app already needs a working display to start. Fixed in tao 0.37.2. Cannot be updated now: the fix needs the Tauri 2.12 desktop shell upgrade, which has not been built or tested on the three desktop platforms."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+ignoreUntil = 2027-02-23
+reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. zvariant 5.14.0 ships in the Linux desktop only, through zbus 5.19.0 (keyring secret-service and notify-rust). Cannot be updated now: no patched release exists, and keyring 4.x only accepts zbus-secret-service-keyring-store 1.x, which is on zbus 5."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+ignoreUntil = 2027-02-23
+reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. zbus_names 4.3.4 ships in the Linux desktop only, through zbus 5.19.0 (keyring secret-service and notify-rust). Cannot be updated now: no patched release exists, and keyring 4.x only accepts zbus-secret-service-keyring-store 1.x, which is on zbus 5."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+ignoreUntil = 2027-02-23
+reason = "RustSec INFO/unmaintained, no disclosed vulnerability or patched version. zvariant_derive 5.14.0 is a compile-time proc macro for the Linux desktop's zbus 5.19.0 graph. Cannot be updated now: no patched release exists, and keyring 4.x only accepts zbus-secret-service-keyring-store 1.x, which is on zbus 5."

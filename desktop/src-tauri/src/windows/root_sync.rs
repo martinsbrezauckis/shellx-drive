@@ -249,11 +249,6 @@ pub(crate) async fn replace_folder_impl(
     runtime
         .ensure_disconnect_cleanup_complete()
         .map_err(user_error)?;
-    if runtime.coordinator.snapshot().has_any_reviews() {
-        return Err(
-            "Resolve this server's pending reviews before changing its local folder.".to_string(),
-        );
-    }
     let was_polling = runtime.polling_enabled.load(Ordering::Acquire);
     stop_polling(runtime);
     let result = replace_folder_transaction(app, runtime, manager, local_root).await;
@@ -285,12 +280,11 @@ async fn replace_folder_transaction(
         .try_begin()
         .map_err(user_error)?
         .ok_or_else(|| "This server started syncing again. Retry the folder change.".to_string())?;
+    manager
+        .ensure_folder_may_change(runtime)
+        .await
+        .map_err(user_error)?;
     let current = runtime.coordinator.snapshot();
-    if current.has_any_reviews() {
-        return Err(
-            "Resolve this server's pending reviews before changing its local folder.".to_string(),
-        );
-    }
     let selected_pair = current.pair.clone().ok_or_else(|| {
         "Connect this server to Drive content before changing its folder.".to_string()
     })?;
@@ -370,8 +364,6 @@ async fn replace_folder_transaction(
     manager
         .validate_local_folder(&id, &base)
         .map_err(user_error)?;
-    let _old_roots =
-        guard_configured_pair_roots(&current, &selected_pair.local_root).map_err(user_error)?;
     let mut candidate = current.clone();
     candidate.pair = None;
     candidate.inactive_pairs.clear();

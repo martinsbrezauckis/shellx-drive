@@ -10,7 +10,9 @@ fn empty_selected_folder_can_finish_without_recording_the_root_as_a_child() {
     let mut run = runtime.coordinator.begin_run().expect("sync reservation");
     let mut reads = ReadBudget::new_cycle(shellx_drive_desktop_core::sync_cycle_local_read_limit());
 
-    finish_baseline(&mut run, &mut reads, &pair, &guard, &[root]).expect("empty selected baseline");
+    let listing = [root];
+    finish_baseline(&mut run, &mut reads, &pair, &guard, &listing, &listing)
+        .expect("empty selected baseline");
 
     assert!(run.state().baseline.is_empty());
     assert!(run.state().last_successful_sync.is_some());
@@ -56,14 +58,9 @@ fn selected_folder_records_exact_matching_descendants_and_directory_identity() {
     let mut run = runtime.coordinator.begin_run().expect("sync reservation");
     let mut reads = ReadBudget::new_cycle(shellx_drive_desktop_core::sync_cycle_local_read_limit());
 
-    finish_baseline(
-        &mut run,
-        &mut reads,
-        &pair,
-        &guard,
-        &[root, folder, file.clone()],
-    )
-    .expect("matching selected descendants");
+    let listing = [root, folder, file.clone()];
+    finish_baseline(&mut run, &mut reads, &pair, &guard, &listing, &listing)
+        .expect("matching selected descendants");
 
     let baseline = &run.state().baseline;
     assert_eq!(baseline.len(), 2);

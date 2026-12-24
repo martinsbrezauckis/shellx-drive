@@ -238,6 +238,25 @@ async fn delete_revision(
     }))
 }
 
+/// Free the content of versions that saves dropped at the version limit, with
+/// the same lock and reference check as a manual delete. A save cannot do this
+/// itself: it still holds the shared side of the lock.
+pub(crate) fn free_dropped_version_content(state: &AppState) -> ApiResult<usize> {
+    if state.storage.dropped_version_content()?.is_empty() {
+        return Ok(0);
+    }
+    let _blob_lifecycle_lock = blob::BlobLifecycleLock::acquire_exclusive(&state.data_dir())?;
+    let dropped = state.storage.dropped_version_content()?;
+    let Some((last_id, _)) = dropped.last().cloned() else {
+        return Ok(0);
+    };
+    let versions = dropped.len();
+    let hashes = dropped.into_iter().map(|(_, hash)| hash).collect();
+    super::prune_unreferenced_blobs_locked(state, hashes)?;
+    state.storage.forget_dropped_version_content(last_id)?;
+    Ok(versions)
+}
+
 async fn prune_revisions(
     State(state): State<AppState>,
     headers: HeaderMap,

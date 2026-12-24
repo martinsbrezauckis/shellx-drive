@@ -36,6 +36,7 @@ impl SyncPairState {
             reviews: state.reviews.clone(),
             activity: state.activity.clone(),
             paused: state.paused,
+            work_left: state.work_left,
             last_successful_sync: state.last_successful_sync,
             last_error: state.last_error.clone(),
         })
@@ -48,9 +49,24 @@ impl SyncPairState {
         state.reviews = self.reviews;
         state.activity = self.activity;
         state.paused = self.paused;
+        state.work_left = self.work_left;
         state.last_successful_sync = self.last_successful_sync;
         state.last_error = self.last_error;
     }
+}
+
+/// The saved error is text, so its first sentence is how it is recognised.
+const MISSING_LOCAL_FOLDER: &str = "Drive cannot find its local folder.";
+
+pub fn missing_local_folder(folder: &Path) -> DesktopError {
+    DesktopError::InvalidState(format!(
+        "{MISSING_LOCAL_FOLDER} Put it back or reconnect its disk, or choose a new folder in Edit server. Missing: {}",
+        folder.display()
+    ))
+}
+
+pub fn is_missing_local_folder(error: &str) -> bool {
+    error.starts_with(MISSING_LOCAL_FOLDER)
 }
 
 impl DesktopState {
@@ -76,6 +92,42 @@ impl DesktopState {
                 .inactive_pairs
                 .iter()
                 .any(|profile| profile.last_error.is_some())
+    }
+
+    /// Some location is not up to date: it never completed a sync, or its last
+    /// pass left work. One with reviews waits for the person instead.
+    pub fn has_work_left(&self) -> bool {
+        let selected = self.pair.iter().map(|_| {
+            let completed = self.last_successful_sync;
+            (&self.reviews, self.work_left, completed)
+        });
+        let others = self.inactive_pairs.iter().map(|other| {
+            let completed = other.last_successful_sync;
+            (&other.reviews, other.work_left, completed)
+        });
+        selected
+            .chain(others)
+            .any(|(reviews, left, completed)| reviews.is_empty() && (left || completed.is_none()))
+    }
+
+    /// The folder is gone, so no review can be decided and nothing can sync.
+    pub fn local_folder_missing(&self) -> bool {
+        self.last_error
+            .iter()
+            .chain(self.inactive_pairs.iter().flat_map(|pair| &pair.last_error))
+            .any(|error| is_missing_local_folder(error))
+    }
+
+    /// The folder check passed. A location with reviews is left out of ordinary
+    /// passes, so nothing else would end this error.
+    pub(crate) fn clear_missing_local_folder(&mut self) {
+        let others = self.inactive_pairs.iter_mut();
+        for error in others
+            .map(|pair| &mut pair.last_error)
+            .chain([&mut self.last_error])
+        {
+            error.take_if(|error| is_missing_local_folder(error));
+        }
     }
 
     /// UI-wide error copy is derived from root-local state. It must not be
@@ -126,6 +178,7 @@ impl DesktopState {
             reviews: Vec::new(),
             activity: Vec::new(),
             paused: self.paused,
+            work_left: false,
             last_successful_sync: None,
             last_error: None,
         }

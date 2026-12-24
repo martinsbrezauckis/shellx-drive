@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use chrono::Utc;
 use shellx_drive_desktop_core::{
     apply_local_path_compatibility_reviews, apply_sync_root_policy, inspect_local_tree,
-    inspect_local_tree_with_cancellation, is_path_compatibility_review, ActivityEntry,
+    inspect_local_tree_with_cancellation, remove_interrupted_transfers, ActivityEntry,
     DesktopError, DriveHttpClient, ReconcilePlan, RemoteEntry, SyncCycleBudget,
     SyncRootAccessRemovalReason, SyncRun,
 };
@@ -13,9 +13,10 @@ use tauri::{Manager, State};
 
 use super::*;
 
-mod admission;
 mod all_roots;
 mod baseline;
+#[cfg(test)]
+mod baseline_tests;
 #[cfg(test)]
 mod conflict_tests;
 mod conflicts;
@@ -27,7 +28,6 @@ mod staging;
 #[cfg(test)]
 mod tests;
 
-pub(super) use admission::validate_connection_folders;
 use all_roots::sync_all_roots;
 use conflicts::materialize_conflict_copies as materialize_conflicts;
 pub(crate) use polling::start_polling;
@@ -96,10 +96,10 @@ async fn sync_roots_pass(
     runtime
         .ensure_disconnect_cleanup_complete()
         .map_err(macos_error)?;
-    validate_connection_folders(app, runtime)
-        .await
-        .map_err(macos_error)?;
     let manager = app.state::<ConnectionManager>();
+    if let Err(error) = manager.validate_connection_folders(runtime).await {
+        return settle_result(app, runtime, Err(error));
+    }
     let _permit = manager
         .acquire_sync_permit_for(runtime)
         .await
@@ -111,7 +111,6 @@ async fn sync_roots_pass(
         .require_candidate_recovery_complete()
         .and_then(|()| runtime.ensure_disconnect_cleanup_complete())
         .map_err(macos_error)?;
-    invalidate_pending_confirmation(runtime);
     if let Err(error) = pairing::refresh_authorized_roots(runtime).await {
         return settle_root_refresh_failure(app, runtime, error);
     }
@@ -143,6 +142,9 @@ async fn sync_run(
         Some(expected),
     )?;
     guard.require_exact_pair_marker(&shellx_drive_desktop_core::PairMarker::from(&pair))?;
+    if !recheck_only {
+        remove_interrupted_transfers(&pair.local_root);
+    }
     let root = run.sync_root_for_active_pair()?.clone();
     if !root.is_available_at(Utc::now()) {
         return lifecycle::finish_stopped_root(run, &pair);
@@ -173,10 +175,10 @@ async fn sync_run(
     let mut local =
         inspect_local_tree_with_cancellation(&pair.local_root, || run.ensure_not_cancelled())?;
     guard.observe_directory_identities(&mut local, || run.ensure_not_cancelled())?;
-    let plan = apply_sync_root_policy(
+    let mut plan = apply_sync_root_policy(
         &root,
         apply_local_path_compatibility_reviews(
-            run.plan(&remote, &local.entries, Utc::now())?,
+            run.plan(&remote, &local, Utc::now())?,
             &local.issues,
         ),
         Utc::now(),
@@ -193,14 +195,8 @@ async fn sync_run(
         conflict_actions.as_deref().unwrap_or(&plan.actions),
     )?;
     if recheck_only {
-        if plan.reviews.is_empty() && !plan.requires_transfer() {
-            run.record_recheck_compatible();
-        } else if plan.reviews.is_empty() {
-            if !clear_resolved_path_review(run, &plan) {
-                run.record_recheck_pending();
-            }
-        } else {
-            lifecycle::persist_reviews(run, plan.reviews)?;
+        if run.record_recheck_plan(plan, Utc::now()) {
+            return baseline::finish(run, &pair, &guard, &remote, &remote);
         }
         return Ok(());
     }
@@ -213,13 +209,16 @@ async fn sync_run(
             &pair,
             &root.root,
             &remote,
-            &plan,
+            &mut plan,
         )
         .await?;
         run.ensure_not_cancelled()?;
+        if plan.reviews.is_empty() {
+            return Ok(());
+        }
         return lifecycle::persist_reviews(run, plan.reviews);
     }
-    let reviews = executor::execute_actions(
+    let result = executor::execute_actions(
         run,
         &guard,
         &client,
@@ -229,7 +228,11 @@ async fn sync_run(
         &remote,
         &plan.actions,
     )
-    .await?;
+    .await;
+    let reviews = match result {
+        Err(error) if run.record_refused_item(&error, &remote, Utc::now()) => Vec::new(),
+        result => result?,
+    };
     run.ensure_not_cancelled()?;
     if !reviews.is_empty() {
         return lifecycle::persist_reviews(run, reviews);
@@ -239,49 +242,12 @@ async fn sync_run(
         .await?;
     run.ensure_not_cancelled()?;
     run.refresh_active_sync_root(refreshed.root, Utc::now())?;
-    let refreshed_remote = refreshed
+    let current = refreshed
         .files
         .into_iter()
         .map(remote_entry_for_review)
         .collect::<CoreResult<Vec<_>>>()?;
-    let local =
-        inspect_local_tree_with_cancellation(&pair.local_root, || run.ensure_not_cancelled())?;
-    if !local.issues.is_empty() {
-        let plan = apply_local_path_compatibility_reviews(
-            shellx_drive_desktop_core::ReconcilePlan::default(),
-            &local.issues,
-        );
-        return lifecycle::persist_reviews(run, plan.reviews);
-    }
-    baseline::finish(run, &pair, &guard, &refreshed_remote)?;
-    run.append_active_activity(ActivityEntry {
-        at: Utc::now(),
-        direction: "Sync".to_string(),
-        relative_path: PathBuf::new(),
-        result: "macOS Drive reconciliation completed.".to_string(),
-    });
-    Ok(())
-}
-
-/// A compatibility-only review is cleared when a planning-only recheck sees
-/// safe paths again. The transfer plan stays pending for a later explicit
-/// Sync now action and no successful baseline is recorded here.
-fn clear_resolved_path_review(run: &mut SyncRun, plan: &ReconcilePlan) -> bool {
-    let resolved_path_only_review = plan.reviews.is_empty()
-        && plan.requires_transfer()
-        && !run.state().reviews.is_empty()
-        && run.state().reviews.iter().all(is_path_compatibility_review);
-    if !resolved_path_only_review {
-        return false;
-    }
-    run.append_active_activity(ActivityEntry {
-        at: Utc::now(),
-        direction: "Review".to_string(),
-        relative_path: PathBuf::new(),
-        result: "Drive paths are compatible again. Recheck changed no files; Sync now is ready to apply the planned work.".to_string(),
-    });
-    run.record_recheck_compatible();
-    true
+    baseline::finish(run, &pair, &guard, &remote, &current)
 }
 
 fn root_access_was_removed(error: &DesktopError) -> bool {

@@ -112,14 +112,14 @@ use shellx_drive_desktop_core::{
     copy_and_hash_reader_bounded, created_remote_response_matches, default_state_path,
     download_precondition_matches, download_publication_disposition, download_staging_root,
     ensure_empty_local_root, ensure_local_operation_boundary, ensure_private_staging_directory,
-    ensure_tree_has_no_links, folder_remote_witness_matches, hash_reader_bounded, hex_digest,
-    initialize_owned_staging_root, inspect_local_tree_with_budget,
-    inspect_local_tree_with_budget_and_cancellation, is_path_compatibility_review,
-    map_remote_paths, pending_record_requires_authorized_retirement, plan_local_root_locations,
+    ensure_reviewed_item_is_restorable, ensure_tree_has_no_links, folder_remote_witness_matches,
+    hash_reader_bounded, hex_digest, initialize_owned_staging_root, inspect_local_tree_with_budget,
+    inspect_local_tree_with_budget_and_cancellation, map_remote_paths,
+    pending_record_requires_authorized_retirement, plan_local_root_locations,
     remote_move_response_matches, resolve_review_decision, restore_staging_root,
-    restored_remote_response_matches, review_confirmation_fingerprint,
-    reviewed_local_subtree_matches_baseline, reviewed_remote_subtree_matches_baseline,
-    scan_local_tree, select_pending_retirement_authorizer, staged_candidate_recovery_action,
+    review_confirmation_fingerprint, reviewed_local_subtree_matches_baseline,
+    reviewed_remote_subtree_matches_baseline, scan_local_tree,
+    select_pending_retirement_authorizer, staged_candidate_recovery_action,
     state_after_confirmed_remote_retirement, sync_pair_id, trashed_remote_response_matches,
     updated_remote_response_matches, upload_staging_root, verify_local_operation_boundary,
     ActivityEntry, BaselineEntry, CredentialStore, DesktopError, DesktopState,
@@ -456,7 +456,7 @@ async fn disconnect(
     let runtime = manager
         .resolve(connection_id.as_deref())
         .map_err(user_error)?;
-    disconnect_cleanup::disconnect_impl(&app, &runtime).await
+    disconnect_cleanup::disconnect_impl(&app, &runtime, false).await
 }
 
 async fn reserve_authenticated_identity(
@@ -508,7 +508,8 @@ pub(crate) async fn choose_review_action_impl(
     action: ReviewAction,
     confirmation_id: String,
 ) -> Result<DesktopView, String> {
-    sync_runtime::recheck_connection_folders(app, runtime)
+    app.state::<ConnectionManager>()
+        .validate_connection_folders(runtime)
         .await
         .map_err(user_error)?;
     let manager = app.state::<ConnectionManager>();
@@ -519,21 +520,12 @@ pub(crate) async fn choose_review_action_impl(
     runtime
         .require_candidate_recovery_complete()
         .map_err(user_error)?;
-    let confirmation = runtime
-        .pending_review_confirmation
-        .lock()
-        .expect("review confirmation lock")
-        .take()
-        .ok_or_else(|| {
-            "Review that exact deletion action once more before confirming.".to_string()
-        })?;
-    if confirmation.id != confirmation_id
-        || confirmation.review_id != review_id
-        || confirmation.action != action
-        || confirmation.expires_at <= Utc::now()
-    {
-        return Err("The review confirmation expired or did not match this action.".to_string());
-    }
+    let confirmation = crate::application::review::take_review_confirmation(
+        runtime,
+        &review_id,
+        action,
+        &confirmation_id,
+    )?;
     // A confirmed UI button never authorizes a stale role. Refresh root
     // discovery before reserving the executor, then validate the exact
     // manifest again inside review_execution immediately before any Drive
@@ -1063,6 +1055,16 @@ fn inspect_local_tree_with_directory_identities_with_budget_and_cancellation(
     Ok(inspection)
 }
 
+/// A plan makes every folder before anything goes into it. One that is gone was
+/// renamed or moved meanwhile, and is not made again under its old name.
+fn require_local_parent(root: &Path, relative_path: &Path) -> CoreResult<()> {
+    let parent = relative_path.parent();
+    match parent.filter(|parent| !parent.as_os_str().is_empty()) {
+        Some(parent) => capture_directory_identity(root, parent).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
 fn capture_directory_identity(
     root: &Path,
     relative_path: &Path,
@@ -1114,21 +1116,21 @@ fn capture_directory_identity(
 // Keep cancellation and filesystem authority explicit at the dispatch boundary.
 #[allow(clippy::too_many_arguments)]
 async fn execute_conflict_copies(
-    run: &SyncRun,
+    run: &mut SyncRun,
     client: &DriveHttpClient,
     token: &str,
     pair: &SyncPair,
-    remote: &[RemoteEntry],
+    listing: &[RemoteEntry],
     actions: &[SyncAction],
-    reviews: &mut [ReviewItem],
+    plan: &mut ReconcilePlan,
     local_read_budget: &mut ReadBudget,
 ) -> CoreResult<()> {
-    let by_id = remote
+    let by_id = listing
         .iter()
         .map(|entry| (entry.id.as_str(), entry))
         .collect::<HashMap<_, _>>();
     for action in actions {
-        run.ensure_not_cancelled()?;
+        run.begin_item(action)?;
         let SyncAction::WriteRemoteConflictCopy {
             remote_id,
             conflict_path,
@@ -1140,7 +1142,7 @@ async fn execute_conflict_copies(
         let remote = by_id.get(remote_id.as_str()).ok_or_else(|| {
             DesktopError::InvalidState("conflict source disappeared before download".to_string())
         })?;
-        validate_planned_conflict_copy_review(reviews, conflict_path)?;
+        validate_planned_conflict_copy_review(&plan.reviews, conflict_path)?;
         let publication = write_remote_body(
             client,
             token,
@@ -1154,9 +1156,18 @@ async fn execute_conflict_copies(
             &DownloadPrecondition::Absent,
             local_read_budget,
         )
-        .await?;
+        .await;
+        let publication = match publication {
+            Err(error) if run.record_refused_item(&error, listing, Utc::now()) => {
+                plan.drop_unwritten_conflict(action);
+                continue;
+            }
+            publication => publication?,
+        };
         run.ensure_not_cancelled()?;
-        merge_conflict_copy_publication_review(reviews, conflict_path, publication)?;
+        if let DownloadPublication::NeedsReview { review } = publication {
+            plan.reviews.push(review);
+        }
     }
     Ok(())
 }
@@ -1164,7 +1175,7 @@ async fn execute_conflict_copies(
 // Keep cancellation and filesystem authority explicit at the dispatch boundary.
 #[allow(clippy::too_many_arguments)]
 async fn execute_non_delete_actions(
-    run: &SyncRun,
+    run: &mut SyncRun,
     client: &DriveHttpClient,
     token: &str,
     pair: &SyncPair,
@@ -1179,19 +1190,18 @@ async fn execute_non_delete_actions(
         .iter()
         .map(|entry| (entry.id.as_str(), entry))
         .collect::<HashMap<_, _>>();
-    let mut actions = plan.actions.clone();
-    actions.sort_by_key(|action| {
-        (
-            action_rank(action),
-            action_path(action).components().count(),
-        )
-    });
-
-    for action in actions {
-        run.ensure_not_cancelled()?;
+    for action in plan.actions.iter().cloned() {
+        run.begin_item(&action)?;
         match action {
-            SyncAction::EnsureLocalDirectory { relative_path, .. } => {
-                ensure_local_directory(&pair.local_root, &relative_path)?;
+            SyncAction::EnsureLocalDirectory {
+                remote_id,
+                relative_path,
+            } => {
+                create_local_directory(&pair.local_root, &relative_path)?;
+                if let Some(row) = by_id.get(remote_id.as_str()) {
+                    let identity = capture_directory_identity(&pair.local_root, &relative_path)?;
+                    run.record_synced(row, &LocalEntry::directory(&relative_path, identity));
+                }
             }
             SyncAction::Download {
                 remote_id,
@@ -1204,6 +1214,7 @@ async fn execute_non_delete_actions(
                         "download source disappeared before transfer".to_string(),
                     )
                 })?;
+                require_local_parent(&pair.local_root, &relative_path)?;
                 match write_remote_body(
                     client,
                     token,
@@ -1219,7 +1230,9 @@ async fn execute_non_delete_actions(
                 )
                 .await?
                 {
-                    DownloadPublication::Published => {}
+                    DownloadPublication::Published => {
+                        run.record_synced(remote, &LocalEntry::downloaded(remote, &relative_path));
+                    }
                     DownloadPublication::NeedsReview { review, .. } => {
                         return Ok(NonDeleteExecution::NeedsReview(vec![review]));
                     }
@@ -1261,7 +1274,8 @@ async fn execute_non_delete_actions(
                                 .to_string(),
                         ));
                     }
-                    folder_ids.insert(relative_path, created.id);
+                    folder_ids.insert(relative_path, created.id.clone());
+                    run.record_synced(&remote_entry(created)?, &planned_local);
                 } else {
                     let snapshot = match snapshot_upload_source(
                         &pair.local_root,
@@ -1320,6 +1334,7 @@ async fn execute_non_delete_actions(
                             upload_source_race_review(&relative_path),
                         ]));
                     }
+                    run.record_synced(&remote_entry(published)?, &snapshot.local);
                 }
             }
             SyncAction::UploadExisting {
@@ -1400,7 +1415,10 @@ async fn execute_non_delete_actions(
                             source,
                             snapshot.local.content_hash.as_deref(),
                             snapshot.local.size_bytes,
-                        ) => {}
+                        ) =>
+                    {
+                        run.record_synced(&remote_entry(updated)?, &snapshot.local);
+                    }
                     ExistingFileTransfer::Updated(_) => {
                         return Ok(NonDeleteExecution::NeedsReview(vec![
                             replacement_conflict_review(&remote_id, &relative_path),
@@ -1557,50 +1575,39 @@ async fn execute_non_delete_actions(
                     // A folder move mutates the whole local subtree in one
                     // native operation. Re-fetch Drive immediately before
                     // that operation; a planned manifest is not a lease.
-                    let preflight_matches = inbound_folder_remote_witness_matches_now(
+                    let witness = inbound_folder_remote_witness_matches_now(
                         client,
                         token,
                         pair,
                         sync_root,
                         folder_precondition,
-                    )
-                    .await?;
-                    let outcome = execute_inbound_folder_move_preflight(
+                    );
+                    if !witness.await? {
+                        return Err(DesktopError::ChangedDuringSync);
+                    }
+                    let moved = move_unchanged_local_folder_with_budget(
+                        &pair.local_root,
                         &from,
                         &to,
+                        &precondition,
                         folder_precondition,
-                        preflight_matches,
-                        || {
-                            move_unchanged_local_folder_with_budget(
-                                &pair.local_root,
-                                &from,
-                                &to,
-                                &precondition,
-                                folder_precondition,
-                                local_read_budget,
-                            )
-                        },
-                    )?;
-                    if let NonDeleteExecution::NeedsReview(reviews) = outcome {
-                        return Ok(NonDeleteExecution::NeedsReview(reviews));
+                        local_read_budget,
+                    );
+                    if moved.is_err() {
+                        return Err(DesktopError::ChangedDuringSync);
                     }
-                    let postflight_matches = inbound_folder_remote_witness_matches_now(
+                    run.record_moved(remote);
+                    // No action below this folder runs when Drive changed it
+                    // once more. The move itself is recorded with the pass.
+                    let witness = inbound_folder_remote_witness_matches_now(
                         client,
                         token,
                         pair,
                         sync_root,
                         folder_precondition,
-                    )
-                    .await?;
-                    if let NonDeleteExecution::NeedsReview(reviews) =
-                        finish_inbound_folder_move_postflight(
-                            &from,
-                            &to,
-                            folder_precondition,
-                            postflight_matches,
-                        )
-                    {
-                        return Ok(NonDeleteExecution::NeedsReview(reviews));
+                    );
+                    if !witness.await? {
+                        return Err(DesktopError::ChangedDuringSync);
                     }
                 } else {
                     let move_result = move_unchanged_local_path_with_budget(
@@ -1611,10 +1618,9 @@ async fn execute_non_delete_actions(
                         local_read_budget,
                     );
                     if move_result.is_err() {
-                        return Ok(NonDeleteExecution::NeedsReview(vec![inbound_move_review(
-                            &from, &to,
-                        )]));
+                        return Err(DesktopError::ChangedDuringSync);
                     }
+                    run.record_moved(remote);
                 }
             }
             SyncAction::WriteRemoteConflictCopy { .. } => {

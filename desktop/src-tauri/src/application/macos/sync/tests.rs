@@ -3,14 +3,15 @@
 use std::path::PathBuf;
 
 use shellx_drive_desktop_core::{
-    DesktopState, LocalEntry, MirrorCoordinator, ReconcilePlan, ReviewAction, ReviewItem,
-    ReviewKind, SyncAction, SyncPair,
+    DesktopState, DownloadPrecondition, LocalEntry, MirrorCoordinator, ReconcilePlan,
+    RemoteEntryKind, ReviewAction, ReviewItem, ReviewKind, SyncAction, SyncPair, SyncRoot,
+    SyncRootKind, SyncRootRole,
 };
 
 use super::*;
 
 #[test]
-fn resolved_path_review_releases_pending_transfer_without_clearing_other_reviews() {
+fn a_recheck_without_reviews_releases_every_earlier_review_and_its_pending_transfer() {
     let coordinator = MirrorCoordinator::new(DesktopState {
         pair: Some(pair()),
         ..DesktopState::default()
@@ -20,7 +21,7 @@ fn resolved_path_review_releases_pending_transfer_without_clearing_other_reviews
 
     let transfer = upload_plan();
     let mut recheck = coordinator.begin_run().expect("recheck reservation");
-    assert!(clear_resolved_path_review(&mut recheck, &transfer));
+    assert!(!recheck.record_recheck_plan(transfer.clone(), Utc::now()));
     assert!(recheck.state().reviews.is_empty());
     assert!(recheck.state().baseline.is_empty());
     assert!(recheck.state().last_successful_sync.is_none());
@@ -29,9 +30,9 @@ fn resolved_path_review_releases_pending_transfer_without_clearing_other_reviews
 
     let mut mixed = coordinator.begin_run().expect("mixed review reservation");
     mixed.finish_with_reviews(vec![path_review(), content_conflict_review()]);
-    let mut blocked = coordinator.begin_run().expect("mixed recheck reservation");
-    assert!(!clear_resolved_path_review(&mut blocked, &transfer));
-    assert_eq!(blocked.state().reviews.len(), 2);
+    let mut settled = coordinator.begin_run().expect("mixed recheck reservation");
+    assert!(!settled.record_recheck_plan(transfer, Utc::now()));
+    assert!(settled.state().reviews.is_empty());
 }
 
 fn pair() -> SyncPair {
@@ -86,5 +87,83 @@ fn content_conflict_review() -> ReviewItem {
         is_directory: false,
         summary: "Both copies changed.".to_string(),
         actions: vec![ReviewAction::OpenConflictCopies],
+    }
+}
+
+/// “k” was renamed here after the plan was made. The pass ends there, and makes
+/// no second folder under the old name.
+#[tokio::test]
+async fn nothing_goes_into_a_folder_that_was_renamed_meanwhile() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    std::fs::create_dir(root.join("k-here-name")).unwrap();
+    let pair = SyncPair {
+        local_root: root.clone(),
+        ..pair()
+    };
+    let row = |id: &str, kind, parent: Option<&str>, name: &str| RemoteEntry {
+        id: id.to_string(),
+        parent_id: parent.map(str::to_string),
+        name: name.to_string(),
+        kind,
+        revision: 1,
+        content_hash: Some("hash".to_string()),
+        size_bytes: Some(4),
+        trashed: false,
+    };
+    let remote = [
+        row("k", RemoteEntryKind::Folder, None, "k"),
+        row("sub", RemoteEntryKind::Folder, Some("k"), "sub"),
+        row("file", RemoteEntryKind::File, Some("k"), "k3.bin"),
+    ];
+    let folder = SyncAction::EnsureLocalDirectory {
+        remote_id: "sub".to_string(),
+        relative_path: "k/sub".into(),
+    };
+    let file = SyncAction::Download {
+        remote_id: "file".to_string(),
+        relative_path: "k/k3.bin".into(),
+        revision: 1,
+        precondition: DownloadPrecondition::Absent,
+    };
+    let coordinator = MirrorCoordinator::new(DesktopState {
+        pair: Some(pair.clone()),
+        ..DesktopState::default()
+    });
+    // Nothing listens there: both steps end before the first request.
+    let client = DriveHttpClient::new("https://127.0.0.1:9").unwrap();
+    let guard = crate::platform::unix::filesystem::UnixRootGuard::acquire(&root, None).unwrap();
+    let sync_root = SyncRoot {
+        id: "workspace-owner".to_string(),
+        kind: SyncRootKind::Workspace,
+        workspace_id: "workspace".to_string(),
+        root_file_id: None,
+        grant_id: None,
+        owner_label: "Owner".to_string(),
+        role: SyncRootRole::Owner,
+        access_generation: 1,
+        expires_at: None,
+        label: "My files".to_string(),
+    };
+    for action in [folder, file] {
+        let mut run = coordinator.begin_run().unwrap();
+        let error = executor::execute_actions(
+            &mut run,
+            &guard,
+            &client,
+            "",
+            &pair,
+            &sync_root,
+            &remote,
+            &[action],
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            run.record_refused_item(&error, &remote, Utc::now()),
+            "{error}"
+        );
+        assert_eq!(run.state().last_error, None);
+        assert!(!root.join("k").exists());
     }
 }

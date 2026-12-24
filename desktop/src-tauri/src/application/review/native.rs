@@ -3,8 +3,7 @@
 use std::future::Future;
 
 use shellx_drive_desktop_core::{
-    resolve_review_decision, review_confirmation_fingerprint, sync_pair_id, ReviewAction,
-    ReviewDecision,
+    resolve_review_decision, sync_pair_id, ReviewAction, ReviewDecision,
 };
 use tauri::AppHandle;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -52,11 +51,6 @@ pub(super) fn native_review_prompt(
         .iter()
         .find(|item| item.id == review_id)
         .ok_or_else(|| "That review item is no longer pending.".to_string())?;
-    if review_confirmation_fingerprint(&state, item).map_err(|error| error.to_string())?
-        != fingerprint
-    {
-        return Err("The review changed. Recheck and confirm the current item.".to_string());
-    }
     let action_copy =
         match resolve_review_decision(item, action).map_err(|error| error.to_string())? {
             ReviewDecision::TrashRemote => "Move this file to Drive trash",
@@ -72,9 +66,29 @@ pub(super) fn native_review_prompt(
         .as_deref()
         .unwrap_or(&pair.workspace_name);
     Ok(format!(
-        "{action_copy}?\n\nDrive location: {root_name:?}\nItem: {:?}\nAffected descendants: {}\n\nThis requires confirmation in the native desktop dialog.",
-        item.relative_path, item.descendant_count
+        "{action_copy}?\n\nDrive location: {}\nItem: {}\nAffected descendants: {}\n\nThis requires confirmation in the native desktop dialog.",
+        shown_name(root_name),
+        shown_name(&item.relative_path.to_string_lossy()),
+        item.descendant_count
     ))
+}
+
+/// Escape what could add a line to the question or reorder its text, and leave
+/// everything else, such as backslashes and accents, as it is.
+fn shown_name(name: &str) -> String {
+    let mut shown = String::with_capacity(name.len() + 2);
+    shown.push('"');
+    for character in name.chars() {
+        let hidden = character.is_control()
+            || matches!(character, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+        if hidden {
+            shown.extend(character.escape_default());
+        } else {
+            shown.push(character);
+        }
+    }
+    shown.push('"');
+    shown
 }
 
 pub(super) async fn show_native_review_dialog(app: &AppHandle, prompt: String) -> bool {

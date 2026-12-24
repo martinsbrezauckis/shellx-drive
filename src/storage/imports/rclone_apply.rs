@@ -225,9 +225,7 @@ fn enforce_aggregate_quota(
             .ok_or_else(|| ApiError::Validation("rclone quota projection overflow".to_string()))?;
     }
     if projected > quota {
-        return Err(ApiError::Validation(format!(
-            "quota exceeded: {projected} bytes would exceed workspace quota {quota} bytes"
-        )));
+        return Err(ApiError::workspace_full());
     }
     Ok(())
 }

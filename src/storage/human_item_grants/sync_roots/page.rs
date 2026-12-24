@@ -357,22 +357,6 @@ fn push_bounded(roots: &mut Vec<SyncRoot>, root: SyncRoot, bytes: &mut usize) ->
 }
 
 impl Storage {
-    pub fn list_sync_root_page(
-        &self,
-        actor: &Actor,
-        credential: &DriveCredential,
-        encoded_cursor: Option<&str>,
-        signing_key: &str,
-    ) -> ApiResult<SyncRootPageResponse> {
-        self.list_sync_root_page_limited(
-            actor,
-            credential,
-            encoded_cursor,
-            signing_key,
-            PAGE_ROOT_LIMIT,
-        )
-    }
-
     pub fn list_sync_root_page_limited(
         &self,
         actor: &Actor,

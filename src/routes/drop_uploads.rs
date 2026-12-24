@@ -77,9 +77,6 @@ async fn create_session(
     state
         .storage
         .ensure_workspace_server_content_allowed(&record.drop.workspace_id)?;
-    state
-        .storage
-        .ensure_workspace_quota(&record.drop.workspace_id, None, request.total_size)?;
     let (session, receipt) = state
         .storage
         .create_drop_upload_session(DropUploadSessionCreate {

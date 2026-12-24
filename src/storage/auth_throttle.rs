@@ -73,61 +73,6 @@ impl Storage {
         )
     }
 
-    pub fn consume_public_rate_limit(
-        &self,
-        scope: &str,
-        limit: i64,
-        window_seconds: i64,
-    ) -> ApiResult<()> {
-        let limit = limit.max(1);
-        let window_seconds = window_seconds.max(1);
-        let key = auth_attempt_key(None, scope, None);
-        let now = Utc::now();
-        let now_text = now.to_rfc3339();
-        let window_start = now - Duration::seconds(window_seconds);
-        let conn = self.conn.lock().unwrap();
-        prune_auth_attempts_locked(&conn, &now_text)?;
-        let existing = conn
-            .query_row(
-                "SELECT failures, updated_at FROM auth_attempts WHERE key = ?1",
-                params![&key],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
-            .optional()?;
-        let previous_failures = existing
-            .as_ref()
-            .and_then(|(failures, updated_at)| {
-                DateTime::parse_from_rfc3339(updated_at)
-                    .ok()
-                    .filter(|updated_at| updated_at.with_timezone(&Utc) > window_start)
-                    .map(|_| *failures)
-            })
-            .unwrap_or(0);
-        let attempts = previous_failures + 1;
-        let locked_until = if attempts > limit {
-            Some((now + Duration::seconds(window_seconds)).to_rfc3339())
-        } else {
-            None
-        };
-        conn.execute(
-            "INSERT INTO auth_attempts (
-                key, actor_email, scope, failures, locked_until, updated_at
-             ) VALUES (?1, NULL, ?2, ?3, ?4, ?5)
-             ON CONFLICT(key) DO UPDATE SET
-                actor_email = NULL,
-                scope = excluded.scope,
-                failures = excluded.failures,
-                locked_until = excluded.locked_until,
-                updated_at = excluded.updated_at",
-            params![&key, scope, attempts, locked_until, &now_text],
-        )?;
-        enforce_auth_attempt_row_cap_locked(&conn)?;
-        if attempts > limit {
-            return Err(ApiError::TooManyRequests);
-        }
-        Ok(())
-    }
-
     pub fn clear_auth_attempt(
         &self,
         actor_email: Option<&str>,
@@ -161,6 +106,9 @@ impl Storage {
         }
         insert_receipt_rows(&tx, &receipt)?;
         tx.commit()?;
+        // Limiters cache a denial while they hold this connection lock, so
+        // none can put back a denial that this unlock has ended.
+        self.public_rate_limit_denials.clear(key);
         Ok(receipt)
     }
 

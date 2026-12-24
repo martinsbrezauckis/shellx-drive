@@ -16,11 +16,11 @@ use std::{
 use chrono::Utc;
 use shellx_drive_desktop_core::{
     apply_local_path_compatibility_reviews, apply_sync_root_policy, capture_folder_remote_witness,
-    created_remote_response_matches, download_precondition_matches, download_staging_root,
-    ensure_tree_has_no_links, folder_remote_witness_matches, folder_subtree_matches_precondition,
-    initialize_owned_staging_root, inspect_local_tree,
-    inspect_local_tree_with_budget_and_cancellation, is_path_compatibility_review,
-    map_remote_paths, remote_move_response_matches, updated_remote_response_matches,
+    created_remote_response_matches, download_is_current, download_precondition_matches,
+    download_staging_root, ensure_tree_has_no_links, folder_remote_witness_matches,
+    folder_subtree_matches_precondition, initialize_owned_staging_root, inspect_local_tree,
+    inspect_local_tree_with_budget_and_cancellation, map_remote_paths,
+    remote_move_response_matches, remove_interrupted_transfers, updated_remote_response_matches,
     validate_private_staging_file, windows_paths_equal_ignore_case, BaselineEntry, DesktopError,
     DownloadPrecondition, DriveHttpClient, ExistingFileTransfer, LocalEntry, ReadBudget,
     ReconcilePlan, RemoteEntry, RemoteEntryKind, RemoteFileKind, RemoteMoveTransfer,
@@ -39,7 +39,6 @@ mod baseline_tests;
 #[cfg(test)]
 mod conflict_tests;
 mod conflicts;
-mod convergence;
 mod local;
 #[cfg(test)]
 mod local_path_tests;
@@ -53,7 +52,6 @@ mod transfers;
 
 pub(super) use baseline::*;
 pub(super) use conflicts::*;
-use convergence::{Convergence, SyncAttemptDisposition};
 pub(super) use local::*;
 pub(super) use operations::*;
 pub(super) use presentation::*;
@@ -67,41 +65,18 @@ pub(super) async fn reconcile(
     session: &SessionIdentity,
     captured_bearer: &str,
 ) -> CoreResult<()> {
-    let mut convergence = Convergence::default();
-    loop {
-        convergence.begin_attempt(run)?;
-        let disposition = reconcile_attempt(
-            run,
-            cycle_budget,
-            local_reads,
-            recheck_only,
-            session,
-            captured_bearer,
-        )
-        .await?;
-        if convergence.complete_attempt(run, disposition)? {
-            return Ok(());
-        }
-    }
-}
-
-async fn reconcile_attempt(
-    run: &mut SyncRun,
-    cycle_budget: &mut SyncCycleBudget,
-    local_reads: &mut ReadBudget,
-    recheck_only: bool,
-    session: &SessionIdentity,
-    captured_bearer: &str,
-) -> CoreResult<SyncAttemptDisposition> {
     run.ensure_not_cancelled()?;
     let state = run.state().clone();
     let pair = state.pair.clone().ok_or(DesktopError::NeedsSetup)?;
     let guard = guard_pair(&pair)?;
+    if !recheck_only {
+        remove_interrupted_transfers(&pair.local_root);
+    }
     let Some((client, token, remote)) =
         scoped_manifest(run, session, captured_bearer, cycle_budget).await?
     else {
         finish_stopped(run, &pair);
-        return Ok(SyncAttemptDisposition::Complete);
+        return Ok(());
     };
     run.ensure_not_cancelled()?;
     let mut local =
@@ -110,26 +85,17 @@ async fn reconcile_attempt(
         })?;
     guard.observe_directory_identities(&mut local, || run.ensure_not_cancelled())?;
     let metadata = run.sync_root_for_active_pair()?.clone();
-    let plan = apply_sync_root_policy(
+    let mut plan = apply_sync_root_policy(
         &metadata,
-        plan_with_local_path_reviews(
-            run.plan(&remote, &local.entries, Utc::now())?,
-            &local.issues,
-        ),
+        plan_with_local_path_reviews(run.plan(&remote, &local, Utc::now())?, &local.issues),
         Utc::now(),
     );
     if recheck_only {
         cycle_budget.admit(&remote, &plan.actions)?;
-        if plan.reviews.is_empty() && !plan.requires_transfer() {
-            return finish_baseline(run, local_reads, &pair, &guard, &remote);
-        } else if plan.reviews.is_empty() {
-            if !clear_resolved_path_review(run, &plan) {
-                run.record_recheck_pending();
-            }
-        } else {
-            run.record_reviews(plan.reviews);
+        if run.record_recheck_plan(plan, Utc::now()) {
+            return finish_baseline(run, local_reads, &pair, &guard, &remote, &remote);
         }
-        return Ok(SyncAttemptDisposition::Complete);
+        return Ok(());
     }
     if !plan.reviews.is_empty() {
         materialize_conflict_copies(
@@ -141,15 +107,17 @@ async fn reconcile_attempt(
             &guard,
             &metadata.root,
             &remote,
-            &plan,
+            &mut plan,
         )
         .await?;
         run.ensure_not_cancelled()?;
-        run.record_reviews(plan.reviews);
-        return Ok(SyncAttemptDisposition::Complete);
+        if !plan.reviews.is_empty() {
+            run.record_reviews(plan.reviews);
+        }
+        return Ok(());
     }
     cycle_budget.admit(&remote, &plan.actions)?;
-    let reviews = execute_actions(
+    let result = execute_actions(
         run,
         &client,
         &token,
@@ -159,21 +127,25 @@ async fn reconcile_attempt(
         &remote,
         &plan.actions,
     )
-    .await?;
+    .await;
+    let reviews = match result {
+        Err(error) if run.record_refused_item(&error, &remote, Utc::now()) => Vec::new(),
+        result => result?,
+    };
     run.ensure_not_cancelled()?;
     if !reviews.is_empty() {
         run.record_reviews(reviews);
-        return Ok(SyncAttemptDisposition::Complete);
+        return Ok(());
     }
     let refreshed = client.sync_root_manifest(&token, &metadata.root).await?;
     run.ensure_not_cancelled()?;
     run.refresh_active_sync_root(refreshed.root, Utc::now())?;
-    let remote = refreshed
+    let current = refreshed
         .files
         .into_iter()
         .map(remote_entry)
         .collect::<CoreResult<Vec<_>>>()?;
-    finish_baseline(run, local_reads, &pair, &guard, &remote)
+    finish_baseline(run, local_reads, &pair, &guard, &remote, &current)
 }
 
 fn plan_with_local_path_reviews(
@@ -181,27 +153,6 @@ fn plan_with_local_path_reviews(
     issues: &[shellx_drive_desktop_core::LocalPathIssue],
 ) -> ReconcilePlan {
     apply_local_path_compatibility_reviews(plan, issues)
-}
-
-/// A path-only review is resolved by a planning pass once the incompatible
-/// entry is gone. The transfer plan remains pending for the next explicit
-/// Sync now action; this branch neither executes it nor records a baseline.
-fn clear_resolved_path_review(run: &mut SyncRun, plan: &ReconcilePlan) -> bool {
-    let resolved_path_only_review = plan.reviews.is_empty()
-        && plan.requires_transfer()
-        && !run.state().reviews.is_empty()
-        && run.state().reviews.iter().all(is_path_compatibility_review);
-    if !resolved_path_only_review {
-        return false;
-    }
-    run.append_active_activity(shellx_drive_desktop_core::ActivityEntry {
-        at: Utc::now(),
-        direction: "Review".to_string(),
-        relative_path: PathBuf::new(),
-        result: "Drive paths are compatible again. Recheck changed no files; Sync now is ready to apply the planned work.".to_string(),
-    });
-    run.record_recheck_compatible();
-    true
 }
 
 async fn scoped_manifest(
@@ -275,20 +226,7 @@ pub(super) fn finish_stopped(run: &mut SyncRun, pair: &SyncPair) {
     run.record_reviews(review);
 }
 
-pub(super) fn finish_revoked_during_cycle(run: &mut SyncRun, pair: &SyncPair) -> CoreResult<()> {
-    run.mark_active_root_removed(SyncRootAccessRemovalReason::RevokedOrRemoved, Utc::now())?;
-    finish_stopped(run, pair);
-    run.append_active_activity(shellx_drive_desktop_core::ActivityEntry {
-        at: Utc::now(),
-        direction: "Drive".to_string(),
-        relative_path: PathBuf::new(),
-        result: "Access was removed during this sync; local files were retained for review."
-            .to_string(),
-    });
-    Ok(())
-}
-
-pub(super) fn root_access_was_removed(error: &DesktopError) -> bool {
+fn root_access_was_removed(error: &DesktopError) -> bool {
     matches!(
         error,
         DesktopError::Server {

@@ -107,10 +107,7 @@ pub(super) fn complete_upload_session_in_tx(
     prune_terminal_upload_sessions_in_tx(tx, &session.workspace_id)
 }
 
-pub(super) fn insert_upload_receipt_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    receipt: &Receipt,
-) -> ApiResult<()> {
+fn insert_upload_receipt_in_tx(tx: &rusqlite::Transaction<'_>, receipt: &Receipt) -> ApiResult<()> {
     tx.execute(
         "INSERT INTO receipts (id, kind, actor, target_id, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",

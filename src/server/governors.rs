@@ -23,12 +23,14 @@ mod blocking;
 mod drop_upload;
 mod json_ingress;
 mod public_stream;
+mod sync_response;
 mod upload_finalization;
 
 pub(super) use backup_work::{BackupWorkGovernor, BackupWorkPermit};
 pub(crate) use drop_upload::{PublicDropChunkIngressGovernor, PublicDropChunkIngressPermit};
 pub(super) use json_ingress::{JsonIngressClass, JsonIngressGovernor};
 pub(crate) use public_stream::{PublicBodyStreamGovernor, PublicBodyStreamPermit};
+pub(crate) use sync_response::{SyncResponseGovernor, SyncResponsePermit};
 pub(super) use upload_finalization::authenticated_upload_finalization_governor;
 
 #[derive(Clone)]
@@ -180,13 +182,6 @@ impl PasswordWorkGovernor {
             _account: None,
             _public: Some(public),
         })
-    }
-
-    pub(super) async fn verify_public(&self, encoded: &str, password: &str) -> ApiResult<bool> {
-        let encoded = encoded.to_owned();
-        let password = password.to_owned();
-        self.run_blocking_public(move || crate::auth::verify_password(&encoded, &password))
-            .await
     }
 
     pub(super) async fn verify_account(&self, encoded: &str, password: &str) -> ApiResult<bool> {

@@ -61,6 +61,7 @@ raw="$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/shellx-drive-desktop.exe"
 cp --no-dereference -- "$raw" "$out/raw/shellx-drive-desktop.exe"
 chmod 0600 -- "$out/raw/shellx-drive-desktop.exe"
 node "$desktop/scripts/verify-windows-gui-subsystem.mjs" --source "$desktop/src-tauri/src/main.rs" --exe "$out/raw/shellx-drive-desktop.exe"
+node "$desktop/scripts/windows-pe-imports.mjs" "$out/raw/shellx-drive-desktop.exe"
 node - "$out/raw/shellx-drive-desktop.exe" "$HOME" "$source_root" "$workspace" "$CARGO_TARGET_DIR" <<'NODE'
 const bytes = require('node:fs').readFileSync(process.argv[2]);
 for (const path of process.argv.slice(3)) {

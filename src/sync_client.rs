@@ -149,12 +149,7 @@ pub struct WorkspaceSyncReport {
     pub skipped_conflicts: usize,
 }
 
-impl WorkspaceSyncReport {
-    /// Total files pushed to the server this pass (new + updated).
-    pub fn uploaded_files(&self) -> usize {
-        self.uploaded_new + self.uploaded_updated
-    }
-}
+impl WorkspaceSyncReport {}
 
 #[derive(Debug)]
 pub struct SyncConflictSummary {
@@ -308,11 +303,6 @@ impl SyncClient {
         Ok(self)
     }
 
-    pub fn with_pass_limits(mut self, limits: SyncPassLimits) -> Self {
-        self.pass_limits = limits;
-        self
-    }
-
     /// Run one full reconcile pass: download remote state, then upload new and
     /// changed local files, for every selected (or all visible) workspace.
     ///
@@ -456,7 +446,34 @@ impl SyncClient {
         let content_dir = ensure_cache_directory(cache_root, &workspace_relative.join("content"))?;
         let state_path = workspace_dir.join("sync-state.json");
         let mut state = load_state(cache_root, &state_path)?;
+        let outcome = self
+            .sync_workspace_files(
+                cache_root,
+                workspace_id,
+                &content_dir,
+                manifest_files,
+                &mut state,
+                report,
+                budget,
+            )
+            .await;
+        // Files that already arrived stay recorded when a later one fails;
+        // otherwise their next edit would look like a conflict.
+        outcome.and(save_state(cache_root, &state_path, &state))
+    }
 
+    // The passes share one state so that the caller can save it on failure too.
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_workspace_files(
+        &self,
+        cache_root: &SafeCacheRoot,
+        workspace_id: &str,
+        content_dir: &Path,
+        manifest_files: &[DriveFile],
+        state: &mut WorkspaceSyncState,
+        report: &mut WorkspaceSyncReport,
+        budget: &mut SyncPassBudget,
+    ) -> anyhow::Result<()> {
         // Every id present in the manifest (any kind) — used to tell a genuinely
         // new local file (human name) from a tracked body (id-named).
         let known_ids = manifest_files
@@ -494,7 +511,8 @@ impl SyncClient {
                         DownloadPublication::New,
                         budget,
                     )
-                    .await?;
+                    .await
+                    .with_context(|| format!("could not download {:?}", file.name))?;
                     state.files.insert(
                         file.id.clone(),
                         FileSyncState {
@@ -517,7 +535,7 @@ impl SyncClient {
                             },
                         );
                     } else {
-                        self.write_remote_conflict(cache_root, &content_dir, file, budget)
+                        self.write_remote_conflict(cache_root, content_dir, file, budget)
                             .await?;
                         state.files.insert(
                             file.id.clone(),
@@ -550,7 +568,8 @@ impl SyncClient {
                                     },
                                     budget,
                                 )
-                                .await?;
+                                .await
+                                .with_context(|| format!("could not download {:?}", file.name))?;
                             state.files.insert(
                                 file.id.clone(),
                                 FileSyncState {
@@ -569,6 +588,7 @@ impl SyncClient {
                         (true, false) => {
                             pending_updates.push(PendingUpdate {
                                 file_id: file.id.clone(),
+                                name: file.name.clone(),
                                 base_revision: file.revision,
                                 local,
                             });
@@ -588,7 +608,7 @@ impl SyncClient {
                                 // touch nothing on the server, keep the baseline so
                                 // the state stays classified as conflicting until a
                                 // human resolves it.
-                                self.write_remote_conflict(cache_root, &content_dir, file, budget)
+                                self.write_remote_conflict(cache_root, content_dir, file, budget)
                                     .await?;
                                 report.skipped_conflicts += 1;
                             }
@@ -608,7 +628,8 @@ impl SyncClient {
                     &mut update.local,
                     update.base_revision,
                 )
-                .await?;
+                .await
+                .with_context(|| format!("could not upload the change to {:?}", update.name))?;
             match outcome {
                 ContentWriteOutcome::Updated {
                     revision,
@@ -639,7 +660,7 @@ impl SyncClient {
         }
 
         // --- Pass 3: upload genuinely new local files ------------------------
-        for new_name in scan_new_local_files(cache_root, &content_dir, &known_ids, &state)? {
+        for new_name in scan_new_local_files(cache_root, content_dir, &known_ids, state)? {
             let source = content_dir.join(&new_name);
             let mut local = open_local_snapshot(cache_root, &source)?;
             budget.reserve_upload(local.length())?;
@@ -647,7 +668,8 @@ impl SyncClient {
             let local_size = local.length();
             let (created, transport) = self
                 .upload_new_file(workspace_id, &new_name, &mut local)
-                .await?;
+                .await
+                .with_context(|| format!("could not upload the new file {new_name:?}"))?;
             response_binding::validate_created_file(
                 &created,
                 workspace_id,
@@ -678,7 +700,6 @@ impl SyncClient {
             }
         }
 
-        save_state(cache_root, &state_path, &state)?;
         Ok(())
     }
 
@@ -1263,6 +1284,7 @@ impl SyncClient {
 /// A local file whose content changed and must be pushed as a new revision.
 struct PendingUpdate {
     file_id: String,
+    name: String,
     base_revision: i64,
     local: SafeLocalSnapshot,
 }

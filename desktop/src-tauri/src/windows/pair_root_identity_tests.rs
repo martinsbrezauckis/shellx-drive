@@ -132,7 +132,8 @@ fn disconnected_root_accepts_an_absent_marker_but_active_root_rejects_it() {
     state.configure_pair(pair).unwrap();
     assert!(pair_marker::remove(&root, &marker).unwrap());
 
-    assert!(guard_disconnected_pair_root(&root, &marker).is_ok());
+    let guard = guard_disconnected_pair_root(&root, &marker).unwrap();
+    assert!(guard.is_some());
     assert!(guard_configured_pair_roots(&state, &root).is_err());
 }
 
@@ -156,20 +157,21 @@ fn disconnected_root_rejects_a_present_foreign_marker_without_changing_it() {
 }
 
 #[test]
-fn disconnected_root_replacement_is_rejected_even_with_an_absent_marker() {
+fn a_missing_or_replaced_disconnected_root_has_nothing_to_clean() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("Drive");
     fs::create_dir(&root).unwrap();
     let pair = physically_bound_pair("workspace", root.clone());
     let marker = PairMarker::from(&pair);
+    let nothing_to_clean = || {
+        guard_disconnected_pair_root(&root, &marker)
+            .unwrap()
+            .is_none()
+    };
     fs::rename(&root, fixture.path().join("Drive-displaced")).unwrap();
+    assert!(nothing_to_clean());
     fs::create_dir(&root).unwrap();
-
-    assert!(matches!(
-        guard_disconnected_pair_root(&root, &marker),
-        Err(DesktopError::UnsafePath(message))
-            if message.contains("configured Drive folder was replaced")
-    ));
+    assert!(nothing_to_clean());
 }
 
 #[tokio::test]

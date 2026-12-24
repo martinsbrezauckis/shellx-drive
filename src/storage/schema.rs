@@ -370,6 +370,8 @@ impl Storage {
                 ON workspace_group_grants(group_id, workspace_id, role);
              CREATE INDEX IF NOT EXISTS idx_file_revisions_content_hash_referenced
                 ON file_revisions(content_hash) WHERE content_hash IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_file_revisions_file
+                ON file_revisions(file_id, revision);
              CREATE INDEX IF NOT EXISTS idx_file_previews_thumbnail_hash_referenced
                 ON file_previews(thumbnail_hash) WHERE thumbnail_hash IS NOT NULL;
              CREATE INDEX IF NOT EXISTS idx_upload_sessions_workspace_terminal_updated
@@ -448,14 +450,37 @@ impl Storage {
                  UPDATE file_search_fts SET content = '' WHERE file_id = NEW.id;
              END;",
         )?;
+        // Every save inserts here, so this is the one place that makes room at
+        // the version limit. The highest version is the current one until this
+        // insert; it is never dropped. The stored content can be freed only
+        // after the save, see `free_dropped_version_content`. Content that is
+        // queued already moves to the end, so that a clean-up which has just
+        // found it still in use does not take this newer entry off the queue.
+        let oldest_unpinned = "SELECT id FROM file_revisions
+             WHERE file_id = NEW.file_id AND pinned = 0 AND revision <
+                 (SELECT MAX(revision) FROM file_revisions WHERE file_id = NEW.file_id)
+             ORDER BY revision, created_at, id LIMIT 1";
         conn.execute_batch(&format!(
-            "DROP TRIGGER IF EXISTS file_revisions_bounded_insert;
+            "CREATE TABLE IF NOT EXISTS dropped_version_content (
+                 id INTEGER PRIMARY KEY, content_hash TEXT NOT NULL UNIQUE
+             );
+             DROP TRIGGER IF EXISTS file_revisions_bounded_insert;
              DROP TRIGGER IF EXISTS file_revisions_bounded_pin;
              CREATE TRIGGER file_revisions_bounded_insert
              BEFORE INSERT ON file_revisions
              WHEN (SELECT COUNT(*) FROM file_revisions WHERE file_id = NEW.file_id) >= {MAX_FILE_REVISIONS}
              BEGIN
-               SELECT RAISE(ABORT, 'file revision limit exceeded');
+               UPDATE dropped_version_content
+                 SET id = (SELECT MAX(id) + 1 FROM dropped_version_content)
+                 WHERE content_hash = (SELECT content_hash FROM file_revisions
+                                       WHERE id = ({oldest_unpinned}));
+               INSERT INTO dropped_version_content (content_hash)
+                 SELECT content_hash FROM file_revisions
+                 WHERE id = ({oldest_unpinned}) AND content_hash IS NOT NULL
+                   AND content_hash NOT IN (SELECT content_hash FROM dropped_version_content);
+               DELETE FROM file_revisions WHERE id = ({oldest_unpinned});
+               SELECT RAISE(ABORT, 'file revision limit exceeded')
+               WHERE (SELECT COUNT(*) FROM file_revisions WHERE file_id = NEW.file_id) >= {MAX_FILE_REVISIONS};
              END;
              CREATE TRIGGER file_revisions_bounded_pin
              BEFORE UPDATE OF pinned ON file_revisions

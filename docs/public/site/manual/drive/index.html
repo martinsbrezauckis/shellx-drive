@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>ShellX Drive Manual</title>
-    <meta name="description" content="Use ShellX Drive: install your server, manage files and workspaces, share with people and guests, sync your desktop, and recover files with revisions, trash, and backups." />
+    <meta name="description" content="Use ShellX Drive: install your server, share files, and connect multiple servers and accounts to separate desktop folders with individual sync intervals. Recover files with revisions, trash, and backups." />
     <meta name="robots" content="index,follow" />
     <meta name="theme-color" content="#050505" />
     <link rel="canonical" href="https://docs.theshellx.com/manual/drive/" />
@@ -13,7 +13,7 @@
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght,SOFT@9..144,300..700,0..100&family=JetBrains+Mono:wght@400;500&family=Onest:wght@400;500;600;700&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="../manual.css?v=16" />
-    <link rel="stylesheet" href="./drive.css?v=1" />
+    <link rel="stylesheet" href="./drive.css?v=2" />
     <script src="./drive.js?v=1" defer></script>
   </head>
   <body class="manual-body drive-manual">
@@ -62,7 +62,9 @@
           <details class="manual-folder" open>
             <summary>Connected devices</summary>
             <a class="manual-node" href="#desktop-install">Install the desktop app</a>
-            <a class="manual-node" href="#desktop-pairing">Add servers and Drive roots</a>
+            <a class="manual-node" href="#desktop-pairing">Add servers and accounts</a>
+            <a class="manual-node" href="#desktop-editing">Edit sign-in and local folders</a>
+            <a class="manual-node" href="#desktop-intervals">Sync check intervals</a>
             <a class="manual-node" href="#desktop-sync">Sync, reconnect, and review</a>
             <a class="manual-node" href="#mobile">Drive on your phone</a>
             <a class="manual-node" href="#webdav">WebDAV</a>
@@ -275,48 +277,79 @@ sudo systemctl is-active shellx-drive.service</code></pre>
               <tr><td>Linux x86-64: <a href="https://theshellx.com/download/drive/linux-deb">Debian package</a> or <a href="https://theshellx.com/download/drive/linux-appimage">AppImage</a></td><td>Verify the matching updater signature with the authenticated Drive public key and check the checksum. Install the Debian package with your package manager, or keep the AppImage in a stable user-owned folder, make it executable, and run it.</td></tr>
             </tbody>
           </table>
-          <p>Linux needs GTK 3, WebKitGTK 4.1, an Ayatana or compatible AppIndicator tray runtime, and an ordinary-user graphical session with Secret Service. Use a compatible package manager for the Debian package or working AppImage mounting support for the AppImage. Run the desktop as your ordinary user.</p>
+          <p>Linux needs <strong>Ubuntu 24.04, Debian 13, or a newer system</strong> (glibc 2.39 or newer), GTK 3, WebKitGTK 4.1, an Ayatana or compatible AppIndicator tray runtime, and an ordinary-user graphical session with Secret Service. Use a compatible package manager for the Debian package or working AppImage mounting support for the AppImage. Run the desktop as your ordinary user.</p>
           <p class="drive-related">Installation details: <a href="https://github.com/martinsbrezauckis/shellx-drive/blob/main/docs/public/WINDOWS_DESKTOP.md">Windows</a> · <a href="https://github.com/martinsbrezauckis/shellx-drive/blob/main/docs/public/MACOS_DESKTOP.md">macOS</a> · <a href="https://github.com/martinsbrezauckis/shellx-drive/blob/main/docs/public/LINUX_DESKTOP.md">Linux</a>.</p>
         </section>
 
         <section id="desktop-pairing" class="manual-section" aria-labelledby="desktop-pairing-heading">
-          <h2 id="desktop-pairing-heading" tabindex="-1">Add servers and Drive roots</h2>
-          <p>Connect multiple Drive servers and distinct accounts on the same server. Each connection has its own friendly name, saved sign-in, local folder, sync settings, and status. Up to <strong>100 selected roots per connection</strong> can sync below its local base, with separate safe child folders for owned and shared locations.</p>
+          <h2 id="desktop-pairing-heading" tabindex="-1">Add servers and accounts</h2>
+          <p>Keep work, personal, and archive connections together in one desktop app. Connect different Drive servers, or add separate accounts on the same server. Each connection has its own friendly name, saved sign-in, local folder, sync check interval, and status. You can save up to <strong>16 connections</strong>.</p>
+          <figure class="drive-figure drive-figure--desktop">
+            <div class="manual-surface"><a href="./assets/drive-servers-014.webp" aria-label="View the Servers screen at full size"><img src="./assets/drive-servers-014.webp" alt="ShellX Drive Servers tab with example Work and Personal accounts on one server and an Archive connection on another, each with its own folder, status, and sync interval" width="900" height="780" loading="lazy" /></a></div>
+            <figcaption>Example connections in the Servers tab. Select a connection for its controls, or click its folder path to open its local files. Select the image to view it at full size.</figcaption>
+          </figure>
+          <h3>Add your first connection</h3>
           <ol>
             <li>On first launch, choose appearance, <strong>Launch at login</strong>, and the <strong>Default sync check interval</strong> in <strong>App preferences</strong>, then choose <strong>Save and continue</strong>.</li>
             <li>In <strong>Servers</strong>, choose <strong>Add server</strong>. Enter a friendly name and the server’s HTTPS origin, then select <strong>Validate server</strong>. Complete first-administrator setup in the browser first if the server requests it.</li>
             <li>Enter <strong>Account email</strong> and <strong>Server password</strong>. Use your current password, including the new password after a change or reset on the server. Enter a TOTP or recovery code only when the account requires it.</li>
             <li>Browse the available owned and shared roots, using the additional pages when needed, and select the first root.</li>
-            <li>Use <strong>Browse…</strong> to select a dedicated empty ordinary local folder in the native folder picker. Keep each connection’s folder separate from other connections and other sync tools.</li>
+            <li>Use <strong>Browse…</strong> to select a dedicated empty ordinary local folder in the native folder picker. Choose a separate folder for this connection; Drive checks that it is distinct from every other connection’s folder.</li>
             <li>Choose a <strong>Sync check interval</strong> or <strong>Use app default</strong>, then confirm <strong>Connect and start syncing</strong>.</li>
             <li>Wait for <strong>Synced</strong>, then check a small file from each side. A Viewer root supports checking downloads; an editable root supports both directions.</li>
           </ol>
+          <figure class="drive-figure drive-figure--desktop">
+            <div class="manual-surface"><a href="./assets/drive-add-server-014.webp" aria-label="View the Add server screen at full size"><img src="./assets/drive-add-server-014.webp" alt="ShellX Drive Add server form with Server URL, Friendly name, and Validate server controls, followed by Account and Folder steps" width="900" height="650" loading="lazy" /></a></div>
+            <figcaption>Add server guides you through Server, Account, and Folder. After validating the address, sign in with that account’s current password, then choose its local folder. Select the image to view it at full size.</figcaption>
+          </figure>
+          <h3>Add another server or account</h3>
+          <p>Return to <strong>Servers → Add server</strong> and repeat the setup. For a second account on the same server, enter the same HTTPS address and that account’s email and password. Use friendly names such as <strong>Work</strong> and <strong>Personal</strong> to distinguish them.</p>
+          <p>Give each connection its own folder. For example, choose sibling folders named <code>Work</code>, <code>Personal</code>, and <code>Archive</code> inside your chosen sync directory. Drive checks for overlap and rejects using the same folder, a parent folder, or a folder nested inside another connection’s folder.</p>
+          <h3>Select Drive roots</h3>
+          <p>Up to <strong>100 selected roots per connection</strong> can sync below its local base, with separate safe child folders for owned and shared locations. A root is a workspace or a shared location that your account can access.</p>
           <p>Use <strong>Add Drive root</strong> in a server’s details to select another accessible root. Newly granted roots become available for selection; add each one explicitly. Selecting a server or root changes the displayed details while all configured, unpaused connections keep syncing. Signing in to an already connected server/account offers <strong>Open existing connection</strong>.</p>
           <p>Click a folder path in <strong>Servers</strong> to open that connection’s local folder, including while paused or awaiting sign-in. Upgrading an existing setup retains its sign-in, local paths, history, pause state, launch preference, and remote-agent enrollment.</p>
-          <h3>Edit a server or replace its folder</h3>
-          <p>Choose <strong>Edit server</strong> from the selected server’s details to change its friendly name or sync check interval. <strong>Update sign-in</strong> renews that same account’s saved session while keeping its folder and settings. Enter the current server password and complete two-factor authentication when requested.</p>
+        </section>
+
+        <section id="desktop-editing" class="manual-section" aria-labelledby="desktop-editing-heading">
+          <h2 id="desktop-editing-heading" tabindex="-1">Edit sign-in and local folders</h2>
+          <p>In <strong>Servers</strong>, select the connection’s friendly name, then choose <strong>Edit server</strong>. Change its friendly name or sync check interval and choose <strong>Save server</strong>.</p>
+          <h3>Update a saved password or sign-in</h3>
+          <p>Choose <strong>Update sign-in</strong> to renew the selected account’s saved session while keeping its local folder and settings. Enter the account’s <strong>current server password</strong>: after an administrator resets it, enter the new password. Complete two-factor authentication when requested. The app saves the renewed sign-in for that connection.</p>
+          <h3>Choose a different local folder</h3>
           <p>To start syncing in a new folder, resolve pending file reviews, select a new separate empty folder with <strong>Browse…</strong>, confirm the fresh sync, and choose <strong>Save server</strong>. Files remain in the old folder while Drive starts syncing in the new folder.</p>
           <p>Keep independent regular files in managed roots. If a symbolic link, reparse point, hard link, or ambiguous path needs review, inspect it and replace it with an ordinary copied file when you want its content synced.</p>
           <figure class="drive-figure drive-figure--desktop">
-            <div class="manual-surface"><img src="https://theshellx.com/drive/drive-desktop-dark-v2.webp" alt="ShellX Drive desktop app showing sync status, activity, and the local-folder controls" width="720" height="850" loading="lazy" /></div>
-            <figcaption>The desktop app keeps the selected root’s status, activity, and review actions together.</figcaption>
+            <div class="manual-surface"><a href="./assets/drive-edit-server-014.webp" aria-label="View the Edit server screen at full size"><img src="./assets/drive-edit-server-014.webp" alt="ShellX Drive Edit server form with a friendly name, account details, Update sign-in, Sync check interval, and Browse local folder controls" width="900" height="850" loading="lazy" /></a></div>
+            <figcaption>Edit the selected connection’s name, sign-in, sync interval, or local folder. Select the image to view it at full size.</figcaption>
           </figure>
+        </section>
+
+        <section id="desktop-intervals" class="manual-section" aria-labelledby="desktop-intervals-heading">
+          <h2 id="desktop-intervals-heading" tabindex="-1">Sync check intervals</h2>
+          <p>Choose how often each connection checks for changes. The initial app default is <strong>20 seconds</strong>; the available intervals are <strong>20 seconds, 1 minute, 5 minutes, 15 minutes, 30 minutes, and 1 hour</strong>.</p>
+          <ul>
+            <li>In <strong>App settings</strong>, change <strong>Default sync check interval</strong> to set the shared default.</li>
+            <li>In <strong>Edit server</strong>, choose <strong>Use app default</strong> to follow that setting, or choose an interval just for this connection.</li>
+            <li>Use <strong>Sync now</strong> in a connection’s details to request a pass when you need one.</li>
+          </ul>
+          <p>For example, keep Work on the app default and set Archive to 30 minutes. Changing the app default updates connections that inherit it; explicit overrides keep their chosen interval. Checks wait for the selected delay after a pass finishes, and offline retries wait at least one minute. This setting controls how often Drive checks for changes.</p>
         </section>
 
         <section id="desktop-sync" class="manual-section" aria-labelledby="desktop-sync-heading">
           <h2 id="desktop-sync-heading" tabindex="-1">Sync, reconnect, and review</h2>
           <p>Work inside the managed child folders. Drive compares and syncs configured roots automatically while it is running. <strong>Open folder</strong> opens the selected connection’s local Drive folder, containing its managed root folders, just like its folder path in <strong>Servers</strong>. Use <strong>Sync now</strong> to request a pass and <strong>Pause sync</strong> or <strong>Resume sync</strong> to control the selected connection’s transfers.</p>
           <h3>App settings and history</h3>
-          <p><strong>App settings</strong> controls appearance, <strong>Launch at login</strong>, and the <strong>Default sync check interval</strong>. The initial default is <strong>20 seconds</strong>; choices are 20 seconds, 1 minute, 5 minutes, 15 minutes, 30 minutes, and 1 hour. Connections using <strong>Use app default</strong> follow later default changes, while explicit overrides keep their own value. Checks wait for the chosen delay after a pass finishes; offline retries wait at least one minute.</p>
-          <p>The third tab, <strong>History</strong>, combines activity across saved connections. Filter by connection and account, choose a time frame, search for a file, action, or result, and use the page controls to browse retained activity.</p>
+          <p><strong>App settings</strong> controls appearance, <strong>Launch at login</strong>, the <a href="#desktop-intervals">default sync check interval</a>, and desktop updates.</p>
+          <p>The third tab, <strong>History</strong>, combines activity across saved connections. Choose a connection by its friendly name and account in the <strong>Connection</strong> filter, choose a <strong>Time frame</strong>, and use <strong>Search history</strong> to find a file, action, or result. Apply the filters and use the page controls to browse retained activity.</p>
           <table class="manual-api-table">
             <caption>Read the desktop status</caption>
             <thead><tr><th scope="col">Status</th><th scope="col">What to do</th></tr></thead>
             <tbody>
               <tr><td>Synced</td><td>The last complete comparison converged. Use this state to check completion of a requested pass.</td></tr>
-              <tr><td>Syncing</td><td>A sync pass is active. Wait for its terminal status.</td></tr>
+              <tr><td>Syncing</td><td>Files are being compared or copied. It stays between two sync checks while files keep changing. Wait for Synced.</td></tr>
               <tr><td>Paused</td><td>Choose Resume sync when you are ready for automatic transfers.</td></tr>
-              <tr><td>Offline</td><td>Continue local work, restore connectivity, and choose Retry now.</td></tr>
+              <tr><td>Offline</td><td>Continue local work, restore connectivity, and choose Retry connection.</td></tr>
               <tr><td>Needs reconnect</td><td>Use Reconnect to sign in again. Pairing and local files are retained.</td></tr>
               <tr><td>Needs review</td><td>Open the pending decisions and choose the action for the named file or folder.</td></tr>
               <tr><td>Error</td><td>Follow the displayed recovery action and retry when its requirement is resolved.</td></tr>

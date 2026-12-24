@@ -29,6 +29,7 @@ function rootStatusCopy(location) {
   if (location.error) return "Error";
   if (explicit === "error") return "Error";
   if (explicit === "paused") return "Paused";
+  if (explicit === "syncing") return "Syncing";
   if (explicit === "current") return "Current status details";
   if (explicit === "managed") return "Managed automatically";
   if (explicit) return explicit;

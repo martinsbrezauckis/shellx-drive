@@ -112,9 +112,11 @@ pub(crate) fn complete_local_cleanup_with_finalizer(
         .pending_disconnect_cleanup()
         .and_then(|cleanup| cleanup.marker.clone())
     {
-        let _root_guard =
-            pair_root_identity::guard_disconnected_pair_root(&marker.local_root, &marker.marker)?;
-        pair_marker::remove(&marker.local_root, &marker.marker)?;
+        if let Some(_root_guard) =
+            pair_root_identity::guard_disconnected_pair_root(&marker.local_root, &marker.marker)?
+        {
+            pair_marker::remove(&marker.local_root, &marker.marker)?;
+        }
         save_cleanup_progress(store, state, |cleanup| {
             cleanup.acknowledge_marker();
             Ok(())

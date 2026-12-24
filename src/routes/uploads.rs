@@ -13,7 +13,7 @@ use crate::{
         UploadSessionListResponse, UploadSessionMutationResponse, UploadSessionResponse,
     },
     server::AppState,
-    storage::{UploadAdmissionPolicy, UploadSessionCreate},
+    storage::UploadSessionCreate,
 };
 
 mod admission;
@@ -42,10 +42,19 @@ pub(super) fn ensure_upload_destination_permission(
     actor: &crate::auth::Actor,
 ) -> ApiResult<()> {
     match parent_id {
-        Some(parent_id) => state
-            .storage
-            .ensure_item_response_permission(parent_id, actor, WorkspacePermission::Write)
-            .map(|_| ()),
+        Some(parent_id) => {
+            let access = state.storage.ensure_item_response_permission(
+                parent_id,
+                actor,
+                WorkspacePermission::Write,
+            )?;
+            // Access to a folder says nothing about another workspace.
+            if access.workspace_id == workspace_id {
+                Ok(())
+            } else {
+                Err(ApiError::NotFound)
+            }
+        }
         None => state.storage.ensure_workspace_permission(
             workspace_id,
             actor,
@@ -177,13 +186,23 @@ async fn create_session(
             state
                 .storage
                 .ensure_workspace_server_content_allowed(&target.workspace_id)?;
-            state.storage.create_replacement_upload_session_authorized(
-                target_file_id,
-                base_revision,
+            let create = |policy| {
+                state.storage.create_replacement_upload_session_authorized(
+                    target_file_id,
+                    base_revision,
+                    &actor,
+                    &source_credential,
+                    total_size,
+                    policy,
+                )
+            };
+            cleanup::with_room_for_upload(
+                &state,
+                &target.workspace_id,
+                total_size,
                 &actor,
                 &source_credential,
-                total_size,
-                UploadAdmissionPolicy::default(),
+                create,
             )?
         }
         (None, None) => {
@@ -232,19 +251,30 @@ async fn create_session(
                     return Err(ApiError::Conflict);
                 }
             }
-            state.storage.create_upload_session_authorized(
-                UploadSessionCreate {
+            let create = |policy| {
+                let session = UploadSessionCreate {
                     workspace_id,
                     actor_email: &actor.email,
-                    parent_id: request.parent_id,
+                    parent_id: request.parent_id.clone(),
                     name,
                     total_size: Some(total_size),
-                    path: request.path,
+                    path: request.path.clone(),
                     duplicate_policy,
-                },
-                UploadAdmissionPolicy::default(),
+                };
+                state.storage.create_upload_session_authorized(
+                    session,
+                    policy,
+                    &actor,
+                    &source_credential,
+                )
+            };
+            cleanup::with_room_for_upload(
+                &state,
+                workspace_id,
+                total_size,
                 &actor,
                 &source_credential,
+                create,
             )?
         }
         _ => {

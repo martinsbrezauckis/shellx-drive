@@ -93,13 +93,6 @@ fn content_and_trash_mutations_bind_the_prior_object_and_next_revision() {
         7,
         &current
     ));
-    assert!(restored_remote_response_matches(
-        &updated,
-        "file-42",
-        "workspace-1",
-        7,
-        &current
-    ));
     let mut stale = updated;
     stale.revision = 7;
     assert!(!updated_remote_response_matches(
@@ -215,10 +208,9 @@ fn content_replacement_rejects_wrong_body_size_or_response_identity() {
 }
 
 #[test]
-fn trash_and_restore_responses_preserve_the_prior_content_metadata() {
+fn trash_responses_preserve_the_prior_content_metadata() {
     let current = source();
-    let restored = file();
-    let mut trashed = restored.clone();
+    let mut trashed = file();
     trashed.trashed = true;
     assert!(trashed_remote_response_matches(
         &trashed,
@@ -227,32 +219,15 @@ fn trash_and_restore_responses_preserve_the_prior_content_metadata() {
         7,
         &current
     ));
-    assert!(restored_remote_response_matches(
-        &restored,
-        "file-42",
-        "workspace-1",
-        7,
-        &current
-    ));
     for mutate_body in [true, false] {
         let mut changed_trash = trashed.clone();
-        let mut changed_restore = restored.clone();
         if mutate_body {
             changed_trash.content_hash = Some("unexpected-body".to_string());
-            changed_restore.content_hash = Some("unexpected-body".to_string());
         } else {
             changed_trash.size_bytes = Some(15);
-            changed_restore.size_bytes = Some(15);
         }
         assert!(!trashed_remote_response_matches(
             &changed_trash,
-            "file-42",
-            "workspace-1",
-            7,
-            &current
-        ));
-        assert!(!restored_remote_response_matches(
-            &changed_restore,
             "file-42",
             "workspace-1",
             7,
@@ -262,7 +237,7 @@ fn trash_and_restore_responses_preserve_the_prior_content_metadata() {
 }
 
 #[test]
-fn trash_and_restore_sizes_require_lossless_exact_optional_binding() {
+fn trash_sizes_require_lossless_exact_optional_binding() {
     let cases = [
         (Some(9_i64), Some(9_u64), true),
         (Some(15), Some(9), false),
@@ -292,11 +267,31 @@ fn trash_and_restore_sizes_require_lossless_exact_optional_binding() {
             accepted,
             "trash size binding: {actual_size:?} against {expected_size:?}"
         );
-        response.trashed = false;
-        assert_eq!(
-            restored_remote_response_matches(&response, "file-42", "workspace-1", 7, &current),
-            accepted,
-            "restore size binding: {actual_size:?} against {expected_size:?}"
-        );
     }
+}
+
+#[test]
+fn restore_response_must_be_the_saved_item_live_again_at_a_later_revision() {
+    // Trash and restore advance the revision once each.
+    let saved = BaselineEntry {
+        remote_id: "file-42".to_string(),
+        parent_id: Some("folder-9".to_string()),
+        relative_path: "renamed.pdf".into(),
+        kind: "file".to_string(),
+        content_hash: Some("same-body".to_string()),
+        revision: 6,
+        directory_identity: None,
+    };
+    let matches = |change: fn(&mut RemoteFile)| {
+        let mut restored = file();
+        change(&mut restored);
+        restored_remote_response_matches(&restored, "workspace-1", &saved)
+    };
+    assert!(matches(|_| {}));
+    assert!(matches(|file| file.content_hash = Some("edited".into())));
+    assert!(!matches(|file| file.id = "other".into()));
+    assert!(!matches(|file| file.workspace_id = "other".into()));
+    assert!(!matches(|file| file.kind = RemoteFileKind::Folder));
+    assert!(!matches(|file| file.trashed = true));
+    assert!(!matches(|file| file.revision = 6));
 }

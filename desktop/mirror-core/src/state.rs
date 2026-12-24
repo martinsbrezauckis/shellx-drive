@@ -34,6 +34,16 @@ impl StateStore {
     }
 
     pub fn load(&self) -> Result<DesktopState> {
+        self.read().map_err(|error| match error {
+            DesktopError::Io(_) => error,
+            detail => DesktopError::InvalidState(format!(
+                "the saved state file is damaged or from a newer version ({}): {detail}",
+                self.path.display()
+            )),
+        })
+    }
+
+    fn read(&self) -> Result<DesktopState> {
         let mut file = match fs::File::open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -64,6 +74,17 @@ impl StateStore {
             }
         }
         validate_desktop_state(&state)?;
+        // 0.1.15 synced names that are not synced any more. Forgetting them
+        // leaves both copies alone; a remembered one would look deleted.
+        let synced = |path: &Path| !crate::paths::is_unsynced_path(path);
+        let other = state.inactive_pairs.iter_mut();
+        for (baseline, reviews) in other
+            .map(|pair| (&mut pair.baseline, &mut pair.reviews))
+            .chain([(&mut state.baseline, &mut state.reviews)])
+        {
+            baseline.retain(|_, entry| synced(&entry.relative_path));
+            reviews.retain(|review| synced(&review.relative_path));
+        }
         // Expiry ends remote authorization, not ownership of an exact native
         // credential slot. Retain these locators until scoped cleanup confirms
         // deletion; startup must be able to recover interrupted retirement.
@@ -192,6 +213,29 @@ mod tests {
             remote_root_name: None,
             local_root,
             local_root_identity: None,
+        }
+    }
+
+    #[test]
+    fn only_an_unusable_state_file_is_reported_as_one() {
+        let notice = "another live Drive item now occupies this restore path";
+        assert_eq!(
+            DesktopError::InvalidState(notice.to_string()).to_string(),
+            notice
+        );
+
+        let directory = tempdir().unwrap();
+        let store = StateStore::new(directory.path().join("state.json"));
+        store.save(&DesktopState::default()).unwrap();
+        let newer = std::fs::read_to_string(store.path())
+            .unwrap()
+            .replace("\"schema_version\": 7", "\"schema_version\": 99");
+        for (bytes, detail) in [("{ cut off", "line 1"), (&newer, "schema version 99")] {
+            std::fs::write(store.path(), bytes).unwrap();
+            let shown = store.load().unwrap_err().to_string();
+            assert!(shown.starts_with("the saved state file is damaged or from a newer version"));
+            assert!(shown.contains(detail), "{shown}");
+            assert!(shown.contains("state.json"), "{shown}");
         }
     }
 

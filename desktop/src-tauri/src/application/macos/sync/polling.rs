@@ -55,13 +55,7 @@ pub(crate) fn start_polling(app: &tauri::AppHandle, runtime: &Runtime) {
             if !manager.may_sync(&runtime) {
                 continue;
             }
-            if matches!(
-                runtime.status(),
-                shellx_drive_desktop_core::SyncStatus::NeedsSetup
-                    | shellx_drive_desktop_core::SyncStatus::NeedsReconnect
-                    | shellx_drive_desktop_core::SyncStatus::Syncing
-                    | shellx_drive_desktop_core::SyncStatus::Paused
-            ) {
+            if !runtime.may_start_scheduled_check() {
                 continue;
             }
             let result = sync_roots_pass(&handle, &runtime, false, Some(generation)).await;

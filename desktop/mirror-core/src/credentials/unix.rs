@@ -62,10 +62,6 @@ macro_rules! credential_store {
                 CredentialRegistry::load()?.keys($service)
             }
 
-            pub fn delete_all_service_credentials() -> Result<()> {
-                delete_all_for_service($service)
-            }
-
             fn entry(account_key: &str) -> Result<keyring::Entry> {
                 keyring::Entry::new($service, account_key)
                     .map_err(|error| credential_error(error.to_string()))
@@ -107,23 +103,6 @@ credential_store!(PendingLinuxCredentialStore, PENDING_SERVICE);
 macro_rules! canonical_lifecycle {
     ($name:ident, $pending:ident, $agent:ident) => {
         impl $name {
-            pub fn delete_service_credentials_except(account_key: &str) -> Result<()> {
-                for key in Self::service_account_keys()? {
-                    if key != account_key {
-                        delete_exact(CANONICAL_SERVICE, &key)?;
-                    }
-                }
-                if Self::service_account_keys()?
-                    .iter()
-                    .any(|key| key != account_key)
-                {
-                    return Err(credential_error(
-                        "exact canonical cleanup was not confirmed",
-                    ));
-                }
-                Ok(())
-            }
-
             pub fn disconnect_credential_slots() -> Result<Vec<DisconnectCredentialSlot>> {
                 let canonical = Self::service_account_keys()?
                     .into_iter()
@@ -211,18 +190,6 @@ fn delete_exact(service: &str, account_key: &str) -> Result<()> {
         ));
     }
     CredentialRegistry::load()?.remove(service, account_key)
-}
-
-fn delete_all_for_service(service: &str) -> Result<()> {
-    for key in CredentialRegistry::load()?.keys(service)? {
-        delete_exact(service, &key)?;
-    }
-    if !CredentialRegistry::load()?.keys(service)?.is_empty() {
-        return Err(credential_error(
-            "service credential cleanup was not confirmed",
-        ));
-    }
-    Ok(())
 }
 
 fn credential_error(reason: impl AsRef<str>) -> DesktopError {

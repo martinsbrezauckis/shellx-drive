@@ -206,7 +206,12 @@ async fn get_backup_job(
     ) {
         return Err(ApiError::NotFound);
     }
-    let backup = read_v2_backup_metadata_for_state(&state, &job.backup_id).ok();
+    // Clients poll this route, and without a local sidecar each read parses the
+    // archive's whole manifest. A pending job has no completed metadata yet.
+    let pending = matches!(job.status.as_str(), "queued" | "running");
+    let backup = (!pending)
+        .then(|| read_v2_backup_metadata_for_state(&state, &job.backup_id).ok())
+        .flatten();
     Ok(Json(BackupJobResponse { job, backup }))
 }
 

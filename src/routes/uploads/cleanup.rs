@@ -1,13 +1,16 @@
 use axum::{extract::State, http::HeaderMap, Json};
 
 use crate::{
-    auth::require_admin_with_credential,
+    auth::{require_admin_with_credential, Actor, DriveCredential},
     error::{ApiError, ApiResult},
-    model::{UploadCleanupRequest, UploadCleanupResponse},
+    model::{UploadCleanupRequest, UploadCleanupResponse, UploadSession},
     server::AppState,
+    storage::UploadAdmissionPolicy,
 };
 
 const MAX_RECONCILE_ENTRIES_PER_BATCH: usize = 256;
+/// An open upload that received nothing for this long can give way to a new one.
+const IDLE_UPLOAD_SECONDS: i64 = 15 * 60;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UploadPartReconcileBatch {
@@ -30,6 +33,40 @@ pub(crate) fn reap_upload_candidates_lock_safe(
             .storage
             .reap_stale_upload_session(upload_id, older_than_seconds)
     })
+}
+
+/// Create an upload. One that was cut off stays open for a day, because it could
+/// still go on. When such uploads of the account take all the room, they give
+/// way; otherwise it could upload nothing until the day is over.
+pub(super) fn with_room_for_upload(
+    state: &AppState,
+    workspace_id: &str,
+    total_size: i64,
+    actor: &Actor,
+    source_credential: &DriveCredential,
+    create: impl Fn(UploadAdmissionPolicy) -> ApiResult<UploadSession>,
+) -> ApiResult<UploadSession> {
+    let policy = UploadAdmissionPolicy::default();
+    let created = create(policy);
+    if !matches!(created, Err(ApiError::TooManyRequests)) {
+        return created;
+    }
+    let idle = state.storage.idle_uploads_in_the_way(
+        workspace_id,
+        total_size,
+        IDLE_UPLOAD_SECONDS,
+        policy,
+        actor,
+    )?;
+    reap_upload_candidates_lock_safe_with(state, idle, |upload_id| {
+        state.storage.reap_idle_upload_in_the_way(
+            upload_id,
+            IDLE_UPLOAD_SECONDS,
+            actor,
+            source_credential,
+        )
+    })?;
+    create(policy)
 }
 
 /// Reconcile terminal or abandoned ordinary-upload parts without touching an
