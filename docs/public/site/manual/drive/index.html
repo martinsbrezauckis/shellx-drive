@@ -32,7 +32,7 @@
       <aside class="manual-tree" aria-label="Drive manual sections">
         <div class="manual-product">
           <h2>ShellX Drive</h2>
-          <span class="manual-version" data-app-version="0.1.14">v0.1.14</span>
+          <span class="manual-version" data-app-version="0.1.17">v0.1.17</span>
         </div>
         <label class="drive-search-label" for="manual-search">Find a section</label>
         <input id="manual-search" class="manual-search" type="search" placeholder="Pair, share, restore…" autocomplete="off" aria-controls="manual-navigation" />
@@ -273,7 +273,7 @@ sudo systemctl is-active shellx-drive.service</code></pre>
             <thead><tr><th scope="col">Platform</th><th scope="col">Install and verify</th></tr></thead>
             <tbody>
               <tr><td><a href="https://theshellx.com/download/drive/windows">Windows x86-64</a></td><td>Verify the installer checksum and its valid Digital Signature against the published manifest’s publisher identity. Run the NSIS installer, then launch ShellX Drive Desktop. Setup can install Microsoft WebView2 when needed.</td></tr>
-              <tr><td><a href="https://theshellx.com/download/drive/macos">macOS arm64</a></td><td>Verify the package’s Developer ID signature, notarization, staple, and Gatekeeper acceptance. Install it and launch ShellX Drive Desktop from Applications.</td></tr>
+              <tr><td><a href="https://theshellx.com/download/drive/macos">macOS arm64</a></td><td>Verify the package’s Developer ID signature, notarization, staple, and Gatekeeper acceptance. Open the disk image, drag ShellX Drive Desktop into your Applications folder, and launch it from there. Started from the disk image, the app cannot update itself; to correct that, quit it and drag it into Applications. Your servers and settings stay.</td></tr>
               <tr><td>Linux x86-64: <a href="https://theshellx.com/download/drive/linux-deb">Debian package</a> or <a href="https://theshellx.com/download/drive/linux-appimage">AppImage</a></td><td>Verify the matching updater signature with the authenticated Drive public key and check the checksum. Install the Debian package with your package manager, or keep the AppImage in a stable user-owned folder, make it executable, and run it.</td></tr>
             </tbody>
           </table>
@@ -454,7 +454,7 @@ sudo systemctl is-active shellx-drive.service</code></pre>
             <li><a href="https://github.com/martinsbrezauckis/shellx-drive/blob/main/docs/public/CONFIG.md">Server configuration</a></li>
             <li><a href="https://github.com/martinsbrezauckis/shellx-drive/blob/main/SECURITY.md">Security reporting policy</a></li>
           </ul>
-          <p class="manual-note">This manual covers ShellX Drive v0.1.14. Downloads resolve through the official Drive download routes.</p>
+          <p class="manual-note">This manual covers ShellX Drive v0.1.17. Downloads resolve through the official Drive download routes.</p>
           <div class="manual-actions"><a class="manual-button" href="#manual-content">Back to the top</a><a class="manual-button" href="https://theshellx.com/drive/">ShellX Drive</a></div>
         </section>
       </main>

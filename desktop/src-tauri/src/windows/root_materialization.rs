@@ -1,8 +1,11 @@
 //! Checked creation and retained attachment for a new Windows pair root.
 
+use shellx_drive_desktop_core::ensure_folder_for_new_location;
+use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+
 use super::{
     transfer_execution::{
-        local_target, open_checked_rename_directory, pin_checked_rename_directory_chain,
+        local_target, open_checked_directory, pin_checked_rename_directory_chain,
     },
     *,
 };
@@ -27,6 +30,8 @@ pub(super) fn ensure_local_directory_pinned(
     })?;
     let mut current = root.to_path_buf();
     let mut pins = pin_checked_rename_directory_chain(root, root)?;
+    // The base is pinned already. This handle can read its permissions as well.
+    pins.push(open_checked_directory(root, READ_CONTROL)?);
     for component in relative.components() {
         let std::path::Component::Normal(name) = component else {
             return Err(DesktopError::UnsafePath(
@@ -39,8 +44,19 @@ pub(super) fn ensure_local_directory_pinned(
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(DesktopError::Io(error)),
         }
-        pins.push(open_checked_rename_directory(&child)?);
+        let folder = open_checked_directory(&child, READ_CONTROL)?;
+        let above = pins.last().ok_or_else(|| {
+            DesktopError::UnsafePath("Drive folder has no pinned parent".to_string())
+        })?;
+        // Both handles keep their folders where they are until the marker is
+        // written, so what is checked here is what the location gets.
+        ensure_folder_for_new_location(&folder, above, name)?;
+        pins.push(folder);
         current = child;
     }
     Ok(pins)
 }
+
+#[cfg(test)]
+#[path = "root_materialization_tests.rs"]
+mod tests;

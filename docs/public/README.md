@@ -1,6 +1,6 @@
 # ShellX Drive public documentation
 
-<span data-app-version="0.1.16">ShellX Drive v0.1.16</span>
+<span data-app-version="0.1.17">ShellX Drive v0.1.17</span>
 
 Use the [product manual](https://docs.theshellx.com/manual/drive/) and these guides
 to install, configure, and operate ShellX Drive. The server and package are

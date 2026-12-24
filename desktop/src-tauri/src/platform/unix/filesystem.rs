@@ -55,7 +55,10 @@ mod tests;
 /// platform tagged, so a legacy NTFS record cannot be adopted on Unix.
 pub(crate) struct UnixRootGuard {
     pub(super) root: fs::File,
+    /// As it is saved. Its disk number is the one from the pairing.
     pub(super) identity: DirectoryIdentity,
+    /// The number that the disk of the root has now.
+    pub(super) disk: u64,
     pub(super) path: std::path::PathBuf,
 }
 

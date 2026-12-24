@@ -2,7 +2,7 @@
 
 use std::{ffi::c_void, fs::File, os::fd::AsRawFd, ptr::null_mut};
 
-use crate::{DesktopError, Result};
+use crate::{paths::new_location::Entry, DesktopError, Result};
 
 // ABI verified against the installed SDK's sys/acl.h and membership.h;
 // these opaque pointers, enum values and symbols are exported by libSystem.
@@ -22,8 +22,18 @@ unsafe extern "C" {
     fn acl_get_entry(acl: *mut c_void, index: libc::c_int, entry: *mut AclEntry) -> libc::c_int;
     fn acl_get_tag_type(entry: AclEntry, tag: *mut libc::c_int) -> libc::c_int;
     fn acl_get_qualifier(entry: AclEntry) -> *mut c_void;
+    fn acl_get_permset_mask_np(entry: AclEntry, mask: *mut u64) -> libc::c_int;
+    fn acl_get_flagset_np(object: *mut c_void, flags: *mut *mut c_void) -> libc::c_int;
+    fn acl_get_flag_np(flags: *mut c_void, flag: libc::c_int) -> libc::c_int;
     fn mbr_uid_to_uuid(uid: libc::uid_t, uuid: *mut u8) -> libc::c_int;
 }
+
+const ACL_ENTRY_FILE_INHERIT: libc::c_int = 1 << 5;
+const ACL_ENTRY_DIRECTORY_INHERIT: libc::c_int = 1 << 6;
+const ACL_ENTRY_LIMIT_INHERIT: libc::c_int = 1 << 7;
+const ACL_ENTRY_ONLY_INHERIT: libc::c_int = 1 << 8;
+/// Data, search, attributes, extended attributes, security, synchronize.
+const ACL_READ_ONLY: u64 = 1 << 1 | 1 << 3 | 1 << 7 | 1 << 9 | 1 << 11 | 1 << 20;
 
 struct Acl(*mut c_void);
 
@@ -76,7 +86,11 @@ impl Acl {
     }
 }
 
-pub(super) fn validate(file: &File) -> Result<()> {
+/// Every entry for somebody else, and whether it denies.
+fn entries_for_others(
+    file: &File,
+    mut check: impl FnMut(AclEntry, [u8; 16], bool) -> Result<()>,
+) -> Result<()> {
     let Some(acl) = Acl::read(file)? else {
         return Ok(());
     };
@@ -85,10 +99,7 @@ pub(super) fn validate(file: &File) -> Result<()> {
         if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
             return Err(DesktopError::Io(std::io::Error::last_os_error()));
         }
-        if tag == ACL_EXTENDED_DENY {
-            return Ok(());
-        }
-        if tag != ACL_EXTENDED_ALLOW {
+        if tag != ACL_EXTENDED_ALLOW && tag != ACL_EXTENDED_DENY {
             return Err(DesktopError::UnsafePath(
                 "private staging has an unknown ACL entry".into(),
             ));
@@ -105,12 +116,49 @@ pub(super) fn validate(file: &File) -> Result<()> {
         let principal = unsafe { qualifier.cast::<[u8; 16]>().read_unaligned() };
         unsafe { acl_free(qualifier) };
         if principal != owner {
-            return Err(DesktopError::UnsafePath(
-                "private staging ACL grants another principal access".into(),
-            ));
+            check(entry, principal, tag == ACL_EXTENDED_DENY)?;
         }
         Ok(())
     })
+}
+
+pub(super) fn validate(file: &File) -> Result<()> {
+    entries_for_others(file, |_, _, denied| {
+        if denied {
+            return Ok(());
+        }
+        Err(DesktopError::UnsafePath(
+            "private staging ACL grants another principal access".into(),
+        ))
+    })
+}
+
+/// What others may change in this folder, or, if `passed_on`, what a new folder
+/// in it gets: only the entries for folders, and not further than they say.
+pub(in crate::paths) fn acl_entries(folder: &File, passed_on: bool) -> Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    entries_for_others(folder, |entry, principal, denied| {
+        let (mut mask, mut flags) = (0, null_mut());
+        if unsafe { acl_get_permset_mask_np(entry, &mut mask) } != 0
+            || unsafe { acl_get_flagset_np(entry, &mut flags) } != 0
+        {
+            return Err(DesktopError::Io(std::io::Error::last_os_error()));
+        }
+        let flag = |flag| unsafe { acl_get_flag_np(flags, flag) } == 1;
+        let (folders, files) = (
+            flag(ACL_ENTRY_DIRECTORY_INHERIT),
+            flag(ACL_ENTRY_FILE_INHERIT),
+        );
+        let (here, further) = if passed_on {
+            (folders, folders && !flag(ACL_ENTRY_LIMIT_INHERIT))
+        } else {
+            (!flag(ACL_ENTRY_ONLY_INHERIT), true)
+        };
+        let at = [here, further && folders, further && files];
+        Entry::add(&mut entries, denied, &principal, mask & !ACL_READ_ONLY, at);
+        Ok(())
+    })?;
+    Ok(entries)
 }
 
 /// Called only after admitting a newly created, empty, owner-private object.

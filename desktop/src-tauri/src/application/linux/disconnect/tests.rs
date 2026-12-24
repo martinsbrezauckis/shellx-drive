@@ -34,11 +34,18 @@ fn stuck_state_file(marker: &PairMarker, local_root: &Path) -> String {
     .to_string()
 }
 
-fn finish_removal_after(change_folder: impl FnOnce(&Path)) -> DesktopState {
+/// Returns the final state, and whether a marker is left in the folder. With
+/// `restarted` the disk had another number when the folder was paired.
+fn finish_removal_after(
+    restarted: bool,
+    change_folder: impl FnOnce(&Path),
+) -> (DesktopState, bool) {
     let directory = crate::platform::unix::filesystem::test_fixture_directory();
     let root = directory.path().join("My files");
     fs::create_dir(&root).unwrap();
     let guard = UnixRootGuard::acquire(&root, None).unwrap();
+    let mut identity = guard.identity().clone();
+    identity.volume_serial += u64::from(restarted);
     let marker = PairMarker::from(&SyncPair {
         server_url: "https://drive.example.test".to_string(),
         account_email: "person@example.test".to_string(),
@@ -47,7 +54,7 @@ fn finish_removal_after(change_folder: impl FnOnce(&Path)) -> DesktopState {
         remote_root_id: None,
         remote_root_name: None,
         local_root: root.clone(),
-        local_root_identity: Some(guard.identity().clone()),
+        local_root_identity: Some(identity),
     });
     guard.write_or_recognize_pair_marker(&marker).unwrap();
     change_folder(&root);
@@ -69,20 +76,29 @@ fn finish_removal_after(change_folder: impl FnOnce(&Path)) -> DesktopState {
     .unwrap();
     assert_eq!(credentials_removed, 1);
     assert!(store.load().unwrap().uninstall_cleanup_ready());
-    state
+    (state, root.join(".shellx-drive-pair.json").exists())
 }
 
 #[test]
 fn a_removal_stuck_on_a_deleted_folder_finishes() {
-    let state = finish_removal_after(|root| fs::remove_dir_all(root).unwrap());
+    let (state, _) = finish_removal_after(false, |root| fs::remove_dir_all(root).unwrap());
     assert!(state.last_error.is_none());
 }
 
 #[test]
 fn a_removal_stuck_on_a_recreated_folder_finishes_and_leaves_that_folder_alone() {
-    finish_removal_after(|root| {
+    finish_removal_after(false, |root| {
         fs::rename(root, root.with_file_name("moved away")).unwrap();
         fs::create_dir(root).unwrap();
         fs::write(root.join("mine.txt"), b"mine").unwrap();
     });
+}
+
+#[test]
+fn a_removal_removes_the_marker_also_after_a_restart() {
+    for restarted in [false, true] {
+        let (state, marker_left) = finish_removal_after(restarted, |_| {});
+        assert!(state.last_error.is_none());
+        assert!(!marker_left, "after a restart: {restarted}");
+    }
 }

@@ -43,7 +43,7 @@ pub(super) fn validate_private_file(file: &fs::File) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) use macos_acl::protect_new_private_file;
+pub(super) use macos_acl::{acl_entries, protect_new_private_file};
 
 fn validate_owner_private(metadata: &fs::Metadata, path: &Path, directory: bool) -> Result<()> {
     use std::os::unix::fs::MetadataExt;

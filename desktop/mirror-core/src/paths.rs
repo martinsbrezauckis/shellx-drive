@@ -12,6 +12,7 @@ use walkdir::WalkDir;
 
 use crate::{error::Result, hex_digest, DesktopError};
 
+mod new_location;
 #[cfg(target_os = "windows")]
 mod private_staging;
 mod remote;
@@ -19,6 +20,7 @@ mod remote;
 mod staging_tests;
 #[cfg(unix)]
 mod unix_staging;
+pub use new_location::ensure_folder_for_new_location;
 pub use remote::{inspect_remote_paths, map_remote_paths, RemotePathIssue, RemotePathMapping};
 
 /// Encode an admitted absolute path for a pathname-based Windows API without

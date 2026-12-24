@@ -298,6 +298,7 @@ desktop/mirror-core/src/model.rs
 desktop/mirror-core/src/pair_profiles.rs
 desktop/mirror-core/src/pair_profiles_tests.rs
 desktop/mirror-core/src/paths.rs
+desktop/mirror-core/src/paths/new_location.rs
 desktop/mirror-core/src/paths/private_staging.rs
 desktop/mirror-core/src/paths/remote.rs
 desktop/mirror-core/src/paths/staging_tests.rs
@@ -319,6 +320,7 @@ desktop/mirror-core/src/session_revocations/candidate/recovery_order.rs
 desktop/mirror-core/src/session_revocations/candidate/recovery_order/tests.rs
 desktop/mirror-core/src/session_revocations/tests.rs
 desktop/mirror-core/src/state.rs
+desktop/mirror-core/src/state/review_kind.rs
 desktop/mirror-core/src/state/unix_app_data.rs
 desktop/mirror-core/src/state_agent_disconnect_tests.rs
 desktop/mirror-core/src/state_limits.rs
@@ -550,6 +552,7 @@ desktop/src-tauri/src/platform/unix/filesystem/tests/macos_mutations/local_race.
 desktop/src-tauri/src/platform/unix/filesystem/tests/macos_mutations/planned_race.rs
 desktop/src-tauri/src/platform/unix/filesystem/tests/macos_mutations/private_cleanup.rs
 desktop/src-tauri/src/platform/unix/filesystem/tests/mutations.rs
+desktop/src-tauri/src/platform/unix/filesystem/tests/restart.rs
 desktop/src-tauri/src/platform/unix/filesystem/tests/restore_publication.rs
 desktop/src-tauri/src/platform/unix/instance.rs
 desktop/src-tauri/src/platform/unix/tests.rs
@@ -586,6 +589,7 @@ desktop/src-tauri/src/windows/review_execution/authority.rs
 desktop/src-tauri/src/windows/review_execution/mutations.rs
 desktop/src-tauri/src/windows/review_execution/retained.rs
 desktop/src-tauri/src/windows/root_materialization.rs
+desktop/src-tauri/src/windows/root_materialization_tests.rs
 desktop/src-tauri/src/windows/root_sync.rs
 desktop/src-tauri/src/windows/session_credentials.rs
 desktop/src-tauri/src/windows/session_credentials/publication.rs
@@ -616,6 +620,7 @@ desktop/ui/fonts/InterVariable.woff2
 desktop/ui/fonts/OFL.txt
 desktop/ui/fonts/README.md
 desktop/ui/app.js
+desktop/ui/app-update-failure.mjs
 desktop/ui/app-updates.mjs
 desktop/ui/background-refresh.mjs
 desktop/ui/bootstrap-state.mjs

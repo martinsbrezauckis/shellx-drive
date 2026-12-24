@@ -6,7 +6,7 @@
 
 use serde::Serialize;
 use shellx_drive_desktop_core::ReviewAction;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, State, WebviewWindow};
 
 use super::{ConnectionManager, DesktopView, Runtime};
 
@@ -49,6 +49,7 @@ pub(crate) fn prepare_review_action(
 #[tauri::command]
 pub(crate) async fn choose_review_action(
     app: AppHandle,
+    window: WebviewWindow,
     manager: State<'_, ConnectionManager>,
     connection_id: Option<String>,
     review_id: String,
@@ -59,7 +60,7 @@ pub(crate) async fn choose_review_action(
         .resolve(connection_id.as_deref())
         .map_err(|error| error.to_string())?;
     let prompt = native_review_prompt(&runtime, &review_id, action, &confirmation_id)?;
-    execute_after_native_choice(show_native_review_dialog(&app, prompt).await, || async {
+    execute_after_native_choice(show_native_review_dialog(&window, prompt).await, || async {
         #[cfg(target_os = "windows")]
         {
             return super::windows::choose_review_action_impl(

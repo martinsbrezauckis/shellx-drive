@@ -9,6 +9,7 @@ use super::{marker::PAIR_MARKER_FILE, test_fixture_directory, UnixRootGuard};
 mod child_root;
 mod mutations;
 mod planning;
+mod restart;
 mod restore_publication;
 
 #[cfg(target_os = "macos")]

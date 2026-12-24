@@ -4,6 +4,7 @@ import { applyLoginReply, beginWorkspaceDiscovery, driveLocationChoices, emptySe
 import { completeWorkspacePage, selectDiscoveredRoot } from "./setup-pages.mjs";
 import { formatByteSize, normalizeSyncLocations, renderDiscoveredRoots, renderSyncLocations } from "./sync-locations.mjs";
 import { bindActivityHistory, emptyHistoryState } from "./activity-history.mjs";
+import { keepUpdateOffer } from "./app-update-failure.mjs";
 import { applyDesktopUpdateEvent, emptyDesktopUpdateState, renderDesktopUpdate, renderDesktopUpdateNotice, renderDesktopUpdateRecoveryNotice } from "./app-updates.mjs";
 import { connectionArguments, connectionDraft, connectionFolder, connectionHistoryPage, connectionStatus, duplicateConnectionFromError, icon, intervalLabel, intervalOptions, normalizeConnectionsView, renderAppPreferences, renderConnectionEditor, renderConnectionHistory, renderPasswordFields, renderServers, verifiedDuplicate } from "./connection-management.mjs";
 
@@ -869,6 +870,7 @@ function bindRootsAndReviews(connectionId, view) {
 
 async function checkDesktopUpdate(view, { silent = false } = {}) {
   if (["checking", "downloading", "installing", "restarting"].includes(desktopUpdate.status)) return;
+  const offer = desktopUpdate.info ? desktopUpdate : null;
   desktopUpdate = { ...emptyDesktopUpdateState(), status: "checking" };
   if (!silent || showSettings) render(view, { preserveViewport: silent });
   try {
@@ -877,7 +879,9 @@ async function checkDesktopUpdate(view, { silent = false } = {}) {
       ? { ...emptyDesktopUpdateState(), status: "available", info }
       : { ...emptyDesktopUpdateState(), status: "current" };
   } catch (error) {
-    desktopUpdate = silent
+    desktopUpdate = offer
+      ? keepUpdateOffer(offer, error?.message ?? String(error), { mac: isMac(), checking: true })
+      : silent
       ? emptyDesktopUpdateState()
       : { ...emptyDesktopUpdateState(), status: "error", error: error?.message ?? String(error) };
   }
@@ -890,7 +894,8 @@ async function checkDesktopUpdate(view, { silent = false } = {}) {
 
 async function installDesktopUpdate(view) {
   if (desktopUpdate.status !== "available") return;
-  const candidateId = desktopUpdate.info?.candidateId;
+  const offer = desktopUpdate;
+  let candidateId = offer.info?.candidateId;
   if (typeof candidateId !== "string" || !candidateId) {
     desktopUpdate = {
       ...desktopUpdate,
@@ -910,9 +915,21 @@ async function installDesktopUpdate(view) {
     desktopUpdate = applyDesktopUpdateEvent(desktopUpdate, message);
     render(currentView || view);
   };
-  desktopUpdate = { ...desktopUpdate, status: "downloading", received: 0, total: null, error: "" };
+  desktopUpdate = { ...desktopUpdate, status: "downloading", received: 0, total: null, error: "", failure: null };
   render(view);
+  let checking = Boolean(offer.failure);
   try {
+    // The app lets go of the checked update when an install fails, so check again first.
+    if (checking) {
+      const info = await invoke("check_desktop_update");
+      if (!info) {
+        desktopUpdate = { ...emptyDesktopUpdateState(), status: "current" };
+        return render(currentView || view);
+      }
+      desktopUpdate = { ...desktopUpdate, info };
+      candidateId = info.candidateId;
+      checking = false;
+    }
     await invoke("install_desktop_update", { candidateId, events });
     // The typed native stream reports verification and restart before this
     // command resolves. Do not replace that final state with stale copy.
@@ -920,9 +937,13 @@ async function installDesktopUpdate(view) {
       desktopUpdate = { ...desktopUpdate, status: "installing" };
     }
   } catch (error) {
-    desktopUpdate = { ...desktopUpdate, status: "error", error: error?.message ?? String(error) };
+    desktopUpdate = keepUpdateOffer(desktopUpdate, error?.message ?? String(error), { mac: isMac(), checking });
   }
   render(currentView || view);
+}
+
+function isMac() {
+  return /Macintosh|Mac OS X/.test(globalThis.navigator?.userAgent ?? "");
 }
 
 

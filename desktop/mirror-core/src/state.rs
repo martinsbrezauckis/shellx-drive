@@ -11,6 +11,7 @@ use crate::{
     DesktopError, DesktopState, PairMarker, Result, SyncPair,
 };
 
+mod review_kind;
 #[cfg(unix)]
 mod unix_app_data;
 
@@ -84,6 +85,7 @@ impl StateStore {
         {
             baseline.retain(|_, entry| synced(&entry.relative_path));
             reviews.retain(|review| synced(&review.relative_path));
+            review_kind::correct_folder_reviews(baseline, reviews);
         }
         // Expiry ends remote authorization, not ownership of an exact native
         // credential slot. Retain these locators until scoped cleanup confirms

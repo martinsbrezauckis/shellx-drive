@@ -9,8 +9,8 @@ use shellx_drive_desktop_core::{
 
 use super::super::{
     descriptor::{
-        destination_parent, device_number, directory_identity, entry_at_matches, file_identity,
-        open_absolute_parent, open_entry_at, rename_noreplace_at,
+        destination_parent, device_number, entry_at_matches, file_identity, open_absolute_parent,
+        open_entry_at, rename_noreplace_at, saved_identity,
     },
     UnixRootGuard,
 };
@@ -134,7 +134,7 @@ where
     guard.require_exact_pair_marker(marker)?;
     let (source_parent, source_leaf) = open_absolute_parent(&guard.path)?;
     let source_root = open_entry_at(&source_parent, &source_leaf, true)?;
-    if directory_identity(&source_root)? != *guard.identity() {
+    if saved_identity(guard, &source_root)? != *guard.identity() {
         return Err(DesktopError::UnsafePath(
             "the retained Drive root path no longer names the verified paired directory"
                 .to_string(),

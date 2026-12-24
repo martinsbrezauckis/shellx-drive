@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.17
+
+- Security, for computers with several users: a new location no longer uses a
+  folder that another user prepared in your local Drive folder. That user could
+  have added files to your Drive.
+- macOS and Linux: a synced folder goes on after a restart of the computer. It
+  could stop with "the configured Drive folder was replaced", on Linux mainly
+  with external or several disks. A folder that stands still now goes on by
+  itself after this update; there is no need to add the server again.
+- macOS: the disk image shows where the app belongs: drag it to
+  **Applications**. An app that was started from the disk image cannot update
+  itself and now says so.
+- Desktop: when an update fails, the app says why, and the update stays on offer.
+- Desktop: a folder that was deleted in Drive while 0.1.15 was running can be
+  moved to recovery without choosing **Recheck review** first.
+- Windows: the window that asks you to confirm a review stays in front of the
+  app. Behind it, the app looked frozen.
+- Linux: empty boxes and buttons for a choice no longer look selected.
+
 ## 0.1.16
 
 - Security: a single request, sent without signing in, could stop the Drive

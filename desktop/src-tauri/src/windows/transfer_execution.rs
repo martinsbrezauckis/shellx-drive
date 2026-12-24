@@ -731,6 +731,11 @@ pub(super) fn open_checked_rename_source(root: &Path, source: &Path) -> CoreResu
 /// withheld. Holding the handle prevents a concurrent rename/delete of
 /// that directory until the native rename returns.
 pub(super) fn open_checked_rename_directory(path: &Path) -> CoreResult<fs::File> {
+    open_checked_directory(path, 0)
+}
+
+/// The same, with `more_access` than a rename needs.
+pub(super) fn open_checked_directory(path: &Path, more_access: u32) -> CoreResult<fs::File> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -739,7 +744,7 @@ pub(super) fn open_checked_rename_directory(path: &Path) -> CoreResult<fs::File>
 
     let file = fs::OpenOptions::new()
         .read(true)
-        .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_TRAVERSE)
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_TRAVERSE | more_access)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;

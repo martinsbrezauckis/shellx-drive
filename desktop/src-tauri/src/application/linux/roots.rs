@@ -393,6 +393,12 @@ fn materialize_discovered_roots_with_guard(
                 return Err(error);
             }
         };
+        // As on macOS and Windows: what is in a folder that is already there was
+        // not put there for this location.
+        if let Err(error) = root_guard.ensure_empty_root() {
+            rollback_created_markers(&created);
+            return Err(error);
+        }
         let pair = SyncPair {
             server_url: normalized_server_url.to_string(),
             account_email: session.email.clone(),

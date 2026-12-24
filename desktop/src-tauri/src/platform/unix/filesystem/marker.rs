@@ -2,14 +2,15 @@
 
 use std::{
     ffi::{OsStr, OsString},
+    fs,
     io::{Read, Write},
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use shellx_drive_desktop_core::{
-    ensure_single_linked_regular_file, DesktopError, PairMarker, PairMarkerDisposition,
-    Result as CoreResult,
+    ensure_single_linked_regular_file, DesktopError, DirectoryIdentity, PairMarker,
+    PairMarkerDisposition, Result as CoreResult,
 };
 
 use super::{
@@ -25,7 +26,7 @@ pub(super) fn write_or_recognize(
     guard: &UnixRootGuard,
     marker: &PairMarker,
 ) -> CoreResult<PairMarkerDisposition> {
-    if let Some(existing) = read_marker(guard)? {
+    if let Some(existing) = read_marker(&guard.root)? {
         return if existing == *marker {
             Ok(PairMarkerDisposition::ExistingIdentical)
         } else {
@@ -64,7 +65,7 @@ pub(super) fn write_or_recognize(
 }
 
 pub(super) fn require_exact(guard: &UnixRootGuard, marker: &PairMarker) -> CoreResult<()> {
-    match read_marker(guard)? {
+    match read_marker(&guard.root)? {
         Some(existing) if existing == *marker => Ok(()),
         _ => Err(DesktopError::InvalidState(
             "the configured Drive folder marker is missing; pair the folder again".to_string(),
@@ -73,7 +74,7 @@ pub(super) fn require_exact(guard: &UnixRootGuard, marker: &PairMarker) -> CoreR
 }
 
 pub(super) fn remove_exact(guard: &UnixRootGuard, marker: &PairMarker) -> CoreResult<bool> {
-    match read_marker(guard)? {
+    match read_marker(&guard.root)? {
         None => Ok(false),
         Some(existing) if existing == *marker => {
             unlink_at(&guard.root, OsStr::new(PAIR_MARKER_FILE))?;
@@ -85,8 +86,15 @@ pub(super) fn remove_exact(guard: &UnixRootGuard, marker: &PairMarker) -> CoreRe
     }
 }
 
-fn read_marker(guard: &UnixRootGuard) -> CoreResult<Option<PairMarker>> {
-    let mut file = match open_regular_file_at(&guard.root, OsStr::new(PAIR_MARKER_FILE)) {
+/// Whether this open folder holds the marker of a pairing with this identity.
+/// One that cannot be read proves nothing.
+pub(super) fn is_for(folder: &fs::File, identity: &DirectoryIdentity) -> bool {
+    let marker = read_marker(folder).ok().flatten();
+    marker.is_some_and(|marker| marker.local_root_identity.as_ref() == Some(identity))
+}
+
+fn read_marker(root: &fs::File) -> CoreResult<Option<PairMarker>> {
+    let mut file = match open_regular_file_at(root, OsStr::new(PAIR_MARKER_FILE)) {
         Ok(file) => file,
         Err(DesktopError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(None);

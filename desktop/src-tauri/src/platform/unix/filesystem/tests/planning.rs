@@ -329,7 +329,7 @@ fn a_planned_unix_folder_is_made_only_in_a_parent_that_is_there() {
 }
 
 /// What both sides had at the last sync: ID, folder in Drive and path.
-fn synced_rows(
+pub(super) fn synced_rows(
     synced: &shellx_drive_desktop_core::LocalTreeInspection,
     ids: &[(&str, Option<&str>, &str)],
 ) -> (BTreeMap<String, BaselineEntry>, Vec<RemoteEntry>) {
@@ -368,7 +368,7 @@ fn synced_rows(
     (baseline, remote)
 }
 
-fn planning_tree(
+pub(super) fn planning_tree(
     guard: &UnixRootGuard,
     root: &std::path::Path,
 ) -> shellx_drive_desktop_core::LocalTreeInspection {

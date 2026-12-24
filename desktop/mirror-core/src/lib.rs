@@ -39,6 +39,7 @@ mod sync_roots;
 mod uninstall_offboarding;
 mod uninstall_readiness;
 
+pub use paths::ensure_folder_for_new_location;
 #[cfg(target_os = "macos")]
 pub use paths::protect_new_private_staging_file;
 

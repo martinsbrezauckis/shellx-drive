@@ -5,7 +5,7 @@ use std::future::Future;
 use shellx_drive_desktop_core::{
     resolve_review_decision, sync_pair_id, ReviewAction, ReviewDecision,
 };
-use tauri::AppHandle;
+use tauri::WebviewWindow;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use super::{ensure_review_confirmation_pair, Runtime};
@@ -51,16 +51,18 @@ pub(super) fn native_review_prompt(
         .iter()
         .find(|item| item.id == review_id)
         .ok_or_else(|| "That review item is no longer pending.".to_string())?;
-    let action_copy =
-        match resolve_review_decision(item, action).map_err(|error| error.to_string())? {
-            ReviewDecision::TrashRemote => "Move this file to Drive trash",
-            ReviewDecision::RestoreLocal => "Restore this file to the local Drive folder",
-            ReviewDecision::RecoverLocal => "Move this local copy to recovery",
-            ReviewDecision::RestoreRemote => "Restore this file to Drive",
-            ReviewDecision::RemoveRetainedRoot => {
-                "Move this retained local Drive root to recovery and remove its pairing"
-            }
-        };
+    let thing = if item.is_directory { "folder" } else { "file" };
+    let action_copy = match resolve_review_decision(item, action)
+        .map_err(|error| error.to_string())?
+    {
+        ReviewDecision::TrashRemote => format!("Move this {thing} to Drive trash"),
+        ReviewDecision::RestoreLocal => format!("Restore this {thing} to the local Drive folder"),
+        ReviewDecision::RecoverLocal => "Move this local copy to recovery".to_string(),
+        ReviewDecision::RestoreRemote => format!("Restore this {thing} to Drive"),
+        ReviewDecision::RemoveRetainedRoot => {
+            "Move this retained local Drive root to recovery and remove its pairing".to_string()
+        }
+    };
     let root_name = pair
         .remote_root_name
         .as_deref()
@@ -91,10 +93,13 @@ fn shown_name(name: &str) -> String {
     shown
 }
 
-pub(super) async fn show_native_review_dialog(app: &AppHandle, prompt: String) -> bool {
+pub(super) async fn show_native_review_dialog(window: &WebviewWindow, prompt: String) -> bool {
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    app.dialog()
+    // Without an owner the dialog can lie behind the app, which then looks frozen.
+    window
+        .dialog()
         .message(prompt)
+        .parent(window)
         .title("Confirm ShellX Drive review action")
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(

@@ -274,6 +274,9 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
 .field:first-child { margin-top: 0; }
 .check-field { display: flex; align-items: start; gap: 9px; margin-top: var(--sp-4); font-size: 13px; }
 .desktop-app input[type="checkbox"], .desktop-app input[type="radio"] { min-height: 16px; width: 16px; accent-color: var(--drive-accent); flex: 0 0 auto; }
+/* WebKitGTK fills an unticked box or radio dark when the accent is as light as ours. */
+:root[data-theme="light"] .desktop-app input:is([type="checkbox"], [type="radio"]):not(:checked) { accent-color: auto; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .desktop-app input:is([type="checkbox"], [type="radio"]):not(:checked) { accent-color: auto; } }
 .check-field input { margin: 3px 0 0; }
 .desktop-app input[readonly] { background: var(--drive-panel); color: var(--drive-muted); }
 .form-block { background: var(--drive-surface); border-top: 1px solid var(--drive-line); padding: 18px var(--sp-4); margin-top: var(--sp-4); }

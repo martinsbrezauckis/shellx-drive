@@ -6,7 +6,11 @@ Gatekeeper acceptance before launching.
 
 ## Add a server connection
 
-1. Install and launch **ShellX Drive Desktop** from **Applications**.
+1. Open the disk image, drag **ShellX Drive Desktop** into your **Applications**
+   folder in Finder, and launch it from there. Started from the disk image, the
+   app cannot update itself ("Read-only file system") and no longer starts at
+   login once the image is ejected. To correct that, quit the app and drag it
+   into **Applications**; your servers and settings stay.
 2. On first launch, choose appearance, **Launch at login**, and the **Default
    sync check interval** in **App preferences**, then **Save and continue**.
 3. In **Servers**, select **Add server**, enter a friendly name and the server's

@@ -23,26 +23,39 @@ use windows_sys::Win32::{
         NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
     },
     Security::{
-        EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation,
-        InitializeSecurityDescriptor, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
-        SetSecurityDescriptorOwner, TokenUser, ACCESS_ALLOWED_ACE, CONTAINER_INHERIT_ACE,
-        DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
-        PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SE_DACL_PRESENT,
-        SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+        EqualSid, GetAce, GetLengthSid, GetSecurityDescriptorControl, GetTokenInformation,
+        InitializeSecurityDescriptor, IsWellKnownSid, MapGenericMask, SetSecurityDescriptorControl,
+        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TokenPrimaryGroup, TokenUser,
+        WinBuiltinAdministratorsSid, WinCreatorGroupSid, WinCreatorOwnerRightsSid,
+        WinCreatorOwnerSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACL, CONTAINER_INHERIT_ACE,
+        DACL_SECURITY_INFORMATION, GENERIC_MAPPING, INHERIT_ONLY_ACE, NO_PROPAGATE_INHERIT_ACE,
+        OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        SECURITY_ATTRIBUTES, SE_DACL_PRESENT, SE_DACL_PROTECTED, TOKEN_INFORMATION_CLASS,
+        TOKEN_QUERY, WELL_KNOWN_SID_TYPE,
     },
     Storage::FileSystem::{
         CreateDirectoryW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, READ_CONTROL,
     },
-    System::SystemServices::ACCESS_ALLOWED_ACE_TYPE,
+    System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, ACCESS_DENIED_CALLBACK_ACE_TYPE,
+        ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE, ACCESS_DENIED_OBJECT_ACE_TYPE,
+    },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
-use crate::{DesktopError, Result};
+use crate::{paths::new_location::Entry, DesktopError, Result};
 
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 const INHERIT_TO_CHILDREN: u32 = 3;
+const DENYING_ACES: [u32; 4] = [
+    ACCESS_DENIED_ACE_TYPE,
+    ACCESS_DENIED_OBJECT_ACE_TYPE,
+    ACCESS_DENIED_CALLBACK_ACE_TYPE,
+    ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE,
+];
 
 #[repr(C)]
 #[derive(Default)]
@@ -56,6 +69,7 @@ struct SecurityDescriptor {
     dacl: *mut c_void,
 }
 
+/// A SID from the token of this process.
 struct CurrentUserSid {
     _storage: Vec<u8>,
     sid: *mut c_void,
@@ -75,12 +89,17 @@ impl Drop for PrivateAcl {
 }
 
 fn current_user_sid() -> Result<CurrentUserSid> {
+    token_sid(TokenUser)
+}
+
+/// The user or the primary group. Both answers begin with the pointer to the SID.
+fn token_sid(kind: TOKEN_INFORMATION_CLASS) -> Result<CurrentUserSid> {
     let mut token: HANDLE = null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(DesktopError::Io(std::io::Error::last_os_error()));
     }
     let mut required = 0_u32;
-    unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut required) };
+    unsafe { GetTokenInformation(token, kind, null_mut(), 0, &mut required) };
     if required == 0 {
         unsafe { CloseHandle(token) };
         return Err(DesktopError::Io(std::io::Error::last_os_error()));
@@ -89,7 +108,7 @@ fn current_user_sid() -> Result<CurrentUserSid> {
     let success = unsafe {
         GetTokenInformation(
             token,
-            TokenUser,
+            kind,
             storage.as_mut_ptr().cast(),
             required,
             &mut required,
@@ -99,12 +118,7 @@ fn current_user_sid() -> Result<CurrentUserSid> {
     if success == 0 {
         return Err(DesktopError::Io(std::io::Error::last_os_error()));
     }
-    let sid = unsafe {
-        (storage.as_ptr().cast::<TOKEN_USER>())
-            .read_unaligned()
-            .User
-            .Sid
-    };
+    let sid = unsafe { storage.as_ptr().cast::<*mut c_void>().read_unaligned() };
     if sid.is_null() {
         return Err(DesktopError::InvalidState(
             "Windows returned an empty current-user SID".to_string(),
@@ -237,37 +251,141 @@ fn checked_handle(path: &Path, directory: bool) -> Result<fs::File> {
     Ok(file)
 }
 
-fn validate_handle(file: &fs::File, expected_flags: u8) -> Result<()> {
-    let current = current_user_sid()?;
-    let mut owner = null_mut();
-    let mut dacl = null_mut();
-    let mut descriptor = null_mut();
-    let error = unsafe {
-        GetSecurityInfo(
-            file.as_raw_handle() as HANDLE,
-            SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner,
-            null_mut(),
-            &mut dacl,
-            null_mut(),
-            &mut descriptor,
-        )
-    };
-    if error != 0 {
-        return Err(DesktopError::Io(std::io::Error::from_raw_os_error(
-            error as i32,
-        )));
-    }
-    struct Descriptor(*mut c_void);
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
-            }
+/// Owner and DACL of an open object. The pointers live as long as `descriptor`.
+struct FileSecurity {
+    owner: *mut c_void,
+    dacl: *mut ACL,
+    descriptor: *mut c_void,
+}
+
+impl Drop for FileSecurity {
+    fn drop(&mut self) {
+        if !self.descriptor.is_null() {
+            unsafe { windows_sys::Win32::Foundation::LocalFree(self.descriptor) };
         }
     }
-    let _descriptor = Descriptor(descriptor);
+}
+
+impl FileSecurity {
+    fn read(file: &fs::File) -> Result<Self> {
+        let mut security = Self {
+            owner: null_mut(),
+            dacl: null_mut(),
+            descriptor: null_mut(),
+        };
+        let error = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut security.owner,
+                null_mut(),
+                &mut security.dacl,
+                null_mut(),
+                &mut security.descriptor,
+            )
+        };
+        if error != 0 {
+            return Err(DesktopError::Io(std::io::Error::from_raw_os_error(
+                error as i32,
+            )));
+        }
+        Ok(security)
+    }
+}
+
+fn is_well_known(sid: *mut c_void, kinds: [WELL_KNOWN_SID_TYPE; 2]) -> bool {
+    kinds
+        .iter()
+        .any(|kind| unsafe { IsWellKnownSid(sid, *kind) != 0 })
+}
+
+/// An administrator or Windows itself is no other ordinary user.
+fn is_person_or_system(sid: *mut c_void, person: &CurrentUserSid) -> bool {
+    let same = unsafe { EqualSid(sid, person.sid) != 0 };
+    same || is_well_known(sid, [WinBuiltinAdministratorsSid, WinLocalSystemSid])
+}
+
+fn sid_bytes(sid: *mut c_void) -> Vec<u8> {
+    unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize) }.to_vec()
+}
+
+pub(super) fn belongs_to_person_or_system(folder: &fs::File) -> Result<bool> {
+    let security = FileSecurity::read(folder)?;
+    Ok(!security.owner.is_null() && is_person_or_system(security.owner, &current_user_sid()?))
+}
+
+/// What others may change in this folder, or, if `passed_on`, what a new folder
+/// in it gets.
+pub(super) fn acl_entries(folder: &fs::File, passed_on: bool) -> Result<Vec<Entry>> {
+    let security = FileSecurity::read(folder)?;
+    let person = current_user_sid()?;
+    let mut entries = Vec::new();
+    // No list at all lets everybody do everything, and passes nothing on.
+    let Some(acl) = (unsafe { security.dacl.as_ref() }) else {
+        Entry::add(&mut entries, false, &[], u64::MAX, [!passed_on; 3]);
+        return Ok(entries);
+    };
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: FILE_ALL_ACCESS,
+    };
+    for index in 0..u32::from(acl.AceCount) {
+        let mut ace = null_mut();
+        if unsafe { GetAce(security.dacl, index, &mut ace) } == 0 {
+            return Err(DesktopError::Io(std::io::Error::last_os_error()));
+        }
+        // Every kind of entry begins with its header and mask.
+        let entry = unsafe { ace.cast::<ACCESS_ALLOWED_ACE>().read_unaligned() };
+        let kind = u32::from(entry.Header.AceType);
+        let denied = DENYING_ACES.contains(&kind);
+        let plain = [ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE].contains(&kind);
+        let start = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+        let sid = ace.wrapping_byte_add(start);
+        let who = if plain {
+            // The creator of a folder is its owner, which is checked by itself.
+            if is_person_or_system(sid, &person)
+                || is_well_known(sid, [WinCreatorOwnerSid, WinCreatorOwnerRightsSid])
+            {
+                continue;
+            }
+            sid_bytes(sid)
+        } else {
+            // An entry with a condition counts as passed on when the same one is.
+            let length = usize::from(entry.Header.AceSize).saturating_sub(start);
+            let rest = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), length) };
+            [&[entry.Header.AceType], rest].concat()
+        };
+        let mut mask = entry.Mask;
+        unsafe { MapGenericMask(&mut mask, &mapping) };
+        let mask = u64::from(mask & !(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE));
+        let flag = |flag: u32| u32::from(entry.Header.AceFlags) & flag != 0;
+        let (folders, files) = (flag(CONTAINER_INHERIT_ACE), flag(OBJECT_INHERIT_ACE));
+        let (here, further) = if passed_on {
+            (folders, !flag(NO_PROPAGATE_INHERIT_ACE))
+        } else {
+            (!flag(INHERIT_ONLY_ACE), true)
+        };
+        // A new folder itself names the primary group of the person in its place.
+        let creator_group =
+            passed_on && plain && unsafe { IsWellKnownSid(sid, WinCreatorGroupSid) } != 0;
+        if creator_group {
+            let group = token_sid(TokenPrimaryGroup)?;
+            let at = [here, false, false];
+            Entry::add(&mut entries, denied, &sid_bytes(group.sid), mask, at);
+        }
+        let at = [here && !creator_group, further && folders, further && files];
+        Entry::add(&mut entries, denied, &who, mask, at);
+    }
+    Ok(entries)
+}
+
+fn validate_handle(file: &fs::File, expected_flags: u8) -> Result<()> {
+    let current = current_user_sid()?;
+    let security = FileSecurity::read(file)?;
+    let (owner, dacl, descriptor) = (security.owner, security.dacl, security.descriptor);
     let mut control = 0_u16;
     let mut revision = 0_u32;
     if descriptor.is_null()
@@ -285,10 +403,10 @@ fn validate_handle(file: &fs::File, expected_flags: u8) -> Result<()> {
     // Windows maps GENERIC_ALL to FILE_ALL_ACCESS while applying some file
     // descriptors, so compare the single ACE structurally rather than by raw
     // bytes. Any second, inherited, foreign, or differently scoped ACE fails.
-    let acl = unsafe { dacl.cast::<windows_sys::Win32::Security::ACL>().as_ref() };
+    let acl = unsafe { dacl.as_ref() };
     let mut ace = null_mut();
-    let got_ace = acl.is_some_and(|acl| acl.AceCount == 1)
-        && unsafe { GetAce(dacl.cast(), 0, &mut ace) } != 0;
+    let got_ace =
+        acl.is_some_and(|acl| acl.AceCount == 1) && unsafe { GetAce(dacl, 0, &mut ace) } != 0;
     let allowed = if got_ace {
         unsafe { ace.cast::<ACCESS_ALLOWED_ACE>().as_ref() }
     } else {

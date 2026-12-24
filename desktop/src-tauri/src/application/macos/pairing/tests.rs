@@ -128,3 +128,61 @@ fn pairing_repair_stops_an_existing_poller_before_lifecycle_release() {
     ));
     drop(operation);
 }
+
+/// A second location under the same folder, and a refresh of the first one, when
+/// the disk has another number than at the first pairing.
+#[test]
+fn a_location_is_added_beside_an_earlier_one_after_a_restart() {
+    use crate::platform::unix::filesystem::UnixRootGuard;
+    use shellx_drive_desktop_core::{PairMarker, SyncPair, SyncRoot, SyncRootKind, SyncRootRole};
+    let directory = tempfile::tempdir().expect("temporary Drive folder");
+    let base = directory.path().canonicalize().unwrap();
+    let root = |id: &str, label: &str| SyncRoot {
+        id: format!("workspace:{id}"),
+        kind: SyncRootKind::Workspace,
+        workspace_id: id.to_string(),
+        root_file_id: None,
+        grant_id: None,
+        owner_label: label.to_string(),
+        role: SyncRootRole::Owner,
+        access_generation: 1,
+        expires_at: None,
+        label: label.to_string(),
+    };
+    let session = crate::session_identity::SessionIdentity::new(
+        "https://drive.example.test",
+        "owner@example.test",
+    );
+    let add = |state: &mut DesktopState, roots: &[SyncRoot]| {
+        let server = "https://drive.example.test";
+        super::pairing::materialize_roots(state, roots, &session, server, &base).expect("locations")
+    };
+    let marker = |pair: &SyncPair| pair.local_root.join(".shellx-drive-pair.json");
+    let mut state = DesktopState {
+        sync_root_base: Some(base.clone()),
+        ..DesktopState::default()
+    };
+    let (first, second) = (root("one", "First"), root("two", "Second"));
+    assert_eq!(add(&mut state, std::slice::from_ref(&first)).len(), 1);
+
+    // The first one was paired before the restart, and holds files by now.
+    let saved = state.pair.as_mut().expect("first location");
+    saved.local_root_identity.as_mut().unwrap().volume_serial += 1;
+    let saved = saved.clone();
+    let bytes = serde_json::to_vec(&PairMarker::from(&saved)).unwrap();
+    std::fs::write(marker(&saved), &bytes).unwrap();
+    std::fs::write(saved.local_root.join("file.txt"), b"file").unwrap();
+
+    assert!(add(&mut state, std::slice::from_ref(&first)).is_empty());
+    let created = add(&mut state, &[first, second]);
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].workspace_id, "two");
+    assert_eq!(std::fs::read(marker(&saved)).unwrap(), bytes);
+    for pair in state.pairs() {
+        UnixRootGuard::acquire(&pair.local_root, pair.local_root_identity.as_ref())
+            .expect("the same folder")
+            .require_exact_pair_marker(&PairMarker::from(pair))
+            .expect("state and marker agree");
+    }
+    assert!(state.pairs().any(|pair| *pair == saved));
+}

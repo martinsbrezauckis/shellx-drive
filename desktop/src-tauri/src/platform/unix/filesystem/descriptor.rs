@@ -30,25 +30,57 @@ pub(super) fn acquire(
 ) -> CoreResult<UnixRootGuard> {
     ensure_tree_has_no_links(root)?;
     let root_file = open_absolute_directory(root)?;
-    let identity = directory_identity(&root_file)?;
+    let mut identity = directory_identity(&root_file)?;
+    let disk = identity.volume_serial;
     if let Some(expected) = expected {
         if expected.platform != DirectoryIdentityPlatform::Unix {
             return Err(DesktopError::InvalidState(
                 "the selected Drive folder has a non-Unix identity; pair it again".to_string(),
             ));
         }
-        if expected != &identity {
+        if !is_saved_folder(&root_file, expected)? {
             return Err(DesktopError::UnsafePath(format!(
                 "the configured Drive folder was replaced: {}",
                 root.display()
             )));
         }
+        identity = expected.clone();
     }
     Ok(UnixRootGuard {
         root: root_file,
         identity,
+        disk,
         path: root.to_path_buf(),
     })
+}
+
+/// A disk can get another number at every start of the computer. The inode alone
+/// does not tell its folder from one on another disk, so the folder must hold
+/// the marker that was written for exactly this saved identity.
+fn is_saved_folder(folder: &fs::File, saved: &DirectoryIdentity) -> CoreResult<bool> {
+    let mut now = directory_identity(folder)?;
+    if now == *saved {
+        return Ok(true);
+    }
+    now.volume_serial = saved.volume_serial;
+    Ok(now == *saved && super::marker::is_for(folder, saved))
+}
+
+/// The identity of an open folder as this location saves it. Its number says
+/// which folders are on one disk, and for the disk of the root it stays the one
+/// from the pairing. If another disk has that number now, the two change places.
+pub(super) fn saved_identity(
+    guard: &UnixRootGuard,
+    folder: &fs::File,
+) -> CoreResult<DirectoryIdentity> {
+    let mut identity = directory_identity(folder)?;
+    let (now, saved) = (guard.disk, guard.identity.volume_serial);
+    if identity.volume_serial == now {
+        identity.volume_serial = saved;
+    } else if identity.volume_serial == saved {
+        identity.volume_serial = now;
+    }
+    Ok(identity)
 }
 
 /// Whether this path still names the exact folder. A deleted, moved or replaced
@@ -63,8 +95,8 @@ pub(super) fn is_exact_folder(
             Ok(false)
         }
         directory => {
-            let current = directory_identity(&directory?)?;
-            Ok(expected.is_none_or(|expected| expected == &current))
+            let current = directory?;
+            expected.map_or(Ok(true), |expected| is_saved_folder(&current, expected))
         }
     }
 }
@@ -127,7 +159,7 @@ pub(super) fn local_directory_identity(
 ) -> CoreResult<DirectoryIdentity> {
     ensure_identity(guard, "directory identity observation")?;
     if relative.as_os_str().is_empty() {
-        return directory_identity(&guard.root);
+        return saved_identity(guard, &guard.root);
     }
     validate_local_relative(relative).map_err(|issue| DesktopError::UnsafePath(issue.reason))?;
     let mut directory = guard.root.try_clone()?;
@@ -139,7 +171,7 @@ pub(super) fn local_directory_identity(
         };
         directory = open_directory_at(&directory, component)?;
     }
-    let identity = directory_identity(&directory)?;
+    let identity = saved_identity(guard, &directory)?;
     // Only for the folders in the root. The root itself was saved without a birth
     // time and must stay equal. macOS never gives a number to another folder,
     // and programs can change a birth time there.
@@ -183,8 +215,8 @@ pub(super) fn ensure_identity(guard: &UnixRootGuard, operation: &str) -> CoreRes
     // attacker could rename that directory aside and put a different directory
     // at the configured path while the stale descriptor still looked valid.
     let current = open_absolute_directory(&guard.path)?;
-    if directory_identity(&guard.root)? != guard.identity
-        || directory_identity(&current)? != guard.identity
+    if saved_identity(guard, &guard.root)? != guard.identity
+        || saved_identity(guard, &current)? != guard.identity
     {
         return Err(DesktopError::UnsafePath(format!(
             "the selected Drive root or its configured path changed during {operation}"

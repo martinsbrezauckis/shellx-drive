@@ -7,8 +7,8 @@ use std::{
 };
 
 use shellx_drive_desktop_core::{
-    ensure_tree_has_no_links, validate_local_relative, DesktopError, PairMarker,
-    PairMarkerDisposition, Result as CoreResult,
+    ensure_folder_for_new_location, ensure_tree_has_no_links, validate_local_relative,
+    DesktopError, PairMarker, PairMarkerDisposition, Result as CoreResult,
 };
 
 use super::{
@@ -42,7 +42,7 @@ pub(crate) fn create_directory(guard: &UnixRootGuard, relative: &Path) -> CoreRe
 fn open_or_create_directory(
     guard: &UnixRootGuard,
     relative: &Path,
-    reject_mounts: bool,
+    new_location: bool,
 ) -> CoreResult<fs::File> {
     ensure_identity(guard, "directory creation")?;
     if relative.as_os_str().is_empty() {
@@ -50,9 +50,9 @@ fn open_or_create_directory(
     }
     validate_local_relative(relative).map_err(|issue| DesktopError::UnsafePath(issue.reason))?;
     let mut parent = guard.root.try_clone()?;
-    let base_device = reject_mounts.then(|| device_number(&parent)).transpose()?;
+    let base_device = new_location.then(|| device_number(&parent)).transpose()?;
     #[cfg(target_os = "linux")]
-    let base_mount = reject_mounts.then(|| mount_number(&parent)).transpose()?;
+    let base_mount = new_location.then(|| mount_number(&parent)).transpose()?;
     for component in relative.components() {
         let Component::Normal(component) = component else {
             return Err(DesktopError::UnsafePath(
@@ -68,6 +68,7 @@ fn open_or_create_directory(
             Err(error) => return Err(error),
         };
         if let Some(device) = base_device {
+            ensure_folder_for_new_location(&child, &parent, component)?;
             if device_number(&child)? != device {
                 return Err(DesktopError::UnsafePath(
                     "Drive folder crosses a mounted filesystem".to_string(),
@@ -104,6 +105,7 @@ pub(crate) fn ensure_child_root_with_hook<F: FnOnce()>(
     let identity = directory_identity(&child)?;
     let child_guard = UnixRootGuard {
         root: child,
+        disk: identity.volume_serial,
         identity,
         path: guard.path.join(relative),
     };

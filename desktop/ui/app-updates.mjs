@@ -26,7 +26,9 @@ export function renderDesktopUpdateNotice(state, escape) {
   if (state.status !== "available") return "";
   const version = escape(state.info?.version || "new");
   const notes = state.info?.notes ? `<span>${escape(state.info.notes.slice(0, 500))}</span>` : "";
-  return `<section class="desktop-update-notice" role="status" aria-label="Desktop update available"><div><strong>ShellX Drive Desktop ${version} is available</strong>${notes}<span>The app will restart after signature verification and installation.</span></div><button class="button" data-action="desktop-update-install">Download and install</button></section>`;
+  const next = state.failure ? `<span role="alert">${escape(state.failure.text)}</span>` : "<span>The app will restart after signature verification and installation.</span>";
+  const install = state.failure?.retry === false ? "" : `<button class="button" data-action="desktop-update-install">Download and install</button>`;
+  return `<section class="desktop-update-notice" role="status" aria-label="Desktop update available"><div><strong>ShellX Drive Desktop ${version} is available</strong>${notes}${next}</div>${install}</section>`;
 }
 
 export function renderDesktopUpdateRecoveryNotice(targetVersion, currentVersion, escape) {
@@ -46,6 +48,7 @@ export function renderDesktopUpdate(state, currentVersion, escape) {
     body += `<p class="update-current" role="status">This desktop app is up to date.</p>`;
   } else if (state.status === "available") {
     body += `<div class="desktop-update-available" role="status"><strong>Version ${escape(state.info?.version || "new")} is available</strong>${state.info?.notes ? `<p>${escape(state.info.notes.slice(0, 500))}</p>` : ""}<p>The app will restart after signature verification and installation.</p></div>`;
+    if (state.failure) body += `<p class="diagnostic" role="alert">${escape(state.failure.text)}</p><p class="when">${escape(state.error)}</p>`;
   } else if (state.status === "downloading") {
     const percent = desktopUpdatePercent(state);
     const progress = percent === null ? "Downloading signed update…" : `Downloading signed update… ${percent}%`;
@@ -58,10 +61,11 @@ export function renderDesktopUpdate(state, currentVersion, escape) {
     body += `<p class="diagnostic" role="alert">${escape(state.error || "The update check could not complete.")}</p>`;
   }
   const busy = ["checking", "downloading", "installing", "restarting"].includes(state.status);
-  const action = ["available", "downloading", "installing", "restarting"].includes(state.status)
+  const stuck = state.status === "available" && state.failure?.retry === false;
+  const action = !stuck && ["available", "downloading", "installing", "restarting"].includes(state.status)
     ? ""
     : `<div class="action-row"><button class="button" data-action="desktop-update-check" ${busy ? "disabled" : ""}>Check for updates</button></div>`;
-  const availableAction = state.status === "available"
+  const availableAction = state.status === "available" && !stuck
     ? `<div class="action-row"><button class="button primary" data-action="desktop-update-install">Download and install</button></div>`
     : "";
   return `<section class="settings-section" aria-labelledby="desktop-update-heading"><h3 id="desktop-update-heading">Desktop app</h3><p class="app-version">Installed version ${version}</p>${body}${action}${availableAction}</section>`;
