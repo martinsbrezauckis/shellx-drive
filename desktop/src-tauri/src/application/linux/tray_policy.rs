@@ -4,19 +4,6 @@ use shellx_drive_desktop_core::SyncStatus;
 
 pub(super) const OPEN_REVIEWS_EVENT: &str = "shellx-drive-open-reviews";
 
-pub(super) fn status_label(status: &str) -> &'static str {
-    match status {
-        "needs_setup" => "Needs setup",
-        "needs_reconnect" => "Needs reconnect",
-        "synced" => "Synced",
-        "syncing" => "Syncing",
-        "paused" => "Paused",
-        "offline" => "Offline",
-        "needs_review" => "Needs review",
-        _ => "Error",
-    }
-}
-
 pub(super) fn can_sync(
     paired: bool,
     cleanup_pending: bool,

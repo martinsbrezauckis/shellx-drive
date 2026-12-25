@@ -3,7 +3,7 @@
 use tauri::{ipc::Channel, AppHandle, State};
 
 use crate::application::{
-    update_service::{DesktopUpdateEvent, DesktopUpdateInfo},
+    update_service::{present_update_error, DesktopUpdateEvent, DesktopUpdateInfo},
     Runtime,
 };
 
@@ -14,7 +14,7 @@ pub(super) async fn check_desktop_update(
     app: AppHandle,
     service: State<'_, PendingDesktopUpdate>,
 ) -> Result<Option<DesktopUpdateInfo>, String> {
-    service.check(&app).await.map_err(|error| error.to_string())
+    service.check(&app).await.map_err(present_update_error)
 }
 
 #[tauri::command]
@@ -30,5 +30,5 @@ pub(super) async fn install_desktop_update(
             let _ = events.send(event);
         })
         .await
-        .map_err(|error| error.to_string())
+        .map_err(present_update_error)
 }

@@ -59,6 +59,8 @@ pub(crate) struct DesktopView {
     /// authoritative per-file transfer count.
     pub(crate) active_files: Option<usize>,
     pub(crate) reviews: Vec<shellx_drive_desktop_core::ReviewItem>,
+    /// What another program has open, in all locations. It syncs when it is closed.
+    pub(crate) open_files: Vec<String>,
     pub(crate) activity: Vec<ActivityEntry>,
     pub(crate) paused: bool,
     pub(crate) launch_at_login: bool,

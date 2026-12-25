@@ -65,7 +65,7 @@ where
             })
             .ok_or_else(|| {
                 DesktopError::Credential(
-                    "This computer's saved sign-in is missing, so Drive could not be told to end its session."
+                    "This computer's saved sign-in is missing, so the server cannot sign it out. Choose \u{201c}Remove without signing out\u{201d}."
                         .into(),
                 )
             })?;

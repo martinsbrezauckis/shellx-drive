@@ -12,19 +12,6 @@ pub(super) fn tray_sync_request(id: &str) -> Option<TraySyncRequest> {
     }
 }
 
-pub(super) fn status_label(status: &str) -> &'static str {
-    match status {
-        "needs_setup" => "Needs setup",
-        "needs_reconnect" => "Needs reconnect",
-        "synced" => "Synced",
-        "syncing" => "Syncing",
-        "paused" => "Paused",
-        "offline" => "Offline",
-        "needs_review" => "Needs review",
-        _ => "Error",
-    }
-}
-
 /// The tray must not launch a transfer when no authenticated Drive session is
 /// available. Opening the window remains available so the person can reconnect.
 pub(super) fn tray_sync_enabled(status: &str) -> bool {

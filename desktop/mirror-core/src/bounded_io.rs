@@ -1,12 +1,18 @@
 use std::{
+    fs,
     future::Future,
     io::{Read, Write},
+    path::Path,
     sync::{Arc, Mutex},
 };
 
 use sha2::{Digest, Sha256};
 
-use crate::{hex_digest, DesktopError, LocalScanLimits, Result};
+use crate::{
+    hex_digest,
+    known_files::{FileStamp, Looks, Next, ReadPerPass, Reading},
+    measure_local_tree_usage, DesktopError, KnownFiles, LocalScanLimits, Result,
+};
 
 pub(crate) const BUFFER_BYTES: usize = 128 * 1024;
 
@@ -33,6 +39,23 @@ pub async fn with_cycle_read_budget<F: Future>(max_bytes: u64, future: F) -> F::
         .await
 }
 
+/// The same for the answer to a question about one item. It may have to read everything in
+/// the item at once, so however much that is comes on top of the room of a cycle.
+pub async fn with_read_budget_for_answer<F: Future>(
+    location: &Path,
+    item: &Path,
+    answered: F,
+) -> F::Output {
+    let room = room_for_answer(sync_cycle_local_read_limit(), location, item);
+    with_cycle_read_budget(room, answered).await
+}
+
+fn room_for_answer(cycle: u64, location: &Path, item: &Path) -> u64 {
+    // One file always fits into a cycle, and what cannot be looked into is refused later.
+    let folder = measure_local_tree_usage(&location.join(item));
+    cycle.saturating_add(folder.map_or(0, |folder| folder.logical_bytes))
+}
+
 fn charge_cycle_read(bytes: u64) -> Result<()> {
     CYCLE_READ_BUDGET
         .try_with(|budget| {
@@ -50,6 +73,7 @@ fn charge_cycle_read(bytes: u64) -> Result<()> {
 pub struct ReadBudget {
     remaining_bytes: u64,
     cycle: bool,
+    looks: Option<Looks>,
 }
 
 impl ReadBudget {
@@ -57,6 +81,7 @@ impl ReadBudget {
         Self {
             remaining_bytes: max_bytes,
             cycle: false,
+            looks: None,
         }
     }
 
@@ -64,7 +89,102 @@ impl ReadBudget {
         Self {
             remaining_bytes: max_bytes,
             cycle: true,
+            looks: None,
         }
+    }
+
+    /// A pass over the location of these files begins. A file that is as it was is not
+    /// read. The others are, up to what a location could hold before; a file that does
+    /// not fit in any more is left for the next pass.
+    pub fn begin_pass(&mut self, known: &KnownFiles) {
+        let limits = LocalScanLimits::default();
+        let per_pass = ReadPerPass {
+            new: limits.max_total_file_bytes.min(self.remaining_bytes),
+            again: limits.max_file_bytes.min(self.remaining_bytes),
+        };
+        self.looks = Some(Looks::new(known, per_pass));
+    }
+
+    /// The look at the end of that pass comes.
+    pub fn begin_last_look(&mut self) {
+        if let Some(looks) = &mut self.looks {
+            looks.begin_last();
+        }
+    }
+
+    /// Files are left, and a pass that begins at once gets further with them.
+    pub fn goes_on(&self) -> bool {
+        self.looks.as_ref().is_some_and(Looks::goes_on)
+    }
+
+    /// For a folder that is about to be renamed or moved. That changes no content.
+    pub fn for_a_move(known: &KnownFiles) -> Self {
+        Self {
+            looks: Some(Looks::for_a_step(known, false)),
+            ..Self::new(u64::MAX)
+        }
+    }
+
+    /// For a folder that a person has decided about: read everything in it.
+    pub fn for_everything(known: &KnownFiles) -> Self {
+        Self {
+            looks: Some(Looks::for_a_step(known, true)),
+            ..Self::new(u64::MAX)
+        }
+    }
+
+    /// What to do with an opened file. Nothing is known about one without a stamp, or
+    /// when this is no look at a location.
+    pub(crate) fn next(&mut self, file: &fs::File) -> Option<Next> {
+        let looks = self.looks.as_mut()?;
+        let next = looks.next(FileStamp::of(file)?, self.remaining_bytes);
+        if let Next::Read(reading) = &next {
+            let size = reading.stamp().size;
+            self.remaining_bytes = self.remaining_bytes.saturating_sub(size);
+        }
+        Some(next)
+    }
+
+    /// The reading has failed after so many bytes.
+    pub(crate) fn failed(&mut self, reading: &Reading, read: u64) {
+        let unread = reading.stamp().size.saturating_sub(read);
+        self.remaining_bytes = self.remaining_bytes.saturating_add(unread);
+        if let Some(looks) = &mut self.looks {
+            looks.failed(reading, unread);
+        }
+    }
+
+    /// See `Looks::leave`.
+    pub(crate) fn leave(&mut self, reading: &Reading) -> bool {
+        self.looks
+            .as_mut()
+            .is_some_and(|looks| looks.leave(reading))
+    }
+
+    pub(crate) fn end_reading(&mut self, reading: Reading, hash: &str, bytes: u64) {
+        if let Some(looks) = &mut self.looks {
+            looks.end_reading(reading, hash, bytes);
+        }
+    }
+
+    /// The look at the whole location is over.
+    pub(crate) fn end_look(&self, saw_everything: bool) {
+        if let Some(looks) = &self.looks {
+            looks.end(saw_everything);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_looks(looks: Looks) -> Self {
+        Self {
+            looks: Some(looks),
+            ..Self::new(u64::MAX)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remaining(&self) -> u64 {
+        self.remaining_bytes
     }
 
     pub fn charge(&mut self, bytes: u64) -> Result<()> {
@@ -135,9 +255,8 @@ fn hash_and_copy_reader_bounded<R: Read, W: Write>(
             DesktopError::InvalidState("local read byte count overflowed".to_string())
         })?;
         if total > max_bytes {
-            return Err(DesktopError::InvalidState(format!(
-                "local file grew beyond the {max_bytes}-byte scan limit"
-            )));
+            // It is being written.
+            return Err(DesktopError::ChangedDuringSync);
         }
         charge_cycle_read(read as u64)?;
         if let Some(destination) = destination.as_deref_mut() {
@@ -167,6 +286,31 @@ mod tests {
     }
 
     use super::*;
+
+    /// A folder can hold more than a cycle may read. A person who has decided about it
+    /// must not be refused each time.
+    #[tokio::test]
+    async fn an_answer_has_room_for_everything_in_its_item() {
+        let location = tempfile::tempdir().unwrap();
+        let folder = Path::new("folder");
+        fs::create_dir_all(location.path().join("folder/in it")).unwrap();
+        fs::write(location.path().join("folder/one"), "123").unwrap();
+        fs::write(location.path().join("folder/in it/two"), "4567").unwrap();
+        fs::write(location.path().join("beside"), "8").unwrap();
+        for (item, room) in [
+            (folder, 8),
+            (Path::new("beside"), 1),
+            (Path::new("gone"), 1),
+        ] {
+            assert_eq!(room_for_answer(1, location.path(), item), room, "{item:?}");
+        }
+        with_cycle_read_budget(room_for_answer(1, location.path(), folder), async {
+            let mut reads = ReadBudget::for_everything(&KnownFiles::default());
+            let found = crate::inspect_local_subtree(location.path(), folder, &mut reads);
+            assert_eq!(found.unwrap().entries.len(), 4);
+        })
+        .await;
+    }
 
     #[test]
     fn bounded_copy_hashes_exact_bytes_and_rejects_the_boundary_byte() {

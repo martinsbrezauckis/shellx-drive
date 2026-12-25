@@ -37,30 +37,30 @@ pub(super) fn validate_stable_executable(
     use std::os::unix::fs::MetadataExt;
 
     if !path.is_absolute() {
-        return Err(unsafe_executable_error());
+        return Err(not_a_program(path));
     }
     let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || metadata.mode() & 0o022 != 0
-        || metadata.mode() & 0o111 == 0
-    {
-        return Err(unsafe_executable_error());
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+        return Err(not_a_program(path));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(others_may_change(path));
     }
     let current_user = unsafe { libc::geteuid() };
     if (require_current_user_owner && metadata.uid() != current_user)
         || (!require_current_user_owner && metadata.uid() != current_user && metadata.uid() != 0)
     {
-        return Err(unsafe_executable_error());
+        return Err(others_may_change(path));
     }
     let canonical = fs::canonicalize(path)?;
     let canonical_metadata = fs::symlink_metadata(&canonical)?;
-    if canonical_metadata.file_type().is_symlink()
-        || !canonical_metadata.is_file()
-        || canonical_metadata.mode() & 0o022 != 0
+    if canonical_metadata.file_type().is_symlink() || !canonical_metadata.is_file() {
+        return Err(not_a_program(path));
+    }
+    if canonical_metadata.mode() & 0o022 != 0
         || (canonical_metadata.uid() != current_user && canonical_metadata.uid() != 0)
     {
-        return Err(unsafe_executable_error());
+        return Err(others_may_change(path));
     }
     for ancestor in canonical.ancestors().skip(1) {
         let metadata = fs::symlink_metadata(ancestor)?;
@@ -78,7 +78,7 @@ pub(super) fn validate_stable_executable(
             || forbidden_write
             || (metadata.uid() != current_user && metadata.uid() != 0)
         {
-            return Err(unsafe_executable_error());
+            return Err(others_may_change(ancestor));
         }
     }
     Ok(canonical)
@@ -108,7 +108,7 @@ fn system_admin_group() -> Option<u32> {
     let mut buffer = [0_u8; 16 * 1024];
     let status = unsafe {
         libc::getgrnam_r(
-            b"admin\0".as_ptr().cast(),
+            c"admin".as_ptr(),
             &mut group,
             buffer.as_mut_ptr().cast(),
             buffer.len(),
@@ -119,12 +119,25 @@ fn system_admin_group() -> Option<u32> {
     (status == 0 && !result.is_null()).then_some(group.gr_gid)
 }
 
-fn unsafe_executable_error() -> DesktopError {
-    #[cfg(target_os = "macos")]
-    let message = "macOS launch-at-login requires a regular app executable and trusted installation folders; move the app to /Applications or a stable private folder you own and try again";
-    #[cfg(target_os = "linux")]
-    let message = "launch-at-login requires a regular executable and parent folders owned by you or root, without group or world write access; move the AppImage to a stable private folder and try again";
-    DesktopError::InvalidState(message.to_string())
+#[cfg(target_os = "macos")]
+const MOVE_THE_APP: &str = "Move the app to Applications";
+#[cfg(target_os = "linux")]
+const MOVE_THE_APP: &str = "Move the app to a folder that only you can change";
+
+/// Whoever may change the program or a folder above it could start something else
+/// at the next login. So it has to belong to the person or to the system.
+fn others_may_change(path: &Path) -> DesktopError {
+    DesktopError::InvalidState(format!(
+        "ShellX Drive cannot start at login, because others can change \u{201c}{}\u{201d}. {MOVE_THE_APP}, open it there and try again, or turn off Launch at login.",
+        path.display()
+    ))
+}
+
+fn not_a_program(path: &Path) -> DesktopError {
+    DesktopError::InvalidState(format!(
+        "ShellX Drive cannot start at login from \u{201c}{}\u{201d}. {MOVE_THE_APP}, open it there and try again, or turn off Launch at login.",
+        path.display()
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -168,7 +181,7 @@ pub(super) fn path_is_transient_appimage_location(path: &Path) -> CoreResult<boo
 #[cfg(target_os = "linux")]
 fn transient_appimage_error() -> DesktopError {
     DesktopError::InvalidState(
-        "AppImage launch-at-login needs the original AppImage in a stable folder you own; move it out of temporary storage or the runtime mount and enable it again".to_string(),
+        "ShellX Drive cannot start at login, because it is in a temporary folder now. Move the AppImage to a folder of your own, open it there and try again, or turn off Launch at login.".to_string(),
     )
 }
 

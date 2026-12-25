@@ -1,6 +1,8 @@
 use super::*;
 use chrono::Utc;
 
+// Keep the transaction's runtime, cancellation and authenticated response inputs explicit.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::application::macos) async fn publish_authenticated_session(
     runtime: &Runtime,
     manager: &ConnectionManager,

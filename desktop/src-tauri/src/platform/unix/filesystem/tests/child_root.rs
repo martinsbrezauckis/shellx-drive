@@ -150,6 +150,7 @@ fn a_new_location_never_takes_over_the_folder_of_another_user() {
         disk: identity.volume_serial,
         identity,
         path: "/usr".into(),
+        known_files: Default::default(),
     };
     let text = guard.ensure_child_root(Path::new("share")).err().unwrap();
     assert!(text.to_string().contains("belongs to another user"));

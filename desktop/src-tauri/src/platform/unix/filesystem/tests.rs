@@ -1,14 +1,16 @@
 use std::{fs, os::unix::fs::OpenOptionsExt, path::Path};
 
 use shellx_drive_desktop_core::{
-    DirectoryIdentity, DirectoryIdentityPlatform, PairMarker, PairMarkerDisposition,
+    DesktopError, DirectoryIdentity, DirectoryIdentityPlatform, PairMarker, PairMarkerDisposition,
 };
 
 use super::{marker::PAIR_MARKER_FILE, test_fixture_directory, UnixRootGuard};
 
 mod child_root;
+mod links;
 mod mutations;
 mod planning;
+mod publication;
 mod restart;
 mod restore_publication;
 
@@ -90,7 +92,10 @@ fn no_replace_move_rejects_a_hardlinked_source() {
     let source = root.join("tracked.txt");
     fs::write(&source, b"tracked").unwrap();
     fs::hard_link(&source, root.join("alias.txt")).unwrap();
-    assert!(UnixRootGuard::acquire(&root, None).is_err());
+    let guard = UnixRootGuard::acquire(&root, None).unwrap();
+    let (from, to) = (Path::new("tracked.txt"), Path::new("moved.txt"));
+    let moved = guard.move_entry_noreplace(from, to, false, || Ok(()));
+    assert!(matches!(moved, Err(DesktopError::UnsafeLink(_))));
     assert_eq!(fs::read(&source).unwrap(), b"tracked");
     assert!(!root.join("moved.txt").exists());
 }
@@ -158,10 +163,30 @@ fn marker_is_exact_and_removal_preserves_other_root_content() {
         guard.write_or_recognize_pair_marker(&marker).unwrap(),
         PairMarkerDisposition::ExistingIdentical
     );
+    // One of another connection is there, so it is not called missing.
+    let other = PairMarker {
+        workspace_id: "other".to_string(),
+        ..marker.clone()
+    };
+    for refused in [
+        guard.require_exact_pair_marker(&other).unwrap_err(),
+        guard.write_or_recognize_pair_marker(&other).unwrap_err(),
+    ] {
+        let text = refused.for_person();
+        assert!(text.contains("belongs to another location"), "{text}");
+        assert!(text.contains(root.to_str().unwrap()), "{text}");
+    }
     fs::write(root.join("kept.txt"), b"user bytes").unwrap();
     assert!(guard.remove_exact_pair_marker(&marker).unwrap());
     assert_eq!(fs::read(root.join("kept.txt")).unwrap(), b"user bytes");
     assert!(!root.join(PAIR_MARKER_FILE).exists());
+    let missing = guard.require_exact_pair_marker(&marker).unwrap_err();
+    let text = missing.for_person();
+    assert!(
+        text.contains(".shellx-drive-pair.json is missing"),
+        "{text}"
+    );
+    assert!(text.contains(root.to_str().unwrap()), "{text}");
 }
 
 #[test]

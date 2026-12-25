@@ -1,30 +1,21 @@
 //! Initial child-root creation and pairing through the selected base descriptor.
 
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::{
     fs,
-    os::fd::AsRawFd,
     path::{Component, Path},
 };
 
 use shellx_drive_desktop_core::{
-    ensure_folder_for_new_location, ensure_tree_has_no_links, validate_local_relative,
-    DesktopError, PairMarker, PairMarkerDisposition, Result as CoreResult,
+    ensure_folder_for_new_location, ensure_tree_has_no_links, is_finder_file, names_in_folder,
+    validate_local_relative, DesktopError, PairMarker, PairMarkerDisposition, Result as CoreResult,
 };
 
 use super::{
     destination_parent, device_number, directory_identity, ensure_identity, mkdir_at,
     open_directory_at, UnixRootGuard,
 };
-
-#[cfg(target_os = "linux")]
-unsafe fn errno_slot() -> *mut libc::c_int {
-    libc::__errno_location()
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn errno_slot() -> *mut libc::c_int {
-    libc::__error()
-}
 
 pub(crate) fn ensure_directory(guard: &UnixRootGuard, relative: &Path) -> CoreResult<()> {
     open_or_create_directory(guard, relative, false).map(|_| ())
@@ -48,7 +39,7 @@ fn open_or_create_directory(
     if relative.as_os_str().is_empty() {
         return Ok(guard.root.try_clone()?);
     }
-    validate_local_relative(relative).map_err(|issue| DesktopError::UnsafePath(issue.reason))?;
+    validate_local_relative(relative)?;
     let mut parent = guard.root.try_clone()?;
     let base_device = new_location.then(|| device_number(&parent)).transpose()?;
     #[cfg(target_os = "linux")]
@@ -100,7 +91,7 @@ pub(crate) fn ensure_child_root_with_hook<F: FnOnce()>(
     relative: &Path,
     before_binding_check: F,
 ) -> CoreResult<UnixRootGuard> {
-    validate_local_relative(relative).map_err(|issue| DesktopError::UnsafePath(issue.reason))?;
+    validate_local_relative(relative)?;
     let child = open_or_create_directory(guard, relative, true)?;
     let identity = directory_identity(&child)?;
     let child_guard = UnixRootGuard {
@@ -108,6 +99,7 @@ pub(crate) fn ensure_child_root_with_hook<F: FnOnce()>(
         disk: identity.volume_serial,
         identity,
         path: guard.path.join(relative),
+        known_files: Default::default(),
     };
     before_binding_check();
     ensure_tree_has_no_links(&child_guard.path)?;
@@ -170,7 +162,7 @@ pub(crate) fn write_or_recognize_child_pair_marker_with_hook<F: FnOnce()>(
     after_publication();
     if let Err(error) = verify_child_binding(base, relative, child) {
         if disposition == PairMarkerDisposition::Created {
-            super::super::marker::remove_exact(child, marker)?;
+            super::super::marker::remove_exact(&child.root, marker)?;
         }
         return Err(error);
     }
@@ -178,39 +170,13 @@ pub(crate) fn write_or_recognize_child_pair_marker_with_hook<F: FnOnce()>(
 }
 
 pub(crate) fn ensure_empty_root(guard: &UnixRootGuard) -> CoreResult<()> {
-    let descriptor = unsafe { libc::dup(guard.root.as_raw_fd()) };
-    if descriptor < 0 {
-        return Err(DesktopError::Io(std::io::Error::last_os_error()));
+    let marker = super::super::marker::PAIR_MARKER_FILE;
+    let mut names = names_in_folder(&guard.root)?;
+    names.retain(|name| name != marker && !is_finder_file(name));
+    if names.is_empty() {
+        return Ok(());
     }
-    let stream = unsafe { libc::fdopendir(descriptor) };
-    if stream.is_null() {
-        unsafe { libc::close(descriptor) };
-        return Err(DesktopError::Io(std::io::Error::last_os_error()));
-    }
-    // `dup` shares the open-directory offset. Reset it for repeated empty
-    // checks on the same pinned root.
-    unsafe { libc::rewinddir(stream) };
-    let result = loop {
-        unsafe { *errno_slot() = 0 };
-        let entry = unsafe { libc::readdir(stream) };
-        if entry.is_null() {
-            let error = std::io::Error::last_os_error();
-            break if error.raw_os_error() == Some(0) {
-                Ok(())
-            } else {
-                Err(DesktopError::Io(error))
-            };
-        }
-        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if name != b"."
-            && name != b".."
-            && name != super::super::marker::PAIR_MARKER_FILE.as_bytes()
-        {
-            break Err(DesktopError::LocalFolderNotEmpty(guard.path.clone()));
-        }
-    };
-    unsafe { libc::closedir(stream) };
-    result
+    Err(DesktopError::LocalFolderNotEmpty(guard.path.clone()))
 }
 
 #[cfg(target_os = "linux")]

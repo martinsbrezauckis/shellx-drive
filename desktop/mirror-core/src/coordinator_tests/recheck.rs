@@ -7,9 +7,9 @@ use std::{
 
 use super::*;
 use crate::{
-    reviewed_local_subtree_matches_baseline, BaselineEntry, LocalEntry, LocalPathIssue,
-    LocalTreeInspection, RemoteEntry, RemoteEntryKind, ReviewItem, ReviewKind, SyncAction,
-    SyncPair,
+    reviewed_local_subtree_matches_baseline, BaselineEntry, LocalEntry, LocalIssueKind,
+    LocalPathIssue, LocalTreeInspection, RemoteEntry, RemoteEntryKind, ReviewItem, ReviewKind,
+    SyncAction, SyncPair,
 };
 
 const FILE_ID: &str = "report";
@@ -312,7 +312,11 @@ fn a_recovered_file_does_not_block_the_recovery_of_its_folder() {
     let mut unread = scan(&here[..2]);
     unread.issues.push(LocalPathIssue {
         path: "report.txt".into(),
-        reason: "it is a symbolic link".to_string(),
+        reason: "it is a link".to_string(),
+        kind: LocalIssueKind::NotAFile,
+        is_file: false,
+        size_bytes: None,
+        content_hash: None,
     });
     let mut run = coordinator.begin_run().unwrap();
     run.plan(&[], &unread, Utc::now()).unwrap();

@@ -23,7 +23,7 @@ pub(super) async fn add_root(
         .coordinator
         .snapshot()
         .sync_root_base
-        .ok_or_else(|| "Connect a first Drive root before adding another.".to_string())?;
+        .ok_or_else(|| "Finish adding this server first. Then add more locations.".to_string())?;
     super::pairing::start_pair_impl(
         &app,
         &runtime,

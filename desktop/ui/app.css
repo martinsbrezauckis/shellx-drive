@@ -70,6 +70,8 @@ h1, h2, h3, strong { font-weight: 700; }
 input, select { font-size: 13px; font-weight: 400; }
 button { cursor: pointer; }
 button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid var(--drive-accent); outline-offset: 2px; }
+/* The app itself moves the focus to a heading; nothing can be pressed there. */
+:is(h1, h2, h3)[tabindex="-1"]:focus { outline: none; }
 button:disabled { cursor: not-allowed; opacity: .52; }
 
 .shell { max-width: 720px; margin: 0 auto; min-height: 100vh; padding: var(--sp-4); }
@@ -103,25 +105,21 @@ button:disabled { cursor: not-allowed; opacity: .52; }
 .when, .result { color: var(--drive-faint); font-size: 12px; }
 .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .empty { padding: 36px var(--sp-5); color: var(--drive-muted); font-size: 14px; text-align: left; }
-.history-controls { display: flex; align-items: end; justify-content: space-between; gap: var(--sp-3); padding: var(--sp-3) var(--sp-5); border-bottom: 1px solid var(--drive-line); background: var(--drive-panel); }
-.history-filter { display: flex; align-items: end; flex-wrap: wrap; gap: var(--sp-2); min-width: 0; }
-.history-filter label { display: grid; gap: 3px; color: var(--drive-faint); font-size: 11px; }
-.history-filter input { width: min(220px, 48vw); }
-.history-filter select { width: auto; min-width: 132px; }
 .history-count { flex: 0 0 auto; padding-bottom: 10px; color: var(--drive-faint); font-size: 11px; }
-.history-list li { min-height: 40px; padding-block: var(--sp-2); }
 .history-empty { padding-block: var(--sp-5); }
 .history-pagination { display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-2); padding: var(--sp-2) var(--sp-5); border-top: 1px solid var(--drive-line); }
 .history-pagination span { color: var(--drive-faint); font-size: 12px; }
 
 .review { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--sp-3); padding: var(--sp-4) var(--sp-5); border-bottom: 1px solid var(--drive-line); }
 .review:last-child { border-bottom: 0; }
+.review > .action-row { align-items: center; margin-top: 0; }
 .review strong { display: block; font-size: 14px; overflow-wrap: anywhere; }
-.review p { margin: var(--sp-1) 0 0; color: var(--drive-muted); font-size: 13px; line-height: 1.4; }
+.review p { margin: var(--sp-1) 0 0; color: var(--drive-muted); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
 .review small { color: var(--drive-faint); }
 .review-confirmation { margin-top: var(--sp-3); padding: var(--sp-3); border: 1px solid var(--drive-amber); border-radius: var(--r-sm); background: var(--drive-amber-soft); }
 .review-confirmation p { color: var(--drive-text); font-weight: 600; }
 .review-confirmation .action-row { margin-top: var(--sp-2); }
+.review-confirmation .button { scroll-margin-block: 120px var(--sp-6); }
 .action-row { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-3); }
 .button { border: 1px solid var(--drive-line-strong); border-radius: var(--r-sm); background: var(--drive-surface); color: var(--drive-text); min-height: 38px; padding: 0 12px; font-weight: 500; font-size: 13px; }
 .button:hover:not(:disabled) { background: var(--drive-panel); }
@@ -160,18 +158,25 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
 .sync-location-tools output { flex: 0 0 auto; color: var(--drive-faint); font-size: 11px; }
 .sync-location { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); min-height: 56px; padding: var(--sp-2) var(--sp-3); border: 1px solid var(--drive-line); border-radius: var(--r-sm); background: var(--drive-surface); }
 .sync-location.current-details { border-color: var(--drive-accent-border); background: var(--drive-accent-soft); }
-.sync-location.has-error { border-color: color-mix(in srgb, var(--drive-red), var(--drive-line) 45%); }
+.sync-location.has-error { border-color: color-mix(in srgb, var(--drive-red), var(--drive-line) 45%); background: var(--drive-surface); }
+.sync-location.has-question { border-color: color-mix(in srgb, var(--drive-amber), var(--drive-line) 45%); background: var(--drive-surface); }
 .sync-location-copy { display: grid; min-width: 0; gap: 2px; }
 .sync-location-copy strong { font-size: 13px; overflow-wrap: anywhere; }
 .sync-location-copy span { color: var(--drive-muted); font-size: 12px; overflow-wrap: anywhere; }
 .sync-location-error { color: var(--drive-red); font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }
 .sync-location-state { display: grid; justify-items: end; gap: var(--sp-1); flex: 0 0 auto; }
-.root-status { flex: 0 0 auto; color: var(--drive-accent-text); font-size: 11px; font-weight: 700; text-align: right; text-transform: uppercase; letter-spacing: .035em; }
-.root-status-error { color: var(--drive-red); }
+.root-status { flex: 0 0 auto; font-size: 11px; font-weight: 700; text-align: right; text-transform: uppercase; letter-spacing: .035em; }
 .sync-location-review { min-height: 38px; }
 .sync-location-empty { margin-top: var(--sp-3); }
-.discovered-root-list { display: grid; gap: var(--sp-1); max-block-size: min(48vh, 440px); overflow-y: auto; margin: 0 0 var(--sp-3); padding-left: 20px; color: var(--drive-muted); font-size: 13px; line-height: 1.4; }
-.discovered-root-list label { display: flex; align-items: start; gap: var(--sp-2); padding: 6px 4px; cursor: pointer; }
+/* The padding at the sides leaves room for the ring of the focus. */
+.discovered-root-list { list-style: none; display: grid; gap: var(--sp-1); max-block-size: min(48vh, 440px); overflow-y: auto; margin: 0 -5px var(--sp-3); padding: 0 5px; color: var(--drive-muted); font-size: 13px; line-height: 1.4; }
+.discovered-root-list label { display: flex; align-items: start; gap: var(--sp-2); padding: 6px 0; cursor: pointer; }
+.discovered-root-list input { margin: 1px 0 0; }
+.discovered-root-list label:has(:disabled) { cursor: default; }
+.discovered-root-list :disabled { opacity: .45; }
+.discovered-root-list .root-status { line-height: 18px; }
+.discovered-root-list li { background: var(--drive-bg); }
+.form-block .discovered-root-list li { background: var(--drive-surface); }
 .connection-list { display: grid; gap: var(--sp-2); margin: 0; }
 .connection-list div { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: var(--sp-2); align-items: baseline; }
 .connection-list dt { color: var(--drive-faint); font-size: 12px; }
@@ -184,9 +189,13 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
 .desktop-update-progress progress { width: 100%; accent-color: var(--drive-accent-strong); }
 .desktop-update-notice { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); margin-top: var(--sp-3); padding: var(--sp-3); border: 1px solid var(--drive-accent-border); border-radius: var(--r-md); background: var(--drive-accent-soft); }
 .desktop-update-notice div { display: grid; gap: 2px; }
+.desktop-update-notice > div { flex: 1 1 auto; }
 .desktop-update-notice strong { font-size: 13px; }
 .desktop-update-notice span { color: var(--drive-muted); font-size: 12px; }
 .desktop-update-notice .button { flex: 0 0 auto; }
+/* Outside of the part that scrolls, so it is on the screen on every page. */
+.page-notice { flex: 0 0 auto; padding: 0 var(--page-gap); background: var(--drive-bg); }
+.desktop-app .page-notice .desktop-update-notice { flex-direction: row; align-items: center; }
 .update-current { margin: var(--sp-2) 0 0; color: var(--drive-accent-text); font-size: 12px; }
 .diagnostic { color: var(--drive-red); background: var(--drive-red-soft); border: 1px solid color-mix(in srgb, var(--drive-red), transparent 70%); border-radius: var(--r-sm); padding: var(--sp-3); font-size: 13px; line-height: 1.4; }
 .cleanup-success { margin: var(--sp-3) var(--sp-5) 0; color: var(--drive-accent-text); background: var(--drive-accent-soft); border: 1px solid var(--drive-accent-border); border-radius: var(--r-sm); padding: var(--sp-3); font-size: 13px; line-height: 1.4; }
@@ -199,7 +208,7 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
 
 /* Compact, app-scoped connection management. The viewport owns scrolling. */
-.desktop-app { width: min(620px, 100%); height: 100dvh; min-height: 560px; margin: auto; display: flex; flex-direction: column; background: var(--drive-bg); }
+.desktop-app { --page-gap: var(--sp-5); width: min(620px, 100%); height: 100dvh; margin: auto; display: flex; flex-direction: column; background: var(--drive-bg); }
 .topbar { min-height: 58px; flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: var(--sp-4); padding: 0 var(--sp-5); background: var(--drive-surface); border-bottom: 1px solid var(--drive-line); }
 .topbar .brand { display: flex; align-items: center; gap: 9px; }
 .topbar .brand .icon { color: var(--drive-accent-text); }
@@ -210,7 +219,12 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
 .tab { border: 0; border-bottom: 2px solid transparent; border-radius: 0; min-height: 44px; padding: 12px 0 11px; background: transparent; color: var(--drive-muted); }
 .tab[aria-selected="true"] { border-bottom-color: var(--drive-accent); color: var(--drive-text); }
 .tab:hover:not(:disabled) { color: var(--drive-text); }
-.viewport { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: var(--sp-5); scrollbar-gutter: stable; }
+/* High contrast draws a line that is transparent otherwise, so every tab had the one of the open tab. */
+@media (forced-colors: active) { .tab { border-bottom-color: Canvas; } .tab[aria-selected="true"] { border-bottom-color: Highlight; } }
+.viewport { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: var(--page-gap); scrollbar-gutter: stable; }
+/* WebKitGTK paints what scrolls on a clear layer of its own, and there the letters
+   come out too thick. They need a background inside of it, not on the viewport. */
+.page { background: var(--drive-bg); }
 .app-footer { border-top: 1px solid var(--drive-line); min-height: 32px; flex: 0 0 auto; padding: 7px var(--sp-5); color: var(--drive-faint); font-size: 11px; display: flex; justify-content: space-between; gap: var(--sp-3); background: var(--drive-surface); }
 .desktop-app h1 { margin: 0; font-size: 20px; line-height: 1.25; letter-spacing: -.025em; font-weight: 650; }
 .desktop-app h2 { margin: 0; font-size: 15px; font-weight: 650; }
@@ -219,6 +233,9 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
 .desktop-app .button.text { border-color: transparent; background: transparent; padding-inline: 0; }
 .desktop-app .button.text:hover:not(:disabled) { color: var(--drive-accent-text); }
 .desktop-app .button.small { min-height: 34px; padding: 5px 9px; font-size: 12px; }
+.desktop-app .button.text.small { padding-inline: 0; }
+/* The same for the border of a button that has none otherwise. Its text needs some room there. */
+@media (forced-colors: active) { .desktop-app .button.text, .desktop-app .button.text.small { padding-inline: 10px; } }
 .muted { color: var(--drive-muted); }
 .small-copy { font-size: 12px; }
 .page-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); margin-bottom: var(--sp-4); }
@@ -230,11 +247,11 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
 .desktop-app .server-name:hover:not(:disabled) { text-decoration: underline; }
 .host { font-size: 12px; color: var(--drive-muted); margin: 3px 0 0; overflow-wrap: anywhere; }
 .status-label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; white-space: nowrap; }
-.status-label.synced { color: var(--drive-accent-text); }
-.status-label.syncing { color: var(--drive-blue); }
-.status-label.needs-reconnect, .status-label.needs-review, .status-label.offline { color: var(--drive-amber); }
-.status-label.paused { color: var(--drive-muted); }
-.status-label.error { color: var(--drive-red); }
+:is(.status-label, .root-status).synced { color: var(--drive-accent-text); }
+:is(.status-label, .root-status).syncing { color: var(--drive-blue); }
+:is(.status-label, .root-status):is(.needs-reconnect, .needs-review, .offline) { color: var(--drive-amber); }
+:is(.status-label, .root-status).paused { color: var(--drive-muted); }
+:is(.status-label, .root-status).error { color: var(--drive-red); }
 .status-label .icon { width: 16px; height: 16px; }
 .desktop-app .folder-link { min-height: 30px; max-width: 100%; padding: 2px 0; font-size: 12px; font-weight: 400; white-space: normal; text-align: left; justify-content: flex-start; color: var(--drive-muted); }
 .folder-link .icon { width: 16px; height: 16px; }
@@ -243,6 +260,7 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
 .server-row-bottom { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); margin-top: 7px; }
 .interval-copy { color: var(--drive-faint); font-size: 12px; }
 .context-note, .intro { color: var(--drive-muted); font-size: 13px; line-height: 1.5; margin: 14px 0 0; }
+.context-note + .button { margin-top: var(--sp-3); }
 .empty-state { border-top: 1px solid var(--drive-line); padding: 34px var(--sp-1) var(--sp-6); }
 .empty-state .icon { width: 32px; height: 32px; color: var(--drive-muted); margin-bottom: var(--sp-3); }
 .empty-state h2 { font-size: 17px; margin-bottom: 6px; }
@@ -257,9 +275,11 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
 .actions { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; margin-top: 14px; }
 .properties { margin: var(--sp-4) 0 0; display: grid; gap: 9px; }
 .properties > div { display: grid; grid-template-columns: 132px minmax(0, 1fr); gap: var(--sp-3); align-items: baseline; }
+.properties + .settings-section { margin-top: 18px; }
 .properties dt { color: var(--drive-faint); font-size: 12px; }
 .properties dd { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
 .section-divider { margin-top: 18px; padding-top: var(--sp-4); border-top: 1px solid var(--drive-line); }
+.detail-state + .section-divider { margin-top: 0; border-top: 0; }
 .activity-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; margin-bottom: 9px; }
 .management { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .notice { font-size: 12px; padding: 10px var(--sp-3); border: 1px solid var(--drive-accent-border); background: var(--drive-accent-soft); border-radius: var(--r-sm); margin: var(--sp-3) 0; overflow-wrap: anywhere; }
@@ -269,18 +289,28 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
 .connection-error { font-size: 12px; padding: var(--sp-2); border-radius: var(--r-sm); margin: var(--sp-2) 0 0; overflow-wrap: anywhere; }
 .live-feedback { margin: 0 0 14px; }
 .live-feedback[hidden] { display: none; }
+.after-message { margin-bottom: 14px; }
 .field { display: grid; gap: 5px; margin-top: 15px; font-size: 13px; font-weight: 500; }
 .field .hint { color: var(--drive-muted); font-size: 12px; font-weight: 400; }
 .field:first-child { margin-top: 0; }
 .check-field { display: flex; align-items: start; gap: 9px; margin-top: var(--sp-4); font-size: 13px; }
-.desktop-app input[type="checkbox"], .desktop-app input[type="radio"] { min-height: 16px; width: 16px; accent-color: var(--drive-accent); flex: 0 0 auto; }
-/* WebKitGTK fills an unticked box or radio dark when the accent is as light as ours. */
-:root[data-theme="light"] .desktop-app input:is([type="checkbox"], [type="radio"]):not(:checked) { accent-color: auto; }
-@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .desktop-app input:is([type="checkbox"], [type="radio"]):not(:checked) { accent-color: auto; } }
+/* Drawn here, not by the system: an empty one is a dim disc without an edge on a
+   dark Mac, and WebKitGTK fills it dark when the accent is as light as ours. */
+.desktop-app input:is([type="checkbox"], [type="radio"]) { -webkit-appearance: none; appearance: none; display: grid; place-items: center; width: 16px; height: 16px; min-height: 16px; padding: 0; border: 1.5px solid var(--drive-muted); border-radius: 4px; background: var(--drive-surface); flex: 0 0 auto; }
+.desktop-app input[type="radio"] { border-radius: 50%; }
+.desktop-app input:is([type="checkbox"], [type="radio"]):checked { border-color: var(--drive-accent-text); background: var(--drive-accent); }
+.desktop-app input:is([type="checkbox"], [type="radio"]):checked::before { content: ""; background: var(--drive-accent-ink); }
+.desktop-app input[type="radio"]:checked::before { width: 6px; height: 6px; border-radius: 50%; }
+.desktop-app input[type="checkbox"]:checked::before { width: 10px; height: 10px; clip-path: polygon(14% 47%, 0 62%, 38% 100%, 100% 22%, 85% 8%, 37% 70%); }
+/* With the high contrast of Windows the system knows the right colours. */
+@media (forced-colors: active) { .desktop-app input:is([type="checkbox"], [type="radio"]) { -webkit-appearance: auto; appearance: auto; } .desktop-app input:is([type="checkbox"], [type="radio"]):checked::before { content: none; } }
 .check-field input { margin: 3px 0 0; }
 .desktop-app input[readonly] { background: var(--drive-panel); color: var(--drive-muted); }
 .form-block { background: var(--drive-surface); border-top: 1px solid var(--drive-line); padding: 18px var(--sp-4); margin-top: var(--sp-4); }
-.form-actions { display: flex; gap: var(--sp-2); justify-content: flex-end; margin-top: var(--sp-5); position: sticky; bottom: -1px; z-index: 2; background: var(--drive-bg); border-top: 1px solid var(--drive-line); padding: var(--sp-3) 0; }
+/* The buttons stay in view. They reach over the padding of the page, so no text shows below them. */
+.form-actions { display: flex; gap: var(--sp-2); justify-content: flex-end; margin-top: var(--sp-5); position: sticky; bottom: calc(-1 * var(--page-gap)); z-index: 2; background: var(--drive-bg); border-top: 1px solid var(--drive-line); padding: var(--sp-3) 0; }
+/* A field that gets the focus comes to rest above them. */
+:is(.form-block, .settings-body) :is(input, select, button) { scroll-margin-block: var(--sp-3) 84px; }
 .stepper { display: flex; gap: 6px; align-items: center; margin: 15px 0 18px; font-size: 12px; color: var(--drive-muted); }
 .stepper span { display: flex; align-items: center; gap: 5px; }
 .stepper i { width: 19px; height: 19px; border: 1px solid var(--drive-line-strong); border-radius: 50%; font-style: normal; font-size: 11px; display: grid; place-items: center; }
@@ -292,10 +322,11 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
 .identity { display: grid; gap: 7px; font-size: 13px; margin: 14px 0; }
 .identity .muted, .readonly-label, .account-help { color: var(--drive-muted); font-size: 12px; }
 .account-access { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); margin-top: var(--sp-3); font-size: 12px; }
-.account-help { line-height: 1.5; margin-top: var(--sp-2); }
+.account-help { line-height: 1.5; }
 .settings-body { border-top: 1px solid var(--drive-line); padding-top: 18px; }
 .setting-row { padding: var(--sp-4) 0; border-bottom: 1px solid var(--drive-line); }
 .setting-row:first-child { padding-top: 0; }
+.setting-row:last-child { border-bottom: 0; }
 .setting-row label { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-5); font-weight: 500; }
 .setting-row select { width: 190px; font-size: 13px; }
 .setting-row p { color: var(--drive-muted); font-size: 12px; margin: 5px 0 0; max-width: 420px; }
@@ -311,9 +342,10 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
 .history-filter-actions .button { font-size: 12px; }
 .history-results { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--drive-line); }
 .activity-list { padding: 0; margin: 0; list-style: none; }
-.connection-history-list li { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: var(--sp-3); padding: 10px 0; border-bottom: 1px solid var(--drive-line); font-size: 12px; }
+.history-day { margin: var(--sp-3) 0 0; font-size: 13px; }
+.connection-history-list li { display: grid; grid-template-columns: minmax(60px, max-content) minmax(0, 1fr); gap: var(--sp-3); padding: 10px 0; border-bottom: 1px solid var(--drive-line); font-size: 12px; }
 .connection-history-list li:last-child { border-bottom: 0; }
-.connection-history-list time { color: var(--drive-faint); font-variant-numeric: tabular-nums; }
+.connection-history-list time { white-space: nowrap; color: var(--drive-faint); font-variant-numeric: tabular-nums; }
 .connection-history-list small { display: block; color: var(--drive-muted); font-size: 11px; margin-top: 2px; }
 .history-server-name { display: block; font-weight: 600; color: var(--drive-muted); font-size: 11px; margin-bottom: 2px; }
 .history-entry-title { display: block; overflow-wrap: anywhere; }
@@ -324,7 +356,7 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
 
 @media (max-width: 500px) {
   .topbar, .tabs { padding-inline: var(--sp-4); }
-  .viewport { padding: var(--sp-4); }
+  .desktop-app { --page-gap: var(--sp-4); }
   .app-footer { padding-inline: var(--sp-4); }
   .server-row { padding: 13px 11px; }
   .server-row-top, .server-row-bottom { gap: var(--sp-2); }
@@ -359,9 +391,6 @@ input, select { width: 100%; min-height: 38px; border: 1px solid var(--drive-lin
   .connection-list div { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .local-folder-choice { align-items: stretch; flex-direction: column; }
   .local-folder-choice .button { width: 100%; min-height: 44px; }
-  .history-controls { align-items: stretch; flex-direction: column; }
-  .history-filter { display: grid; grid-template-columns: minmax(0, 1fr); }
-  .history-filter input, .history-filter select, .history-filter .button { width: 100%; min-height: 44px; }
   .history-count { padding-bottom: 0; }
   .history-pagination { justify-content: space-between; }
   .desktop-update-notice { align-items: stretch; flex-direction: column; }

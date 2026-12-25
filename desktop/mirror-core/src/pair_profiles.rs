@@ -1,11 +1,13 @@
 //! Bounded multi-location state layered over the selected legacy sync pair.
 
-use std::path::{Component, Path};
+use std::{collections::BTreeSet, io::ErrorKind, path::Path};
 
+use chrono::Utc;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    sync_pair_identity_matches, DesktopError, DesktopState, Result, SyncPair, SyncPairState,
+    sync_pair_identity_matches, DesktopError, DesktopState, Result, ReviewKind, SyncPair,
+    SyncPairState,
 };
 
 pub const MAX_SYNC_PAIRS: usize = crate::MAX_DISCOVERY_ROOTS;
@@ -95,7 +97,7 @@ impl DesktopState {
     }
 
     /// Some location is not up to date: it never completed a sync, or its last
-    /// pass left work. One with reviews waits for the person instead.
+    /// pass left work. A question alone is no work: it waits for the person.
     pub fn has_work_left(&self) -> bool {
         let selected = self.pair.iter().map(|_| {
             let completed = self.last_successful_sync;
@@ -107,7 +109,20 @@ impl DesktopState {
         });
         selected
             .chain(others)
-            .any(|(reviews, left, completed)| reviews.is_empty() && (left || completed.is_none()))
+            .any(|(reviews, left, completed)| left || reviews.is_empty() && completed.is_none())
+    }
+
+    /// The locations that no pass has completed, or begun to change anything in.
+    pub(crate) fn new_pair_ids(&self) -> BTreeSet<String> {
+        let selected = self.pair.iter();
+        let selected = selected.map(|pair| (pair, self.work_left, self.last_successful_sync));
+        let others = self.inactive_pairs.iter();
+        let others = others.map(|it| (&it.pair, it.work_left, it.last_successful_sync));
+        selected
+            .chain(others)
+            .filter(|(_, begun, completed)| !begun && completed.is_none())
+            .map(|(pair, ..)| sync_pair_id(pair))
+            .collect()
     }
 
     /// The folder is gone, so no review can be decided and nothing can sync.
@@ -116,6 +131,24 @@ impl DesktopState {
             .iter()
             .chain(self.inactive_pairs.iter().flat_map(|pair| &pair.last_error))
             .any(|error| is_missing_local_folder(error))
+    }
+
+    /// Only the question about this location is left: the access has ended, and the folder
+    /// is not there any more. Nothing can sync, and nobody has to look for the folder.
+    pub fn is_over(&self, pair: &SyncPair) -> bool {
+        let others = self.inactive_pairs.iter();
+        let others = others.map(|other| (Some(&other.pair), &other.reviews));
+        let mut all = others.chain([(self.pair.as_ref(), &self.reviews)]);
+        let is_asked = all.any(|(one, reviews)| {
+            let mut reviews = reviews.iter();
+            one == Some(pair) && reviews.any(|it| it.kind == ReviewKind::AccessRemoved)
+        });
+        let access = self.sync_root_for_pair(pair);
+        let has_access = access.is_some_and(|root| root.is_available_at(Utc::now()));
+        is_asked && !has_access && {
+            let folder = std::fs::symlink_metadata(&pair.local_root);
+            folder.is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        }
     }
 
     /// The folder check passed. A location with reviews is left out of ordinary
@@ -139,7 +172,7 @@ impl DesktopState {
                 .iter()
                 .any(|profile| profile.last_error.is_some())
                 .then(|| {
-                    "One or more other Drive locations did not finish syncing; review each configured location before retrying."
+                    "Another location of this server did not finish syncing. The list of locations says why."
                         .to_string()
                 })
         })
@@ -215,7 +248,15 @@ impl DesktopState {
         let active_id = self.pair.as_ref().map(sync_pair_id);
         let removed = if active_id.as_deref() == Some(requested_id) {
             let removed = self.pair.take().expect("active pair was present");
-            if !self.inactive_pairs.is_empty() {
+            if self.inactive_pairs.is_empty() {
+                // A question about a location that is gone could never be answered.
+                self.baseline.clear();
+                self.change_cursor = 0;
+                self.reviews.clear();
+                self.work_left = false;
+                self.last_successful_sync = None;
+                self.last_error = None;
+            } else {
                 self.sort_inactive_pairs();
                 self.inactive_pairs.remove(0).install(self);
             }
@@ -229,6 +270,8 @@ impl DesktopState {
             self.inactive_pairs.remove(index).pair
         };
         self.sync_roots.remove(requested_id);
+        self.unfinished_exchanges
+            .retain(|exchange| exchange.location != requested_id);
         self.sort_inactive_pairs();
         Ok(removed)
     }
@@ -303,18 +346,8 @@ fn same_remote_location(left: &SyncPair, right: &SyncPair) -> bool {
 }
 
 fn local_roots_overlap(left: &Path, right: &Path) -> bool {
-    let left = normalized_components(left);
-    let right = normalized_components(right);
-    left[..left.len().min(right.len())] == right[..left.len().min(right.len())]
-}
-
-fn normalized_components(path: &Path) -> Vec<String> {
-    path.components()
-        .filter_map(|component| match component {
-            Component::CurDir => None,
-            value => Some(value.as_os_str().to_string_lossy().to_ascii_lowercase()),
-        })
-        .collect()
+    let (left, right) = (crate::place_key(left), crate::place_key(right));
+    left.starts_with(&right) || right.starts_with(&left)
 }
 
 #[cfg(test)]

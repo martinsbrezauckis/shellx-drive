@@ -38,6 +38,31 @@ pub(crate) trait PlatformServices: Send + Sync {
     fn open_drive_url(&self, url: &str) -> CoreResult<()>;
 }
 
+/// Can the person see the icon of the app? Windows and macOS always have a place
+/// for it, a Linux desktop only when it shows such icons.
+pub(crate) fn icon_has_a_place() -> bool {
+    #[cfg(target_os = "linux")]
+    return unix::desktop_session::icon_has_a_place();
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
+/// What a new window needs on this system before it can be used.
+pub(crate) fn prepare_window(_window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "linux")]
+    if let Ok(window) = _window.gtk_window() {
+        unix::gtk_window::repair_title_bar(&window);
+    }
+}
+
+/// Get a window that is minimized or behind others ready to be shown in front.
+pub(crate) fn before_show(_window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "linux")]
+    if let Ok(window) = _window.gtk_window() {
+        unix::gtk_window::may_come_to_the_front(&window);
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod unix;
 #[cfg(target_os = "windows")]

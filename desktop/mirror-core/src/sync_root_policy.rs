@@ -11,7 +11,8 @@ use crate::{
 
 /// Keep only transfers authorized by the root's current role. Viewer changes
 /// are intentionally retained as review items rather than sent to a guessed
-/// endpoint; a removed or expired root performs no transfer at all.
+/// endpoint, and Drive's changes go on; a removed or expired root performs no
+/// transfer at all.
 pub fn apply_sync_root_policy(
     metadata: &SyncRootMetadata,
     mut plan: ReconcilePlan,
@@ -20,20 +21,26 @@ pub fn apply_sync_root_policy(
     if !metadata.is_available_at(now) {
         plan.actions.clear();
         plan.reviews = vec![access_removed_review(metadata, now)];
+        plan.waiting.add_everything();
         return plan;
     }
     if metadata.root.role != SyncRootRole::Viewer {
         return plan;
     }
 
+    // The change waits, and what is in a new folder is no question of its own.
     let mut blocked = Vec::new();
+    let waiting = &mut plan.waiting;
+    let known = Default::default();
     plan.actions.retain(|action| {
-        if !viewer_may_execute(action) {
-            blocked.push(read_only_local_change_review(metadata, action));
-            false
-        } else {
-            true
+        if viewer_may_execute(action) {
+            return !waiting.leaves_out(action, &known);
         }
+        if !waiting.leaves_out(action, &known) {
+            waiting.leave_out(action, &known);
+            blocked.push(read_only_local_change_review(metadata, action));
+        }
+        false
     });
     for review in &mut plan.reviews {
         // Review decisions are part of the executor surface too. A Viewer
@@ -89,10 +96,12 @@ fn read_only_local_change_review(metadata: &SyncRootMetadata, action: &SyncActio
             is_directory,
             ..
         } => (relative_path.clone(), *is_directory),
-        SyncAction::UploadExisting { relative_path, .. }
-        | SyncAction::MoveRemote {
-            to: relative_path, ..
-        } => (relative_path.clone(), false),
+        SyncAction::UploadExisting { relative_path, .. } => (relative_path.clone(), false),
+        SyncAction::MoveRemote {
+            to,
+            folder_precondition,
+            ..
+        } => (to.clone(), folder_precondition.is_some()),
         _ => unreachable!("only Viewer-blocked actions create read-only reviews"),
     };
     ReviewItem {
@@ -106,7 +115,7 @@ fn read_only_local_change_review(metadata: &SyncRootMetadata, action: &SyncActio
         descendant_count: 0,
         is_directory,
         summary: format!(
-            "{} is shared as Viewer access. This local change is preserved on this PC and will not upload to Drive.",
+            "You can only view \u{201c}{0}\u{201d}, so this change stays on this computer. Move it out of the Drive folder, or ask the owner of \u{201c}{0}\u{201d} for the right to edit.",
             metadata.root.label
         ),
         actions: Vec::new(),
@@ -120,7 +129,7 @@ fn access_removed_review(metadata: &SyncRootMetadata, _now: DateTime<Utc>) -> Re
         .map(|removal| removal.reason)
         .unwrap_or(SyncRootAccessRemovalReason::Expired);
     let reason = match reason {
-        SyncRootAccessRemovalReason::Expired => "expired",
+        SyncRootAccessRemovalReason::Expired => "has expired",
         SyncRootAccessRemovalReason::RevokedOrRemoved => "was removed",
     };
     ReviewItem {
@@ -130,7 +139,7 @@ fn access_removed_review(metadata: &SyncRootMetadata, _now: DateTime<Utc>) -> Re
         descendant_count: 0,
         is_directory: true,
         summary: format!(
-            "Access to {} {}. Sync stopped; files already downloaded on this PC were left untouched. Review this local copy before removing it.",
+            "Your access to \u{201c}{}\u{201d} {}, so it no longer syncs. Your files stay on this computer until you choose Move local copy to recovery.",
             metadata.root.label, reason
         ),
         actions: vec![ReviewAction::RemoveLocalCopy],
@@ -194,7 +203,7 @@ mod tests {
                 },
             ],
             reviews: Vec::new(),
-            remote_paths: Default::default(),
+            ..ReconcilePlan::default()
         }
     }
 
@@ -228,7 +237,9 @@ mod tests {
         assert!(plan.actions.is_empty());
         assert_eq!(plan.reviews.len(), 1);
         assert_eq!(plan.reviews[0].kind, ReviewKind::AccessRemoved);
-        assert!(plan.reviews[0].summary.contains("left untouched"));
+        assert!(plan.reviews[0]
+            .summary
+            .contains("Your files stay on this computer"));
     }
 
     #[test]
@@ -246,7 +257,7 @@ mod tests {
                     summary: "test".to_string(),
                     actions: vec![ReviewAction::RemoveLocalCopy, ReviewAction::RestoreToDrive],
                 }],
-                remote_paths: Default::default(),
+                ..ReconcilePlan::default()
             },
             Utc::now(),
         );

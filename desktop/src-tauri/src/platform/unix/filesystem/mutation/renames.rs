@@ -9,8 +9,8 @@ use shellx_drive_desktop_core::{
 
 use super::super::{
     descriptor::{
-        destination_parent, device_number, entry_at_matches, file_identity, open_absolute_parent,
-        open_entry_at, rename_noreplace_at, saved_identity,
+        destination_parent, device_number, ensure_same_parent, entry_at_matches, file_identity,
+        not_there, open_absolute_parent, open_entry_at, rename_noreplace_at, saved_identity,
     },
     UnixRootGuard,
 };
@@ -34,7 +34,11 @@ where
         &destination_parent,
         &destination_leaf,
         is_directory,
-        revalidate,
+        || {
+            revalidate()?;
+            ensure_same_parent(guard, relative_source, &source_parent)?;
+            ensure_same_parent(guard, relative_destination, &destination_parent)
+        },
     )
 }
 
@@ -57,7 +61,10 @@ where
         &destination_parent,
         &destination_leaf,
         is_directory,
-        revalidate,
+        || {
+            revalidate()?;
+            ensure_same_parent(guard, relative_source, &source_parent)
+        },
     )
 }
 
@@ -107,6 +114,7 @@ where
     } else {
         ensure_single_linked_regular_file(&staging, staged)?;
     }
+    ensure_same_parent(guard, relative_destination, &destination_parent)?;
     rename_noreplace_at(
         &staging_parent,
         &staging_leaf,
@@ -173,7 +181,7 @@ where
             "recovery and selected Drive folders are on different filesystems".to_string(),
         ));
     }
-    let source = open_entry_at(source_parent, source_leaf, is_directory)?;
+    let source = open_entry_at(source_parent, source_leaf, is_directory).map_err(not_there)?;
     if !is_directory {
         ensure_single_linked_regular_file(&source, Path::new(source_leaf))?;
     }
@@ -181,9 +189,7 @@ where
     revalidate()?;
     guard.ensure_identity("rename publication")?;
     if !entry_at_matches(source_parent, source_leaf, expected)? {
-        return Err(DesktopError::UnsafePath(
-            "local source changed before its descriptor-bound rename".to_string(),
-        ));
+        return Err(DesktopError::ChangedDuringSync);
     }
     // The kernel refuses an occupied destination atomically. No caller may
     // turn an observed absence into replacement by racing a new file in.
@@ -194,9 +200,7 @@ where
         destination_leaf,
     )?;
     if !entry_at_matches(destination_parent, destination_leaf, expected)? {
-        return Err(DesktopError::UnsafePath(
-            "rename destination did not retain the exact checked source".to_string(),
-        ));
+        return Err(DesktopError::ChangedDuringSync);
     }
     Ok(())
 }

@@ -12,7 +12,8 @@ use std::{
 };
 
 use shellx_drive_desktop_core::{
-    ensure_empty_local_root, DesktopError, PairMarker, PairMarkerDisposition, Result as CoreResult,
+    ensure_empty_local_root, folder_of_another_connection, folder_without_marker, DesktopError,
+    PairMarker, PairMarkerDisposition, Result as CoreResult,
 };
 use windows_sys::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE},
@@ -25,9 +26,10 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    handle_relative_file::{create_new_file_at, delete_open_file, open_create_parent},
+    handle_relative_file::{
+        create_new_file_at, delete_open_file, open_create_parent, rename_open_file_at,
+    },
     transfer_execution::open_checked_rename_target_directory,
-    verified_staging::rename_open_file_at,
 };
 
 pub(super) const MARKER_FILE: &str = ".shellx-drive-pair.json";
@@ -112,23 +114,26 @@ fn existing_marker_matches(root: &Path, expected: &PairMarker) -> CoreResult<boo
     Read::by_ref(&mut marker)
         .take(MAX_MARKER_BYTES.saturating_add(1))
         .read_to_end(&mut body)?;
-    if body.len() as u64 > MAX_MARKER_BYTES
-        || serde_json::from_slice::<PairMarker>(&body).ok().as_ref() != Some(expected)
-    {
-        return Err(DesktopError::UnsafePath(
-            "pair marker is malformed or belongs to another pair".to_string(),
-        ));
-    }
+    ensure_expected(root, &body, expected)?;
     Ok(true)
+}
+
+fn ensure_expected(root: &Path, body: &[u8], expected: &PairMarker) -> CoreResult<()> {
+    let marker = Some(body).filter(|body| body.len() as u64 <= MAX_MARKER_BYTES);
+    match marker.and_then(|body| serde_json::from_slice::<PairMarker>(body).ok()) {
+        Some(marker) if marker == *expected => Ok(()),
+        Some(_) => Err(folder_of_another_connection(root)),
+        None => Err(DesktopError::UnsafePath(
+            "pair marker is malformed".to_string(),
+        )),
+    }
 }
 
 pub(super) fn require_exact(root: &Path, expected: &PairMarker) -> CoreResult<()> {
     if existing_marker_matches(root, expected)? {
         Ok(())
     } else {
-        Err(DesktopError::InvalidState(
-            "the configured Drive folder marker is missing; pair the folder again".to_string(),
-        ))
+        Err(folder_without_marker(root))
     }
 }
 
@@ -190,13 +195,7 @@ pub(super) fn remove(root: &Path, expected: &PairMarker) -> CoreResult<bool> {
     Read::by_ref(&mut marker)
         .take(MAX_MARKER_BYTES.saturating_add(1))
         .read_to_end(&mut body)?;
-    if body.len() as u64 > MAX_MARKER_BYTES
-        || serde_json::from_slice::<PairMarker>(&body).ok().as_ref() != Some(expected)
-    {
-        return Err(DesktopError::UnsafePath(
-            "pair marker is malformed or belongs to another pair".to_string(),
-        ));
-    }
+    ensure_expected(root, &body, expected)?;
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     let deleted = unsafe {
         SetFileInformationByHandle(
@@ -295,7 +294,20 @@ mod tests {
             write_or_recognize(&root, &marker).unwrap(),
             PairMarkerDisposition::ExistingIdentical
         );
+        // The marker of another connection is there, so it is not missing.
+        let mut other = marker.clone();
+        other.workspace_id = "other".to_string();
+        for refused in [
+            require_exact(&root, &other).unwrap_err(),
+            write_or_recognize(&root, &other).unwrap_err(),
+            remove(&root, &other).unwrap_err(),
+        ] {
+            let text = refused.to_string();
+            assert!(text.contains("another Drive location"), "{text}");
+        }
         assert!(remove(&root, &marker).unwrap());
+        let missing = require_exact(&root, &marker).unwrap_err().to_string();
+        assert!(missing.contains("marker is missing"), "{missing}");
         fs::remove_dir(root).unwrap();
     }
 }

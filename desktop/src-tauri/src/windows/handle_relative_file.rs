@@ -1,7 +1,7 @@
-//! Handle-relative Windows file creation and exact-handle cleanup.
+//! Handle-relative Windows file creation and renames, and exact-handle cleanup.
 
 use std::{
-    ffi::OsStr,
+    ffi::{c_void, OsStr},
     fs,
     mem::size_of,
     os::windows::{
@@ -17,7 +17,9 @@ use windows_sys::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            NtCreateFile, FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT,
+            FileRenameInformation, NtCreateFile, NtSetInformationFile, FILE_CREATE,
+            FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT,
+            NTCREATEFILE_CREATE_OPTIONS,
         },
     },
     Win32::{
@@ -28,7 +30,7 @@ use windows_sys::{
             FileDispositionInfo, SetFileInformationByHandle, FILE_ADD_FILE, FILE_ATTRIBUTE_NORMAL,
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ, FILE_TRAVERSE, SYNCHRONIZE,
+            FILE_RENAME_INFO, FILE_SHARE_READ, FILE_TRAVERSE, SYNCHRONIZE,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -60,6 +62,19 @@ pub(super) fn create_new_file_at(
     parent: &fs::File,
     leaf: &OsStr,
     desired_access: u32,
+) -> CoreResult<fs::File> {
+    create_new_at(parent, leaf, desired_access, FILE_NON_DIRECTORY_FILE)
+}
+
+pub(super) fn create_new_folder_at(parent: &fs::File, leaf: &OsStr) -> CoreResult<fs::File> {
+    create_new_at(parent, leaf, FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE)
+}
+
+fn create_new_at(
+    parent: &fs::File,
+    leaf: &OsStr,
+    desired_access: u32,
+    kind: NTCREATEFILE_CREATE_OPTIONS,
 ) -> CoreResult<fs::File> {
     let mut wide = leaf.encode_wide().collect::<Vec<_>>();
     if wide.is_empty()
@@ -106,7 +121,7 @@ pub(super) fn create_new_file_at(
             FILE_ATTRIBUTE_NORMAL,
             FILE_SHARE_READ,
             FILE_CREATE,
-            FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+            kind | FILE_SYNCHRONOUS_IO_NONALERT,
             std::ptr::null(),
             0,
         )
@@ -120,6 +135,68 @@ pub(super) fn create_new_file_at(
         ));
     }
     Ok(unsafe { fs::File::from_raw_handle(handle) })
+}
+
+/// Give an open file or folder another name, in the folder that `parent` holds.
+pub(super) fn rename_open_file_at(
+    file: &fs::File,
+    parent: &fs::File,
+    leaf: &OsStr,
+    replace_if_exists: bool,
+) -> CoreResult<()> {
+    let leaf_wide = leaf.encode_wide().collect::<Vec<_>>();
+    if leaf_wide.is_empty() || leaf_wide.contains(&0) {
+        return Err(DesktopError::UnsafePath(
+            "verified rename destination leaf is empty or contains a NUL".to_string(),
+        ));
+    }
+    let header_size = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let name_size = leaf_wide
+        .len()
+        .checked_mul(size_of::<u16>())
+        .ok_or_else(|| DesktopError::InvalidState("rename name is too large".to_string()))?;
+    // FILE_RENAME_INFO has a one-WCHAR flexible tail plus x64 tail padding.
+    // Pass the conventional complete ABI size; `FileNameLength` still omits
+    // the zero terminator supplied by the zero-initialized trailing storage.
+    let buffer_size = size_of::<FILE_RENAME_INFO>()
+        .checked_add(name_size)
+        .ok_or_else(|| DesktopError::InvalidState("rename buffer is too large".to_string()))?;
+    let words = buffer_size.div_ceil(size_of::<usize>());
+    let mut storage = vec![0_usize; words];
+    let buffer = unsafe {
+        std::slice::from_raw_parts_mut(
+            storage.as_mut_ptr().cast::<u8>(),
+            words * size_of::<usize>(),
+        )
+    };
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        (*info).Anonymous.ReplaceIfExists = replace_if_exists;
+        // Bind relative resolution to the exact validated parent object so an
+        // in-place pathname/reparse change cannot redirect publication.
+        (*info).RootDirectory = parent.as_raw_handle();
+        (*info).FileNameLength = u32::try_from(name_size)
+            .map_err(|_| DesktopError::InvalidState("rename name is too large".to_string()))?;
+        std::ptr::copy_nonoverlapping(
+            leaf_wide.as_ptr().cast::<u8>(),
+            buffer.as_mut_ptr().add(header_size),
+            name_size,
+        );
+        let mut io_status = IO_STATUS_BLOCK::default();
+        let status = NtSetInformationFile(
+            file.as_raw_handle(),
+            &mut io_status,
+            buffer.as_ptr().cast::<c_void>(),
+            u32::try_from(buffer_size).map_err(|_| {
+                DesktopError::InvalidState("rename buffer is too large".to_string())
+            })?,
+            FileRenameInformation,
+        );
+        if status < 0 {
+            return Err(nt_error(status));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn delete_open_file(file: &fs::File) -> CoreResult<()> {

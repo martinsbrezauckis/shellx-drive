@@ -12,9 +12,15 @@ use std::{ffi::OsStr, path::Path, process::Command};
 // These are deliberately Unix-only primitives.  The desktop application
 // layers may use them, but no caller receives a path-string mutation escape
 // hatch: all root-relative work remains descriptor-bound in `filesystem`.
+#[cfg(target_os = "macos")]
+pub(crate) mod app_nap;
 mod autostart;
+#[cfg(target_os = "linux")]
+pub(crate) mod desktop_session;
 pub(crate) mod download_space;
 pub(crate) mod filesystem;
+#[cfg(target_os = "linux")]
+pub(crate) mod gtk_window;
 pub(crate) mod instance;
 
 #[cfg(target_os = "linux")]

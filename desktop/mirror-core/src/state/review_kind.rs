@@ -1,10 +1,11 @@
-//! 0.1.15 saved the question about a folder deleted in Drive as one about a
-//! file (`is_directory: false`). The baseline still knows it was a folder.
+//! Questions that an older version saved and that are read differently now.
 
 use std::{collections::BTreeMap, path::Path};
 
 use crate::{BaselineEntry, ReviewItem, ReviewKind};
 
+/// 0.1.15 saved the question about a folder deleted in Drive as one about a
+/// file (`is_directory: false`). The baseline still knows it was a folder.
 /// The baseline is keyed by item id, so the question is matched by its path.
 /// Anything but exactly one folder there leaves the question as it was saved.
 pub(super) fn correct_folder_reviews<'a>(
@@ -20,6 +21,16 @@ pub(super) fn correct_folder_reviews<'a>(
                 && entry.kind.eq_ignore_ascii_case("folder")
         });
         review.is_directory = folders.count() == 1;
+    }
+}
+
+/// 0.1.15 explained a folder move that it could not settle with the "NTFS
+/// directory identity", also on Linux and macOS. This version settles them.
+pub(super) fn explain_old_folder_moves<'a>(reviews: impl IntoIterator<Item = &'a mut ReviewItem>) {
+    for review in reviews {
+        if review.kind == ReviewKind::PathConflict && review.summary.contains("NTFS") {
+            review.summary = "This folder was renamed or moved, and an earlier version of ShellX Drive could not settle it. Choose Sync now.".to_string();
+        }
     }
 }
 
@@ -75,6 +86,30 @@ mod tests {
         let folder = read(json!({ "a": entry(path, "folder") }), path);
         assert_eq!(is_folder(&folder), [true, true]);
         assert_eq!(folder.reviews[0].descendant_count, 3);
+    }
+
+    /// The three texts of 0.1.15. Linux and macOS have no NTFS, and "Recheck
+    /// review" settles what the old version could not.
+    #[test]
+    fn a_question_about_ntfs_says_what_to_do_instead() {
+        for text in [
+            "The saved folder has no NTFS identity yet; complete an unchanged sync before automatic folder moves are enabled.",
+            "The inbound folder move could not prove one unchanged local NTFS directory and an empty safe destination.",
+            "The local folder path changed but no one-to-one unchanged NTFS directory identity and remote revision proof was available.",
+        ] {
+            let mut question = saved_question("photos");
+            question["kind"] = json!("path_conflict");
+            question["summary"] = json!(text);
+            let mut saved = serde_json::to_value(DesktopState::default()).unwrap();
+            saved["reviews"] = json!([question]);
+            let directory = tempfile::tempdir().unwrap();
+            let file = directory.path().join("state.json");
+            std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+            let read = StateStore::new(file).load().unwrap();
+            let shown = &read.reviews[0].summary;
+            assert!(!shown.contains("NTFS"), "{shown}");
+            assert!(shown.ends_with("Choose Sync now."), "{shown}");
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Exact local Disconnect cleanup steps and durable acknowledgements.
 
 use super::*;
+use shellx_drive_desktop_core::DisconnectMarkerCleanup;
 
 pub(crate) const DISCONNECT_CLEANUP_PENDING_ERROR: &str =
     "Disconnect local cleanup remains pending; retry Disconnect to complete it.";
@@ -87,6 +88,27 @@ fn save_cleanup_progress(
     Ok(())
 }
 
+/// Remove what the app made in a folder that is no longer used, and its marker only
+/// from the exact folder it was written to. Whatever is in the folder, this ends.
+pub(crate) fn clean_disconnected_folder(marker: &DisconnectMarkerCleanup) {
+    // Nobody looks for a file of the person beside it any more after that.
+    if let Ok(Some(_held)) =
+        pair_root_identity::guard_disconnected_pair_root(&marker.local_root, &marker.marker)
+    {
+        replacement::put_back_in(&marker.local_root);
+        remove_interrupted_transfers(&marker.local_root);
+    }
+    shellx_drive_desktop_core::remove_location(marker, || {
+        let root_guard =
+            pair_root_identity::guard_disconnected_pair_root(&marker.local_root, &marker.marker)?;
+        if root_guard.is_some() {
+            pair_marker::remove(&marker.local_root, &marker.marker)?;
+        }
+        // Its handles end here. They would keep the folder from being removed.
+        Ok(root_guard.is_some())
+    });
+}
+
 /// Delete exact local items with independently persisted acknowledgements.
 pub(crate) fn complete_pending_local_cleanup(
     store: &StateStore,
@@ -112,11 +134,7 @@ pub(crate) fn complete_local_cleanup_with_finalizer(
         .pending_disconnect_cleanup()
         .and_then(|cleanup| cleanup.marker.clone())
     {
-        if let Some(_root_guard) =
-            pair_root_identity::guard_disconnected_pair_root(&marker.local_root, &marker.marker)?
-        {
-            pair_marker::remove(&marker.local_root, &marker.marker)?;
-        }
+        clean_disconnected_folder(&marker);
         save_cleanup_progress(store, state, |cleanup| {
             cleanup.acknowledge_marker();
             Ok(())
@@ -134,6 +152,7 @@ pub(crate) fn complete_local_cleanup_with_finalizer(
     }
 
     if state.has_pending_disconnect_cleanup() {
+        shellx_drive_desktop_core::forget_open_uploads(store)?;
         let mut next = state.clone();
         finalize(&mut next)?;
         if next.last_error.as_deref() == Some(DISCONNECT_CLEANUP_PENDING_ERROR) {

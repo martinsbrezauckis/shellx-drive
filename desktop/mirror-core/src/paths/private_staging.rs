@@ -223,7 +223,7 @@ pub(super) fn create_private_directory(path: &Path) -> Result<()> {
             )))
         };
     }
-    validate_private_directory(path)
+    validate_private_directory(path).map_err(|_| super::disk_keeps_nothing_private(path))
 }
 
 fn checked_handle(path: &Path, directory: bool) -> Result<fs::File> {
@@ -430,10 +430,14 @@ fn validate_handle(file: &fs::File, expected_flags: u8) -> Result<()> {
 }
 
 pub(super) fn validate_private_directory(path: &Path) -> Result<()> {
-    validate_handle(
-        &checked_handle(path, true)?,
-        (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8,
-    )
+    validate_open_directory(&checked_handle(path, true)?).map_err(|error| match error {
+        DesktopError::UnsafePath(_) => super::open_to_others(path),
+        error => error,
+    })
+}
+
+pub(super) fn validate_open_directory(folder: &fs::File) -> Result<()> {
+    validate_handle(folder, (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8)
 }
 
 pub(super) fn protect_and_validate_file(file: &fs::File) -> Result<()> {

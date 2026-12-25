@@ -1,12 +1,18 @@
 //! Serialized lifecycle and sync-run coordination around the pure mirror planner.
 
 mod disconnect;
+mod exchange;
 mod finish_pass;
+mod items;
 mod pair_management;
+mod share;
 mod sync_run;
+mod target_folder;
+mod uploads;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -14,13 +20,16 @@ use std::{
 use chrono::{DateTime, Utc};
 
 use crate::{
-    sync_pair_id, ActivityEntry, DesktopAgentControlState, DesktopError, DesktopState, Result,
-    StateStore, SyncAction, SyncStatus,
+    conflicts::item_of, known_files::KnownLocations, sync_pair_id, ActivityEntry,
+    DesktopAgentControlState, DesktopError, DesktopState, KeptListing, Result, StateStore,
+    SyncAction, SyncStatus,
 };
 pub(crate) use finish_pass::already_shared;
 use finish_pass::Unfinished;
+use items::Items;
 
 pub use disconnect::DisconnectRequest;
+pub use target_folder::TargetFolder;
 
 pub(super) struct CoordinatorInner {
     state: DesktopState,
@@ -31,14 +40,33 @@ pub(super) struct CoordinatorInner {
     next_disconnect_request: u64,
     sync_cancellation: Option<(u64, u64)>,
     offline: bool,
-    notified: BTreeSet<OpenItem>,
+    notified: BTreeMap<OpenItem, PathBuf>,
     unfinished: BTreeMap<String, Unfinished>,
+    /// Files that the last pass of each location found open in another program.
+    open_files: BTreeMap<String, Vec<PathBuf>>,
+    /// The last cycle had no room for everything, and the next one can begin at once.
+    goes_on: bool,
+    /// See `KnownFiles`.
+    known_files: KnownLocations,
+    /// By location. See `KeptListing`.
+    kept_listings: BTreeMap<String, KeptListing>,
+}
+
+impl CoordinatorInner {
+    /// A location that was removed takes along what the app knows of its files.
+    fn forget_files_of_removed_locations(&mut self) {
+        let there = self.state.pairs().map(sync_pair_id);
+        let there = there.collect::<BTreeSet<_>>();
+        self.known_files.keep_only(|id| there.contains(id));
+        self.kept_listings.retain(|id, _| there.contains(id));
+    }
 }
 
 /// A location and one of its reviews, or its error when there is no review ID.
 type OpenItem = (String, Option<String>);
 
-fn open_items(state: &DesktopState) -> BTreeSet<OpenItem> {
+/// Each with the place of the item it is about.
+fn open_items(state: &DesktopState) -> BTreeMap<OpenItem, PathBuf> {
     let selected = (state.pair.as_ref(), &state.reviews, &state.last_error);
     let others = state
         .inactive_pairs
@@ -48,10 +76,11 @@ fn open_items(state: &DesktopState) -> BTreeSet<OpenItem> {
         .chain(others)
         .flat_map(|(pair, reviews, error)| {
             let location = pair.map(sync_pair_id).unwrap_or_default();
-            let reviews = reviews.iter().map(|review| Some(review.id.clone()));
+            let reviews = reviews.iter();
+            let reviews = reviews.map(|review| (Some(review.id.clone()), item_of(review)));
             reviews
-                .chain(error.iter().map(|_| None))
-                .map(move |item| (location.clone(), item))
+                .chain(error.iter().map(|_| (None, PathBuf::new())))
+                .map(move |(item, place)| ((location.clone(), item), place))
         })
         .collect()
 }
@@ -65,6 +94,9 @@ pub struct CoordinatorViewSnapshot {
     pub active_run: bool,
     pub disconnect_requested: bool,
     pub offline: bool,
+    /// By location. They wait until the other program closes them, and nobody has
+    /// to do anything.
+    pub open_files: BTreeMap<String, Vec<PathBuf>>,
 }
 
 /// Small serialized control plane around the pure reconciliation planner. A
@@ -87,8 +119,12 @@ impl MirrorCoordinator {
                 next_disconnect_request: 0,
                 sync_cancellation: None,
                 offline: false,
-                notified: BTreeSet::new(),
+                notified: BTreeMap::new(),
                 unfinished: BTreeMap::new(),
+                open_files: BTreeMap::new(),
+                goes_on: false,
+                known_files: KnownLocations::default(),
+                kept_listings: BTreeMap::new(),
             })),
         }
     }
@@ -104,6 +140,7 @@ impl MirrorCoordinator {
             active_run: inner.active_run,
             disconnect_requested: inner.disconnect_request.is_some(),
             offline: inner.offline,
+            open_files: inner.open_files.clone(),
         }
     }
 
@@ -130,6 +167,7 @@ impl MirrorCoordinator {
         if inner.state.paused {
             return Err(DesktopError::SyncPaused);
         }
+        inner.forget_files_of_removed_locations();
         let state = inner.state.clone();
         // Display selection and per-root activation reshuffle the detached
         // state. Fairness must use the same order across runs and restarts.
@@ -142,6 +180,7 @@ impl MirrorCoordinator {
         let generation = inner.next_sync_generation;
         inner.active_run = true;
         inner.active_sync_generation = Some(generation);
+        inner.goes_on = false;
         Ok(SyncRun {
             coordinator: self.clone(),
             state,
@@ -150,8 +189,19 @@ impl MirrorCoordinator {
             generation,
             cut_short: false,
             current_item: None,
+            items: Items::default(),
+            cut: share::Cut::default(),
             progress: None,
+            #[cfg(test)]
+            saved_at_once: None,
         })
+    }
+
+    /// Work is left that only had no room in the last cycle.
+    pub fn goes_on_at_once(&self) -> bool {
+        let inner = self.inner.lock().expect("mirror coordinator lock");
+        // Without a line it would only ask again every second.
+        inner.goes_on && !inner.state.paused && !inner.offline
     }
 
     pub fn set_launch_at_login(&self, enabled: bool) {
@@ -211,6 +261,17 @@ impl MirrorCoordinator {
 
     pub fn set_offline(&self, offline: bool) {
         self.inner.lock().expect("mirror coordinator lock").offline = offline;
+        if offline {
+            // Somebody may put an older copy of its data in place while it is stopped.
+            self.forget_listings();
+        }
+    }
+
+    /// The next pass of every location lists what Drive has, as somebody expects who
+    /// presses "Sync now".
+    pub fn forget_listings(&self) {
+        let mut inner = self.inner.lock().expect("mirror coordinator lock");
+        inner.kept_listings.clear();
     }
 
     pub fn record_error(&self, message: impl Into<String>) {
@@ -259,18 +320,27 @@ impl MirrorCoordinator {
 
     /// True when something needs the person that no earlier notification
     /// covered. Every check asks this, so an open item must not repeat; once
-    /// it is solved it is forgotten and notifies again if it comes back.
+    /// it is solved it is forgotten and notifies again if it comes back. A question
+    /// can get another ID when its reason changes, and is the same one all the same.
     pub fn should_notify(&self, error_is_persistent: bool) -> bool {
         let mut inner = self.inner.lock().expect("mirror coordinator lock");
         let open = open_items(&inner.state);
-        inner.notified.retain(|item| open.contains(item));
-        let before = inner.notified.len();
-        let is_error = |item: &OpenItem| item.1.is_none();
-        inner.notified.extend(
-            open.into_iter()
-                .filter(|item| error_is_persistent || !is_error(item)),
-        );
-        inner.notified.len() > before
+        let told = std::mem::take(&mut inner.notified);
+        let is_question = |item: &OpenItem| item.1.is_some();
+        let gone = told.iter().filter(|(item, _)| !open.contains_key(*item));
+        let gone = gone.filter(|(item, _)| is_question(item));
+        let gone = gone.map(|((location, _), place)| (location, place));
+        let gone = gone.collect::<BTreeSet<_>>();
+        let mut is_new = false;
+        for (item, place) in open {
+            let same = is_question(&item) && gone.contains(&(&item.0, &place));
+            let known = same || told.contains_key(&item);
+            if known || is_question(&item) || error_is_persistent {
+                is_new |= !known;
+                inner.notified.insert(item, place);
+            }
+        }
+        is_new
     }
 }
 
@@ -282,8 +352,13 @@ pub struct SyncRun {
     generation: u64,
     cut_short: bool,
     current_item: Option<SyncAction>,
+    items: Items,
+    cut: share::Cut,
     /// Where to save, and when the last save ended and how long it took.
     progress: Option<(StateStore, Option<(Instant, Duration)>)>,
+    /// What a run without a store had to save so far.
+    #[cfg(test)]
+    pub(crate) saved_at_once: Option<DesktopState>,
 }
 
 /// Exclusive guard for lifecycle work that must not race a sync or setup.
@@ -308,6 +383,7 @@ impl LifecycleOperation {
             .expect("mirror coordinator lock");
         inner.state = state;
         inner.offline = false;
+        inner.forget_files_of_removed_locations();
         Ok(())
     }
 
@@ -319,6 +395,7 @@ impl LifecycleOperation {
             .expect("mirror coordinator lock");
         inner.state = state;
         inner.offline = false;
+        inner.forget_files_of_removed_locations();
         Self::release(&mut inner, &mut self.active);
     }
 
@@ -330,6 +407,7 @@ impl LifecycleOperation {
             .expect("mirror coordinator lock");
         inner.state = inner.state.clone().into_disconnected(Utc::now());
         inner.offline = false;
+        inner.forget_files_of_removed_locations();
         Self::release(&mut inner, &mut self.active);
     }
 
@@ -359,7 +437,7 @@ impl Drop for LifecycleOperation {
 }
 
 fn redact_error(message: &str) -> String {
-    let lower = message.to_ascii_lowercase();
+    let lower = crate::error::text_to_search_for_secrets(message).to_ascii_lowercase();
     if lower.contains("authorization")
         || lower.contains("bearer ")
         || lower.contains("password")
@@ -369,7 +447,8 @@ fn redact_error(message: &str) -> String {
         "The server rejected a protected request. Sign in again or check the server address."
             .to_string()
     } else {
-        message.chars().take(240).collect()
+        // What to do stands at the end, and a long path can stand before it.
+        message.chars().take(1_000).collect()
     }
 }
 

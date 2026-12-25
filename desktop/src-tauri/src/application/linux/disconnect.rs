@@ -2,14 +2,16 @@
 
 use chrono::Utc;
 use shellx_drive_desktop_core::{
-    DesktopError, DesktopState, DisconnectCleanupIntent, DisconnectCredentialNamespace,
-    DisconnectCredentialSlot, LinuxCredentialStore, Result as CoreResult, StateStore,
+    forget_open_uploads, DesktopError, DesktopState, DisconnectCleanupIntent,
+    DisconnectCredentialNamespace, DisconnectCredentialSlot, LinuxCredentialStore,
+    Result as CoreResult, StateStore,
 };
 use tauri::{AppHandle, State};
 
 use crate::{
     application::{
-        connections::ConnectionManager, invalidate_pending_confirmation, DesktopView, Runtime,
+        commands::present_error, connections::ConnectionManager, invalidate_pending_confirmation,
+        DesktopView, Runtime,
     },
     platform::unix::filesystem::UnixRootGuard,
 };
@@ -229,7 +231,7 @@ pub(crate) fn complete_local_cleanup_with_slot_cleanup(
         .pending_disconnect_cleanup()
         .and_then(|cleanup| cleanup.marker.clone())
     {
-        UnixRootGuard::clean_disconnected_folder(&marker)?;
+        UnixRootGuard::clean_disconnected_folder(&marker);
         save_progress(store, state, |cleanup| {
             cleanup.acknowledge_marker();
             Ok(())
@@ -245,6 +247,7 @@ pub(crate) fn complete_local_cleanup_with_slot_cleanup(
         })?;
     }
     if state.has_pending_disconnect_cleanup() {
+        forget_open_uploads(store)?;
         let mut next = state.clone();
         finalize(&mut next)?;
         if next.last_error.as_deref() == Some(CLEANUP_PENDING) {
@@ -268,10 +271,6 @@ fn save_progress(
     store.save(&next)?;
     *state = next;
     Ok(())
-}
-
-fn present_error(error: DesktopError) -> String {
-    error.to_string()
 }
 
 #[cfg(test)]

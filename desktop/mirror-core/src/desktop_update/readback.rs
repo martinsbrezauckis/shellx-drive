@@ -20,13 +20,14 @@ impl DesktopState {
         running_version: &str,
     ) -> Result<DesktopUpdateRestartReadback> {
         validate_version(running_version)?;
-        let Some(intent) = self.pending_desktop_update_restart.as_ref() else {
+        let Some(intent) = self.pending_desktop_update_restart.as_mut() else {
             return Ok(DesktopUpdateRestartReadback::None);
         };
         if intent.target_version == running_version {
             let version = intent.target_version.clone();
             let candidate_id = intent.candidate_id.clone();
             let agent_command_id = intent.agent_command_id.clone();
+            let first_start = !std::mem::replace(&mut intent.started, true);
             if agent_command_id.is_none() {
                 self.pending_desktop_update_restart = None;
             }
@@ -34,6 +35,7 @@ impl DesktopState {
                 version,
                 candidate_id,
                 agent_command_id,
+                first_start,
             })
         } else {
             Ok(DesktopUpdateRestartReadback::Unconfirmed {

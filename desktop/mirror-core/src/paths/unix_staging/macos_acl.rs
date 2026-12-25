@@ -182,9 +182,13 @@ pub(super) fn clear(file: &File) -> Result<()> {
 }
 
 pub(in crate::paths) fn protect_new_private_file(file: &File) -> Result<()> {
-    use std::{os::unix::fs::MetadataExt, path::Path};
+    use std::os::unix::fs::MetadataExt;
     let before = file.metadata()?;
-    super::validate_owner_private(&before, Path::new("new private staging file"), false)?;
+    if !before.is_file() || !super::is_owner_private(&before) {
+        return Err(DesktopError::UnsafePath(
+            "this disk cannot keep a new file private".into(),
+        ));
+    }
     if before.len() != 0 || before.nlink() != 1 {
         return Err(DesktopError::UnsafePath(
             "new private staging file is not empty and single-linked".into(),

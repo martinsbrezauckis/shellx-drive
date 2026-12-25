@@ -1,16 +1,17 @@
 //! Physical Windows identity guard for configured desktop sync roots.
 
-use std::{fs, mem::size_of, os::windows::io::AsRawHandle, path::Path};
+use std::{fs, io::ErrorKind, mem::size_of, os::windows::io::AsRawHandle, path::Path};
 
 use shellx_drive_desktop_core::{
-    DesktopError, DesktopState, PairMarker, Result as CoreResult, WindowsDirectoryIdentity,
+    is_open_elsewhere, DesktopError, DesktopState, PairMarker, Result as CoreResult,
+    WindowsDirectoryIdentity,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
 };
 
 use super::pair_marker;
-use super::transfer_execution::pin_absolute_directory_chain;
+use super::transfer_execution::{look_at_absolute_directory_chain, pin_absolute_directory_chain};
 
 pub(super) struct PairRootGuard {
     pub(super) required_identity: WindowsDirectoryIdentity,
@@ -26,6 +27,7 @@ pub(super) struct DirectoryIdentityChain {
 /// Pin every available configured root and reject physical equality or
 /// containment. The selected/new root is mandatory; an absent inactive root
 /// is harmless until it becomes available, when every action checks again.
+/// So is one that this account may not open.
 pub(super) fn guard_configured_pair_roots(
     state: &DesktopState,
     required_root: &Path,
@@ -40,10 +42,18 @@ pub(super) fn guard_configured_pair_roots(
     let mut chains = Vec::with_capacity(roots.len());
     for root in roots {
         let required = root == required_root;
-        match open_identity_chain(&root) {
+        let chain = match required {
+            true => open_identity_chain(&root).map_err(|error| about_location(&root, error)),
+            false => identities_of(&root),
+        };
+        match chain {
             Ok(chain) => chains.push(chain),
             Err(DesktopError::Io(error))
-                if !required && error.kind() == std::io::ErrorKind::NotFound => {}
+                if !required
+                    && matches!(
+                        error.kind(),
+                        ErrorKind::NotFound | ErrorKind::PermissionDenied
+                    ) => {}
             Err(error) => return Err(error),
         }
     }
@@ -75,9 +85,7 @@ pub(super) fn guard_disconnected_pair_root(
     marker: &PairMarker,
 ) -> CoreResult<Option<PairRootGuard>> {
     let chain = match open_identity_chain(root) {
-        Err(DesktopError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
+        Err(DesktopError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
         chain => chain?,
     };
     let required_identity = chain
@@ -111,7 +119,7 @@ fn verify_expected_root(
     pair_marker::require_exact(root, marker)
 }
 
-fn verify_expected_identity(
+pub(super) fn verify_expected_identity(
     root: &Path,
     current: &WindowsDirectoryIdentity,
     expected: Option<&WindowsDirectoryIdentity>,
@@ -130,8 +138,40 @@ fn verify_expected_identity(
     Ok(())
 }
 
+/// The person has several locations, and the others are all right.
+fn about_location(root: &Path, error: DesktopError) -> DesktopError {
+    match error {
+        DesktopError::Io(error) if is_open_elsewhere(&error) => {
+            DesktopError::InUse(root.to_path_buf())
+        }
+        DesktopError::Io(error) if error.kind() == ErrorKind::PermissionDenied => {
+            DesktopError::InvalidState(format!(
+                "This computer did not let ShellX Drive open \u{201c}{}\u{201d}. Check who may open it, then try again.",
+                root.display()
+            ))
+        }
+        error => error,
+    }
+}
+
 pub(super) fn open_identity_chain(path: &Path) -> CoreResult<DirectoryIdentityChain> {
-    let handles = pin_absolute_directory_chain(path)?;
+    identity_chain(path, pin_absolute_directory_chain(path)?)
+}
+
+/// Which folders these are. That may be asked also when another program has one of them
+/// open and shares it with nobody, or when this account may not list it.
+fn identities_of(path: &Path) -> CoreResult<DirectoryIdentityChain> {
+    match open_identity_chain(path) {
+        Err(DesktopError::Io(error))
+            if is_open_elsewhere(&error) || error.kind() == ErrorKind::PermissionDenied =>
+        {
+            identity_chain(path, look_at_absolute_directory_chain(path)?)
+        }
+        chain => chain,
+    }
+}
+
+fn identity_chain(path: &Path, handles: Vec<fs::File>) -> CoreResult<DirectoryIdentityChain> {
     let identities = handles
         .iter()
         .map(directory_identity)
@@ -149,18 +189,16 @@ pub(crate) fn validate_connection_folder_identity(
     candidate: &Path,
     reserved: &Path,
 ) -> CoreResult<()> {
-    let candidate = open_identity_chain(candidate)?;
-    let reserved = match open_identity_chain(reserved) {
+    let candidate = identities_of(candidate)?;
+    let reserved = match identities_of(reserved) {
         Ok(chain) => chain,
-        Err(DesktopError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(())
-        }
+        Err(DesktopError::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
     reject_overlapping_chains(&[candidate, reserved])
 }
 
-fn directory_identity(file: &fs::File) -> CoreResult<WindowsDirectoryIdentity> {
+pub(super) fn directory_identity(file: &fs::File) -> CoreResult<WindowsDirectoryIdentity> {
     let mut info = FILE_ID_INFO::default();
     if unsafe {
         GetFileInformationByHandleEx(

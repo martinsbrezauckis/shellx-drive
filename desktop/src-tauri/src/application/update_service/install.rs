@@ -43,6 +43,7 @@ impl DesktopUpdateService {
     ) -> Result<(), DesktopUpdateServiceError> {
         let manager = app.state::<crate::application::ConnectionManager>();
         let _global_update = manager.begin_global_update()?;
+        stop_syncs(&manager).await?;
         let _connection_lifecycles = quiesce_other_connections(&manager, runtime)?;
         let (candidate_id, update, mut lifecycle) =
             self.begin_install(runtime, candidate_id, None)?;
@@ -75,6 +76,7 @@ impl DesktopUpdateService {
     ) -> Result<(), DesktopUpdateServiceError> {
         let manager = app.state::<crate::application::ConnectionManager>();
         let _global_update = manager.begin_global_update()?;
+        stop_syncs(&manager).await?;
         let _connection_lifecycles = quiesce_other_connections(&manager, runtime)?;
         let (candidate_id, update, mut lifecycle) =
             self.begin_install(runtime, candidate_id, Some(command_id))?;
@@ -148,6 +150,15 @@ impl DesktopUpdateService {
     }
 }
 
+/// The passes that run end first, and no other one begins while the update is in
+/// progress. A large upload goes on after the restart.
+async fn stop_syncs(manager: &crate::application::ConnectionManager) -> CoreResult<()> {
+    for runtime in manager.all_runtimes() {
+        drop(crate::application::stop_sync(&runtime).await?);
+    }
+    Ok(())
+}
+
 /// Reserve each other coordinator before downloads or installation can start.
 /// Active transfers return an actionable retry, and every reserved runtime is
 /// retained for the duration of the install so no pass can start mid-update.
@@ -157,7 +168,7 @@ fn quiesce_other_connections(
 ) -> Result<Vec<LifecycleOperation>, DesktopUpdateServiceError> {
     if manager.has_unavailable_connections() {
         return Err(shellx_drive_desktop_core::DesktopError::InvalidState(
-            "Restore the unavailable connection state before installing an update.".into(),
+            "The saved settings of one server cannot be read, so the update has to wait. Close ShellX Drive and open it again, then install the update.".into(),
         )
         .into());
     }

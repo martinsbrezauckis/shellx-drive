@@ -59,12 +59,10 @@ fn compatible_destination_rejects_a_case_alias_but_allows_the_rename_source() {
     fs::write(root.join("REPORT.txt"), b"occupied").unwrap();
     let guard = UnixRootGuard::acquire(&root, None).unwrap();
 
-    assert!(!guard
-        .compatible_destination_is_absent(Path::new("report.txt"), Some(Path::new("Source.txt")),)
-        .unwrap());
-    assert!(guard
-        .compatible_destination_is_absent(Path::new("source.txt"), Some(Path::new("Source.txt")),)
-        .unwrap());
+    let source = Some(Path::new("Source.txt"));
+    let in_the_way = |to: &str| guard.name_in_the_way(Path::new(to), source).unwrap();
+    assert_eq!(in_the_way("report.txt"), Some("REPORT.txt".into()));
+    assert_eq!(in_the_way("source.txt"), None);
 }
 
 #[test]

@@ -32,7 +32,7 @@
       <aside class="manual-tree" aria-label="Drive manual sections">
         <div class="manual-product">
           <h2>ShellX Drive</h2>
-          <span class="manual-version" data-app-version="0.1.17">v0.1.17</span>
+          <span class="manual-version" data-app-version="0.1.18">v0.1.18</span>
         </div>
         <label class="drive-search-label" for="manual-search">Find a section</label>
         <input id="manual-search" class="manual-search" type="search" placeholder="Pair, share, restore…" autocomplete="off" aria-controls="manual-navigation" />
@@ -99,7 +99,7 @@
 
         <section id="start" class="manual-section" aria-labelledby="start-heading">
           <h2 id="start-heading" tabindex="-1">Choose your setup</h2>
-          <p>If your organization already runs Drive, get its HTTPS address and an account from the server administrator. Open that address in a current browser and sign in. Install the desktop app when you want selected Drive roots available in a local folder.</p>
+          <p>If your organization already runs Drive, get its HTTPS address and an account from the server administrator. Open that address in a current browser and sign in. Install the desktop app when you want locations of Drive in a folder on your computer.</p>
           <p>To run your own Drive, install the Linux server package, connect a dedicated HTTPS hostname, and create the first administrator. The server includes its browser app and runs independently of the other ShellX products.</p>
           <div class="manual-callout">
             <h3>Choose how to store confidential content</h3>
@@ -240,7 +240,7 @@ sudo systemctl is-active shellx-drive.service</code></pre>
             <li>Choose <strong>Viewer</strong> for reading and downloading, or <strong>Editor</strong> for reading and changing content. Set an expiry when appropriate, then add access.</li>
             <li>Review the listed grants. Change a direct role or use <strong>Remove</strong> to revoke direct access.</li>
           </ol>
-          <p>Recipients find granted items in <strong>Shared with me</strong>. Owners use <strong>Shared by me</strong> to review outgoing sharing. A shared Viewer desktop root downloads only; an Editor root supports authorized changes. Workspace membership is the route to workspace-wide and WebDAV access.</p>
+          <p>Recipients find granted items in <strong>Shared with me</strong>. Owners use <strong>Shared by me</strong> to review outgoing sharing. In the desktop app, a shared location with Viewer access is only downloaded; with Editor access it syncs in both directions. Workspace membership is the route to workspace-wide and WebDAV access.</p>
           <p><strong>Everyone in this Drive</strong> is an explicit grant to the Drive-wide principal. If the server administrator enables that policy, choose the role and confirm everyone access in the sharing drawer. Use it when the selected item should be available across the Drive.</p>
           <p>Removing a grant stops future server access through that grant. Files already downloaded to a recipient’s device remain there, and any other active grant or membership continues to supply its own access.</p>
         </section>
@@ -283,96 +283,102 @@ sudo systemctl is-active shellx-drive.service</code></pre>
 
         <section id="desktop-pairing" class="manual-section" aria-labelledby="desktop-pairing-heading">
           <h2 id="desktop-pairing-heading" tabindex="-1">Add servers and accounts</h2>
-          <p>Keep work, personal, and archive connections together in one desktop app. Connect different Drive servers, or add separate accounts on the same server. Each connection has its own friendly name, saved sign-in, local folder, sync check interval, and status. You can save up to <strong>16 connections</strong>.</p>
+          <p>Keep work, personal, and archive together in one desktop app. Add different Drive servers, or separate accounts of the same server. Each entry has its own name, sign-in, local folder, settings, and status. You can add up to <strong>16 servers</strong>.</p>
           <figure class="drive-figure drive-figure--desktop">
-            <div class="manual-surface"><a href="./assets/drive-servers-014.webp" aria-label="View the Servers screen at full size"><img src="./assets/drive-servers-014.webp" alt="ShellX Drive Servers tab with example Work and Personal accounts on one server and an Archive connection on another, each with its own folder, status, and sync interval" width="900" height="780" loading="lazy" /></a></div>
-            <figcaption>Example connections in the Servers tab. Select a connection for its controls, or click its folder path to open its local files. Select the image to view it at full size.</figcaption>
+            <div class="manual-surface"><a href="./assets/drive-servers-018.webp" aria-label="View the Servers screen at full size"><img src="./assets/drive-servers-018.webp" alt="ShellX Drive Servers tab with example Work and Personal accounts on one server and an Archive account on another, each with its own folder and status" width="900" height="780" loading="lazy" /></a></div>
+            <figcaption>Example servers in the Servers tab. Select a server for its controls, or click its folder path to open its local files. Select the image to view it at full size.</figcaption>
           </figure>
-          <h3>Add your first connection</h3>
+          <h3>Add your first server</h3>
           <ol>
-            <li>On first launch, choose appearance, <strong>Launch at login</strong>, and the <strong>Default sync check interval</strong> in <strong>App preferences</strong>, then choose <strong>Save and continue</strong>.</li>
-            <li>In <strong>Servers</strong>, choose <strong>Add server</strong>. Enter a friendly name and the server’s HTTPS origin, then select <strong>Validate server</strong>. Complete first-administrator setup in the browser first if the server requests it.</li>
-            <li>Enter <strong>Account email</strong> and <strong>Server password</strong>. Use your current password, including the new password after a change or reset on the server. Enter a TOTP or recovery code only when the account requires it.</li>
-            <li>Browse the available owned and shared roots, using the additional pages when needed, and select the first root.</li>
-            <li>Use <strong>Browse…</strong> to select a dedicated empty ordinary local folder in the native folder picker. Choose a separate folder for this connection; Drive checks that it is distinct from every other connection’s folder.</li>
-            <li>Choose a <strong>Sync check interval</strong> or <strong>Use app default</strong>, then confirm <strong>Connect and start syncing</strong>.</li>
-            <li>Wait for <strong>Synced</strong>, then check a small file from each side. A Viewer root supports checking downloads; an editable root supports both directions.</li>
+            <li>On first launch, choose the appearance, <strong>Launch at login</strong>, and <strong>Check for changes every</strong> in <strong>App settings</strong>, then choose <strong>Save and continue</strong>.</li>
+            <li>In <strong>Servers</strong>, choose <strong>Add server</strong>. Enter the address of the server, which starts with <code>https://</code>, and any name, then select <strong>Continue</strong>. If the server is new, finish its setup in the browser first.</li>
+            <li>Enter <strong>Account email</strong> and <strong>Server password</strong>. After a change or reset on the server, use the new password. You are asked for a code from your authenticator app, or a recovery code, only when the account needs one.</li>
+            <li>Choose the location in Drive that syncs: your own, or one shared with you.</li>
+            <li>Use <strong>Browse…</strong> to select an empty folder on your computer. Choose a separate folder for each server; the app checks that no other server uses it.</li>
+            <li>Choose how often to check for changes, or keep the app setting, then select <strong>Connect and start syncing</strong>.</li>
+            <li>Wait for <strong>Synced</strong>, then check a small file from each side. A location that you may only view is downloaded; one that you may edit syncs in both directions.</li>
           </ol>
           <figure class="drive-figure drive-figure--desktop">
-            <div class="manual-surface"><a href="./assets/drive-add-server-014.webp" aria-label="View the Add server screen at full size"><img src="./assets/drive-add-server-014.webp" alt="ShellX Drive Add server form with Server URL, Friendly name, and Validate server controls, followed by Account and Folder steps" width="900" height="650" loading="lazy" /></a></div>
-            <figcaption>Add server guides you through Server, Account, and Folder. After validating the address, sign in with that account’s current password, then choose its local folder. Select the image to view it at full size.</figcaption>
+            <div class="manual-surface"><a href="./assets/drive-add-server-018.webp" aria-label="View the Add server screen at full size"><img src="./assets/drive-add-server-018.webp" alt="ShellX Drive Add server form with the server address, a name, and the Continue button, followed by the Account and Folder steps" width="900" height="650" loading="lazy" /></a></div>
+            <figcaption>Add server guides you through Server, Account, and Folder. After the address, sign in with the current password of the account, then choose what syncs and the local folder. Select the image to view it at full size.</figcaption>
           </figure>
           <h3>Add another server or account</h3>
-          <p>Return to <strong>Servers → Add server</strong> and repeat the setup. For a second account on the same server, enter the same HTTPS address and that account’s email and password. Use friendly names such as <strong>Work</strong> and <strong>Personal</strong> to distinguish them.</p>
-          <p>Give each connection its own folder. For example, choose sibling folders named <code>Work</code>, <code>Personal</code>, and <code>Archive</code> inside your chosen sync directory. Drive checks for overlap and rejects using the same folder, a parent folder, or a folder nested inside another connection’s folder.</p>
-          <h3>Select Drive roots</h3>
-          <p>Up to <strong>100 selected roots per connection</strong> can sync below its local base, with separate safe child folders for owned and shared locations. A root is a workspace or a shared location that your account can access.</p>
-          <p>Use <strong>Add Drive root</strong> in a server’s details to select another accessible root. Newly granted roots become available for selection; add each one explicitly. Selecting a server or root changes the displayed details while all configured, unpaused connections keep syncing. Signing in to an already connected server/account offers <strong>Open existing connection</strong>.</p>
-          <p>Click a folder path in <strong>Servers</strong> to open that connection’s local folder, including while paused or awaiting sign-in. Upgrading an existing setup retains its sign-in, local paths, history, pause state, launch preference, and remote-agent enrollment.</p>
+          <p>Return to <strong>Servers → Add server</strong> and repeat the setup. For a second account on the same server, enter the same HTTPS address and that account’s email and password. Use names such as <strong>Work</strong> and <strong>Personal</strong> to distinguish them.</p>
+          <p>Give each server its own folder, for example <code>Work</code>, <code>Personal</code>, and <code>Archive</code> next to each other. The app refuses a folder that another server uses, and one inside or around it.</p>
+          <h3>Choose locations</h3>
+          <p>A location is a workspace of yours, or a folder that is shared with you. Up to <strong>100 locations per server</strong> can sync, each in its own folder inside the local folder of the server.</p>
+          <p>Use <strong>Add location</strong> in the details of a server to add another one. What is newly shared with you syncs after you add it. The app makes the folder of each location itself. If a folder with that name is already there, it has to be empty: move your files out of it first, and move back what is missing after the first sync. Opening a server or a location only changes what you see; everything that is not paused goes on syncing. When you sign in to an account that is already there, choose <strong>Open that server</strong>.</p>
+          <p>Click a folder path in <strong>Servers</strong> to open the local folder of that server, also while it is paused or needs a sign-in. An update of the app keeps your servers, folders, history, and settings.</p>
         </section>
 
         <section id="desktop-editing" class="manual-section" aria-labelledby="desktop-editing-heading">
           <h2 id="desktop-editing-heading" tabindex="-1">Edit sign-in and local folders</h2>
-          <p>In <strong>Servers</strong>, select the connection’s friendly name, then choose <strong>Edit server</strong>. Change its friendly name or sync check interval and choose <strong>Save server</strong>.</p>
-          <h3>Update a saved password or sign-in</h3>
-          <p>Choose <strong>Update sign-in</strong> to renew the selected account’s saved session while keeping its local folder and settings. Enter the account’s <strong>current server password</strong>: after an administrator resets it, enter the new password. Complete two-factor authentication when requested. The app saves the renewed sign-in for that connection.</p>
+          <p>In <strong>Servers</strong>, select the name of the server, then choose <strong>Edit server</strong>. Change its name or how often it checks for changes, and choose <strong>Save server</strong>.</p>
+          <h3>After a new password</h3>
+          <p>Choose <strong>Sign in again</strong> and enter the <strong>current server password</strong>: after a change, or a reset by an administrator, that is the new one. Enter the second factor when asked. The local folder and the settings stay.</p>
           <h3>Choose a different local folder</h3>
-          <p>To start syncing in a new folder, resolve pending file reviews, select a new separate empty folder with <strong>Browse…</strong>, confirm the fresh sync, and choose <strong>Save server</strong>. Files remain in the old folder while Drive starts syncing in the new folder.</p>
-          <p>Keep independent regular files in managed roots. If a symbolic link, reparse point, hard link, or ambiguous path needs review, inspect it and replace it with an ordinary copied file when you want its content synced.</p>
+          <p>Answer the open questions under <strong>Needs review</strong>, select a new empty folder with <strong>Browse…</strong>, tick the box, and choose <strong>Save server</strong>. Your files stay in the old folder, and everything is downloaded to the new one.</p>
+          <p>Links, also hard links, do not sync. When one appears under <strong>Needs review</strong>, put an ordinary copy of the file in its place.</p>
           <figure class="drive-figure drive-figure--desktop">
-            <div class="manual-surface"><a href="./assets/drive-edit-server-014.webp" aria-label="View the Edit server screen at full size"><img src="./assets/drive-edit-server-014.webp" alt="ShellX Drive Edit server form with a friendly name, account details, Update sign-in, Sync check interval, and Browse local folder controls" width="900" height="850" loading="lazy" /></a></div>
-            <figcaption>Edit the selected connection’s name, sign-in, sync interval, or local folder. Select the image to view it at full size.</figcaption>
+            <div class="manual-surface"><a href="./assets/drive-edit-server-018.webp" aria-label="View the Edit server screen at full size"><img src="./assets/drive-edit-server-018.webp" alt="ShellX Drive Edit server form with the account, Sign in again, the name, how often to check for changes, and Browse for the local folder" width="900" height="850" loading="lazy" /></a></div>
+            <figcaption>Edit the name, sign-in, checks, or local folder of the selected server. Select the image to view it at full size.</figcaption>
           </figure>
         </section>
 
         <section id="desktop-intervals" class="manual-section" aria-labelledby="desktop-intervals-heading">
-          <h2 id="desktop-intervals-heading" tabindex="-1">Sync check intervals</h2>
-          <p>Choose how often each connection checks for changes. The initial app default is <strong>20 seconds</strong>; the available intervals are <strong>20 seconds, 1 minute, 5 minutes, 15 minutes, 30 minutes, and 1 hour</strong>.</p>
+          <h2 id="desktop-intervals-heading" tabindex="-1">How often to check for changes</h2>
+          <p>Choose how often each server checks for changes. The app starts with <strong>20 seconds</strong>; you can choose <strong>20 seconds, 1 minute, 5 minutes, 15 minutes, 30 minutes, and 1 hour</strong>.</p>
           <ul>
-            <li>In <strong>App settings</strong>, change <strong>Default sync check interval</strong> to set the shared default.</li>
-            <li>In <strong>Edit server</strong>, choose <strong>Use app default</strong> to follow that setting, or choose an interval just for this connection.</li>
-            <li>Use <strong>Sync now</strong> in a connection’s details to request a pass when you need one.</li>
+            <li>In <strong>App settings</strong>, <strong>Check for changes every</strong> is used for every server that has no time of its own.</li>
+            <li>In <strong>Edit server</strong>, choose a time just for this server, or keep the one marked <strong>app setting</strong>.</li>
+            <li>Use <strong>Sync now</strong> in the details of a server to sync at once.</li>
           </ul>
-          <p>For example, keep Work on the app default and set Archive to 30 minutes. Changing the app default updates connections that inherit it; explicit overrides keep their chosen interval. Checks wait for the selected delay after a pass finishes, and offline retries wait at least one minute. This setting controls how often Drive checks for changes.</p>
+          <p>For example, keep Work on the app setting and set Archive to 30 minutes. The time counts from the end of a sync. While a server cannot be reached, the app waits at least one minute between two tries.</p>
         </section>
 
         <section id="desktop-sync" class="manual-section" aria-labelledby="desktop-sync-heading">
           <h2 id="desktop-sync-heading" tabindex="-1">Sync, reconnect, and review</h2>
-          <p>Work inside the managed child folders. Drive compares and syncs configured roots automatically while it is running. <strong>Open folder</strong> opens the selected connection’s local Drive folder, containing its managed root folders, just like its folder path in <strong>Servers</strong>. Use <strong>Sync now</strong> to request a pass and <strong>Pause sync</strong> or <strong>Resume sync</strong> to control the selected connection’s transfers.</p>
+          <p>Work inside the folders of your locations. While the app runs, it syncs them by itself. <strong>Open folder</strong> opens the local folder of the selected server, like its folder path in <strong>Servers</strong>. Use <strong>Sync now</strong> to sync at once, and <strong>Pause sync</strong> or <strong>Resume sync</strong> to stop and go on.</p>
           <h3>App settings and history</h3>
-          <p><strong>App settings</strong> controls appearance, <strong>Launch at login</strong>, the <a href="#desktop-intervals">default sync check interval</a>, and desktop updates.</p>
-          <p>The third tab, <strong>History</strong>, combines activity across saved connections. Choose a connection by its friendly name and account in the <strong>Connection</strong> filter, choose a <strong>Time frame</strong>, and use <strong>Search history</strong> to find a file, action, or result. Apply the filters and use the page controls to browse retained activity.</p>
+          <p><strong>App settings</strong> has the appearance, <strong>Launch at login</strong>, <a href="#desktop-intervals">how often to check for changes</a>, and updates.</p>
+          <p>The third tab, <strong>History</strong>, shows what happened on all servers. Choose a <strong>Server</strong> and a <strong>Time</strong>, or use <strong>Search history</strong> to find a file, an action, or a result.</p>
           <table class="manual-api-table">
             <caption>Read the desktop status</caption>
             <thead><tr><th scope="col">Status</th><th scope="col">What to do</th></tr></thead>
             <tbody>
-              <tr><td>Synced</td><td>The last complete comparison converged. Use this state to check completion of a requested pass.</td></tr>
+              <tr><td>Synced</td><td>Your files are up to date.</td></tr>
               <tr><td>Syncing</td><td>Files are being compared or copied. It stays between two sync checks while files keep changing. Wait for Synced.</td></tr>
               <tr><td>Paused</td><td>Choose Resume sync when you are ready for automatic transfers.</td></tr>
-              <tr><td>Offline</td><td>Continue local work, restore connectivity, and choose Retry connection.</td></tr>
-              <tr><td>Needs reconnect</td><td>Use Reconnect to sign in again. Pairing and local files are retained.</td></tr>
-              <tr><td>Needs review</td><td>Open the pending decisions and choose the action for the named file or folder.</td></tr>
-              <tr><td>Error</td><td>Follow the displayed recovery action and retry when its requirement is resolved.</td></tr>
+              <tr><td>Offline</td><td>Go on working in your folder. The app tries again by itself; Try again tries at once.</td></tr>
+              <tr><td>Needs sign-in</td><td>Choose Sign in again. Your folder and your files stay.</td></tr>
+              <tr><td>Needs review</td><td>Answer the questions about the named files and folders. Only these wait; everything else goes on syncing.</td></tr>
+              <tr><td>Error</td><td>The page says what happened and what to do.</td></tr>
             </tbody>
           </table>
+          <h3>Files that wait</h3>
+          <p>A question holds only the file or folder that it is about. When there is no room in Drive, new and larger files wait until there is; downloads, renames, and moves go on. On Windows, a file that another program keeps open syncs when you close it there, and the app names it until then.</p>
+          <p>A large upload that was interrupted goes on where it stopped, also after a restart, for up to a day. A large download begins again. A file can have up to 2 GB, and a location up to 10,000 files and folders together.</p>
           <h3>Resolve a conflict or deletion</h3>
-          <p>Competing edits preserve both bodies and enter <strong>Needs review</strong>. Use <strong>Open folder</strong>, then open the affected managed root folder to inspect the named files and conflict copy. Reconcile the intended content or safely rename it, and choose <strong>Recheck review</strong>. Deletion reviews offer explicit actions according to the item’s state and your current access.</p>
+          <p>Competing edits preserve both bodies and enter <strong>Needs review</strong>. Use <strong>Open folder</strong>, then open the folder of the location to look at the named files and the conflict copy. Reconcile the intended content or safely rename it, and choose <strong>Sync now</strong>. Deletion reviews offer explicit actions according to the item’s state and your current access.</p>
           <table class="manual-api-table">
             <caption>Deletion review actions, when offered</caption>
             <thead><tr><th scope="col">Action</th><th scope="col">Result</th></tr></thead>
             <tbody>
               <tr><td>Move to Drive trash</td><td>Apply a local file deletion to Drive’s recoverable trash.</td></tr>
               <tr><td>Restore local copy</td><td>Recover the local copy from Drive.</td></tr>
-              <tr><td>Move local copy to recovery</td><td>Remove the copy from the managed location while keeping it in local recovery.</td></tr>
+              <tr><td>Move local copy to recovery</td><td>Remove the copy from the folder that syncs and keep it in a recovery folder on this computer.</td></tr>
               <tr><td>Restore to Drive</td><td>Recover the Drive item from the retained local copy.</td></tr>
             </tbody>
           </table>
           <p>Read the confirmation for the named item and its affected descendants before applying a deletion review. Folder reviews keep their own available recovery choices.</p>
-          <p>Use <strong>Recheck review</strong> after inspecting or safely renaming an item to refresh its pending decision. If the decision belongs to another configured root, open its server’s details and select that root. Each review stays attached to its own managed files.</p>
-          <p>While offline, keep your edits inside the managed root. Reconnect and let Drive compare them before editing the same paths on another device. Shared Viewer roots download only; local changes stay available for review. Revoked roots stop remote syncing and retain their local bytes.</p>
+          <p>Use <strong>Sync now</strong> after inspecting or safely renaming an item to refresh its pending decision. If the question is about another location, choose <strong>Show questions</strong> next to it in the details of the server.</p>
+          <p>While offline, keep your edits inside the folder of the location, and let the app sync them before you edit the same files on another device. A location that you may only view is downloaded; changes you make in it wait under <strong>Needs review</strong>. When your access to a location ends, it stops syncing and your files stay.</p>
           <h3>Remove a server</h3>
-          <p>Choose <strong>Remove server</strong> in the selected server’s details and confirm its name, account, and folder. Drive stops that connection’s active synchronization safely and retires its saved session. Confirmed removal clears its saved credential and connection metadata while keeping local files in their folders. Other connections and app preferences remain available.</p>
-          <p>Keep the server reachable during retirement. If the app reports that retirement is unconfirmed, use its retry action and keep the saved state in place until it completes.</p>
+          <p>Choose <strong>Remove server</strong> in the details of the server and confirm its name, account, and folder. The app stops syncing with it, signs this computer out, and removes the saved sign-in. Your files stay in their folders, and the other servers and the app settings stay as they are.</p>
+          <p>The server has to be reachable for this. If it is not, the page says that the server is not removed yet: check your connection and choose <strong>Remove server</strong> again, or choose <strong>Remove without signing out</strong>.</p>
+          <p>The app also takes away what it made itself in the local Drive folder: its own transfer folders, and the folders of your locations when they are empty. So you can choose the same local Drive folder again once it is empty: move your files somewhere else first, and move back what is missing after the first sync. A folder with anything in it stays as it is. The folder <code>.shellx-drive-recovery</code> stays too when an answer under <strong>Needs review</strong> moved files of yours into it.</p>
+          <h3>Remove the app</h3>
+          <p>Choose <strong>Remove server</strong> for each server first. Your synced files and the app settings stay when you remove the app, and the settings are used again if you install it later. On Windows, the uninstaller stops while a server is left. Its tick box <strong>Also delete the app’s cache</strong> deletes only the cache of the app window. The steps for each system, and where the app settings are, are in the guides for <a href="https://github.com/martinsbrezauckis/shellx-drive/blob/main/docs/public/WINDOWS_DESKTOP.md">Windows</a>, <a href="https://github.com/martinsbrezauckis/shellx-drive/blob/main/docs/public/MACOS_DESKTOP.md">macOS</a>, and <a href="https://github.com/martinsbrezauckis/shellx-drive/blob/main/docs/public/LINUX_DESKTOP.md">Linux</a>.</p>
         </section>
 
         <section id="mobile" class="manual-section" aria-labelledby="mobile-heading">
@@ -391,7 +397,7 @@ sudo systemctl is-active shellx-drive.service</code></pre>
             <li>Keep move and copy destinations inside the same workspace.</li>
           </ol>
           <p>Drive supports <code>OPTIONS</code>, <code>PROPFIND</code>, <code>GET</code>, <code>PUT</code>, <code>MKCOL</code>, <code>DELETE</code>, <code>MOVE</code>, <code>COPY</code>, and exclusive write <code>LOCK</code>/<code>UNLOCK</code> on existing resources. WebDAV deletion follows Drive’s normal trash path.</p>
-          <p>Workspace membership supplies WebDAV access. An item-only grant can be used through that item’s sharing and desktop-root flows.</p>
+          <p>Workspace membership supplies WebDAV access. An item-only grant can be used through that item’s sharing and as a location in the desktop app.</p>
           <p class="drive-related">Authentication and operation details: <a href="https://github.com/martinsbrezauckis/shellx-drive/blob/main/docs/public/API.md#webdav">WebDAV API reference</a>.</p>
         </section>
 
@@ -418,8 +424,8 @@ sudo systemctl is-active shellx-drive.service</code></pre>
         <section id="updates" class="manual-section" aria-labelledby="updates-heading">
           <h2 id="updates-heading" tabindex="-1">Desktop and server updates</h2>
           <h3>Update the desktop</h3>
-          <p>The desktop app checks the official signed update manifest after launch. <strong>App settings</strong> shows the available version, release notes, and signature trust guidance. Choose <strong>Download and install</strong> there to approve that exact displayed update.</p>
-          <p>The app reports download and signature-verification progress, stops connections safely, and hands the verified package to the platform installer before restarting. On Windows, macOS, and Linux, use the authenticated platform package and verification requirements described in the <a href="#desktop-install">installation guides</a>.</p>
+          <p>The desktop app checks the official signed update manifest after launch. <strong>App settings</strong> and a notice on the other pages show a new version with its release notes. Choose <strong>Download and install</strong> to approve that exact update.</p>
+          <p>The app shows how far the download is, checks the signature, stops syncing safely, installs the update, and restarts. On Windows, macOS, and Linux, use the authenticated platform package and verification requirements described in the <a href="#desktop-install">installation guides</a>.</p>
           <p>If you enable remote agent control for an enrolled desktop, the authenticated account owner or an account-wide delegated agent can authorize an exact checked, signed update on that device. Grant this access to operators you trust to make that installation choice.</p>
           <h3>Update the server</h3>
           <p>Server administrators review the server release notice and package links. First create a backup and wait for success. Authenticate and stage the new release through the maintained package procedure, stop the active service at the documented step, and run the verified installer from its protected stage. The upgrade retains the configured data root and public origin.</p>
@@ -454,7 +460,7 @@ sudo systemctl is-active shellx-drive.service</code></pre>
             <li><a href="https://github.com/martinsbrezauckis/shellx-drive/blob/main/docs/public/CONFIG.md">Server configuration</a></li>
             <li><a href="https://github.com/martinsbrezauckis/shellx-drive/blob/main/SECURITY.md">Security reporting policy</a></li>
           </ul>
-          <p class="manual-note">This manual covers ShellX Drive v0.1.17. Downloads resolve through the official Drive download routes.</p>
+          <p class="manual-note">This manual covers ShellX Drive v0.1.18. Downloads resolve through the official Drive download routes.</p>
           <div class="manual-actions"><a class="manual-button" href="#manual-content">Back to the top</a><a class="manual-button" href="https://theshellx.com/drive/">ShellX Drive</a></div>
         </section>
       </main>

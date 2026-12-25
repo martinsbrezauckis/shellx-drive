@@ -34,6 +34,9 @@ use registry_validation::{validate_account_key, validate_service};
 #[path = "unix/desktop_agent.rs"]
 mod desktop_agent;
 #[cfg(target_os = "linux")]
+#[path = "unix/keyring_check.rs"]
+mod keyring_check;
+#[cfg(target_os = "linux")]
 pub use desktop_agent::{
     LinuxDesktopAgentCredentialStore, LinuxDesktopAgentDisconnectCredentialStore,
 };
@@ -41,6 +44,8 @@ pub use desktop_agent::{
 pub use desktop_agent::{
     MacOsDesktopAgentCredentialStore, MacOsDesktopAgentDisconnectCredentialStore,
 };
+#[cfg(target_os = "linux")]
+pub use keyring_check::ensure_linux_keyring_works;
 
 /// Canonical Keychain store on macOS.
 #[cfg(target_os = "macos")]

@@ -9,7 +9,7 @@ pub(crate) fn cleanup_slots(
 ) -> CoreResult<Vec<DisconnectCredentialSlot>> {
     #[cfg(target_os = "windows")]
     {
-        return super::windows::disconnect_cleanup::scoped_credential_slots(runtime, state);
+        super::windows::disconnect_cleanup::scoped_credential_slots(runtime, state)
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

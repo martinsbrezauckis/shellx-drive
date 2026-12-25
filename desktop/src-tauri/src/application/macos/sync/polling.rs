@@ -1,8 +1,6 @@
-use std::{sync::atomic::Ordering, time::Duration};
+use std::sync::atomic::Ordering;
 
 use super::*;
-
-const OFFLINE_BACKOFF: Duration = Duration::from_secs(60);
 
 pub(crate) fn start_polling(app: &tauri::AppHandle, runtime: &Runtime) {
     let manager = app.state::<ConnectionManager>();
@@ -26,29 +24,19 @@ pub(crate) fn start_polling(app: &tauri::AppHandle, runtime: &Runtime) {
         return;
     }
     let generation = runtime.poll_generation.fetch_add(1, Ordering::AcqRel) + 1;
-    runtime.mark_sync_check_finished();
+    runtime.begin_schedule();
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             let manager = handle.state::<ConnectionManager>();
             let interval = manager.effective_interval(&runtime);
-            let delay = if runtime.status() == shellx_drive_desktop_core::SyncStatus::Offline {
-                interval.max(OFFLINE_BACKOFF)
-            } else {
-                interval
-            };
-            tokio::time::sleep(runtime.sync_check_delay(delay).max(Duration::from_secs(1))).await;
+            tokio::time::sleep(runtime.schedule_sleep(interval)).await;
             if !runtime.polling_enabled.load(Ordering::Acquire)
                 || runtime.poll_generation.load(Ordering::Acquire) != generation
             {
                 break;
             }
             let interval = manager.effective_interval(&runtime);
-            let interval = if runtime.status() == shellx_drive_desktop_core::SyncStatus::Offline {
-                interval.max(OFFLINE_BACKOFF)
-            } else {
-                interval
-            };
             if !runtime.sync_check_delay(interval).is_zero() {
                 continue;
             }
@@ -89,11 +77,6 @@ pub(super) fn scheduled_check_is_due(
     }
     if poll_generation.is_some() {
         let interval = manager.effective_interval(runtime);
-        let interval = if runtime.status() == shellx_drive_desktop_core::SyncStatus::Offline {
-            interval.max(OFFLINE_BACKOFF)
-        } else {
-            interval
-        };
         if !runtime.sync_check_delay(interval).is_zero() {
             return Ok(false);
         }

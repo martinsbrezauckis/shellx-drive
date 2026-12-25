@@ -25,12 +25,11 @@ use std::{
 };
 
 use shellx_drive_desktop_core::{
-    DesktopState, DirectoryIdentity, Result as CoreResult, StateStore,
+    ensure_disk_can_sync, DesktopState, Result as CoreResult, StateStore,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::Runtime;
-use crate::session_identity::SessionIdentity;
+use super::{sign_in_watch::SignIn, Runtime};
 use migration::{merge_folders, state_folders};
 use model::{invalid, validate_id, AppCatalog, ConnectionStorage};
 use store::CatalogStore;
@@ -45,7 +44,6 @@ pub(crate) struct ConnectionFolderReservation {
     pub(crate) connection_id: String,
     pub(crate) name: String,
     pub(crate) path: std::path::PathBuf,
-    pub(crate) identity: Option<DirectoryIdentity>,
 }
 
 pub(crate) struct ConnectionManager {
@@ -164,7 +162,8 @@ impl ConnectionManager {
             .map(|(id, _)| id.clone())
     }
 
-    pub(crate) fn identity_for(&self, id: &str) -> Option<SessionIdentity> {
+    #[cfg(test)]
+    fn identity_for(&self, id: &str) -> Option<crate::session_identity::SessionIdentity> {
         self.catalog
             .lock()
             .expect("connection catalog lock")
@@ -183,7 +182,8 @@ impl ConnectionManager {
             .is_empty()
     }
 
-    pub(crate) fn is_preparing(&self, id: &str) -> bool {
+    #[cfg(test)]
+    fn is_preparing(&self, id: &str) -> bool {
         self.catalog
             .lock()
             .expect("connection catalog lock")
@@ -208,6 +208,36 @@ impl ConnectionManager {
             .and_then(|profile| profile.interval_seconds)
             .unwrap_or(catalog.preferences.default_sync_interval_seconds);
         Duration::from_secs(seconds)
+    }
+
+    /// Is there anything to sync? A server that is paused, offline or without a
+    /// sign-in counts too: the person has not removed it.
+    pub(crate) fn has_connected_server(&self) -> bool {
+        self.all_runtimes()
+            .iter()
+            .any(|runtime| runtime.coordinator.snapshot().pairs().next().is_some())
+    }
+
+    pub(crate) fn sign_ins(&self) -> Vec<(String, SignIn)> {
+        let runtimes = self.all_runtimes().into_iter();
+        runtimes
+            .filter_map(|runtime| {
+                let id = self.id_for_runtime(&runtime)?;
+                let active = self.may_sync(&runtime);
+                Some((
+                    id,
+                    if active {
+                        runtime.sign_in()
+                    } else {
+                        SignIn::Unknown
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub(crate) fn update_is_running(&self) -> bool {
+        self.update_in_progress.load(Ordering::Acquire)
     }
 
     pub(crate) fn may_sync(&self, runtime: &Runtime) -> bool {
@@ -299,7 +329,6 @@ impl ConnectionManager {
                         connection_id: profile.id.clone(),
                         name: profile.name.clone(),
                         path: folder.path,
-                        identity: folder.identity,
                     })
                     .collect::<Vec<_>>()
             })
@@ -309,6 +338,9 @@ impl ConnectionManager {
     pub(crate) fn validate_local_folder(&self, id: &str, path: &Path) -> CoreResult<()> {
         self.ensure_mutation_allowed()?;
         self.resolve(Some(id))?;
+        // First, because Windows cannot tell on FAT32 and exFAT whether two folders
+        // are the same, and then the folder would seem to belong to another server.
+        ensure_disk_can_sync(path)?;
         let reservations = self
             .folder_reservations()
             .into_iter()
@@ -322,6 +354,7 @@ impl ConnectionManager {
     pub(crate) fn validate_add_root_folder(&self, id: &str, path: &Path) -> CoreResult<()> {
         self.ensure_mutation_allowed()?;
         self.resolve(Some(id))?;
+        ensure_disk_can_sync(path)?;
         let reservations = self
             .folder_reservations()
             .into_iter()
@@ -349,14 +382,21 @@ impl ConnectionManager {
         super::connection_folders::ensure_existing_folder_separate(path, &reservations)
     }
 
-    /// Check every folder this connection syncs before a pass or review starts.
+    /// Check every folder this connection syncs before a pass or review starts. One that
+    /// this account may not open is there, and its own pass says so.
     pub(crate) async fn validate_connection_folders(&self, runtime: &Runtime) -> CoreResult<()> {
         let id = self
             .id_for_runtime(runtime)
             .ok_or_else(|| invalid("unknown server connection"))?;
         let _admission = self.admission.lock().await;
         let state = runtime.coordinator.snapshot();
-        let roots = state.pairs().map(|pair| &pair.local_root);
+        let is_closed = |folder: &Path| {
+            let looked = std::fs::read_dir(folder);
+            looked.is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+        };
+        let roots = state.pairs().filter(|pair| !state.is_over(pair));
+        let roots = roots.map(|pair| &pair.local_root);
+        let roots = roots.filter(|folder| !is_closed(folder));
         for folder in state.sync_root_base.iter().chain(roots) {
             self.validate_existing_connection_folder(&id, folder)?;
         }
@@ -380,11 +420,7 @@ impl ConnectionManager {
         Ok(())
     }
 
-    pub(super) fn state_store(
-        &self,
-        id: &str,
-        storage: &ConnectionStorage,
-    ) -> CoreResult<StateStore> {
+    fn state_store(&self, id: &str, storage: &ConnectionStorage) -> CoreResult<StateStore> {
         self.store.profile_store(id, storage)
     }
 }

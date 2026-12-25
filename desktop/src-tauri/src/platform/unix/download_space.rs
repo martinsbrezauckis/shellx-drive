@@ -1,45 +1,30 @@
 //! Free-space admission for private Unix downloads and recovery copies.
 
-#[cfg(target_os = "linux")]
-use std::{fs, os::unix::fs::OpenOptionsExt};
-use std::{fs::File, os::fd::AsRawFd, path::Path};
+use std::{
+    fs::{File, OpenOptions},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    path::Path,
+};
 
-#[cfg(target_os = "linux")]
-use shellx_drive_desktop_core::validate_private_staging_file;
 use shellx_drive_desktop_core::{
-    DesktopError, DownloadPrecondition, OwnedStagingRoot, Result as CoreResult,
+    validate_private_staging_file, DesktopError, Result as CoreResult,
 };
 
 const FREE_SPACE_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 
-pub(crate) fn replacement_recovery_bytes(precondition: &DownloadPrecondition) -> u64 {
-    match precondition {
-        DownloadPrecondition::Absent => 0,
-        DownloadPrecondition::ExactLocal { size_bytes, .. } => *size_bytes,
-    }
-}
-
-/// Retain the checked local recovery body only after replacement publication
-/// exchanged the destination. Other remote payloads are reproducible.
-pub(crate) fn finish_failed_download(
-    owned: &OwnedStagingRoot,
-    batch: &Path,
-    exchange_completed: bool,
-) -> CoreResult<()> {
-    if exchange_completed {
-        owned.retain_batch(batch)
-    } else {
-        owned.remove_batch(batch)
-    }
-}
-
-#[cfg(target_os = "linux")]
+/// A new file for the body of a download or an upload, to write and to read back.
 pub(crate) fn create_private_staged_file(path: &Path) -> CoreResult<File> {
-    let file = fs::OpenOptions::new()
+    let file = OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)?;
+    // A folder on a Mac can pass on rights of other people, which the mode does not
+    // show.
+    #[cfg(target_os = "macos")]
+    shellx_drive_desktop_core::protect_new_private_staging_file(&file)?;
     validate_private_staging_file(&file)?;
     Ok(file)
 }
@@ -67,15 +52,7 @@ impl DownloadSpaceBudget {
     /// Recheck the same filesystem as the open payload before each write.
     pub(crate) fn check_file(&self, file: &File) -> CoreResult<()> {
         let required = self.required_bytes()?;
-        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        if unsafe { libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
-            return Err(DesktopError::Io(std::io::Error::last_os_error()));
-        }
-        let stats = unsafe { stats.assume_init() };
-        let available = u128::from(stats.f_bavail)
-            .saturating_mul(u128::from(stats.f_frsize))
-            .min(u128::from(u64::MAX)) as u64;
-        ensure_available(available, required)
+        ensure_available(free_bytes(file)?, required)
     }
 
     fn required_bytes(&self) -> CoreResult<u64> {
@@ -99,6 +76,17 @@ impl DownloadSpaceBudget {
             .ok_or_else(|| std::io::Error::other("download byte count overflowed"))?;
         Ok(())
     }
+}
+
+/// What this account can still write on the disk of an open file or folder.
+pub(crate) fn free_bytes(file: &File) -> CoreResult<u64> {
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    if unsafe { libc::fstatvfs(file.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        return Err(DesktopError::Io(std::io::Error::last_os_error()));
+    }
+    let stats = unsafe { stats.assume_init() };
+    let free = u128::from(stats.f_bavail).saturating_mul(u128::from(stats.f_frsize));
+    Ok(free.min(u128::from(u64::MAX)) as u64)
 }
 
 fn ensure_available(available: u64, required: u64) -> CoreResult<()> {

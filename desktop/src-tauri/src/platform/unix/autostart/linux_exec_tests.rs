@@ -9,7 +9,11 @@ fn quoted_exec_preserves_special_path_characters_in_the_native_launcher() {
         .path()
         .join("Drive's \"quoted\" $cash `tick` \\ path 雲");
     let marker = PathBuf::from(format!("{}.marker", executable.display()));
-    fs::write(&executable, b"#!/bin/sh\nprintf launched > \"$0.marker\"\n").unwrap();
+    fs::write(
+        &executable,
+        b"#!/bin/sh\nprintf \"%s\" \"launched $*\" > \"$0.marker\"\n",
+    )
+    .unwrap();
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let entry = directory.path().join("drive.desktop");
     fs::write(&entry, autostart_contents_for(&executable).unwrap()).unwrap();
@@ -29,7 +33,10 @@ fn quoted_exec_preserves_special_path_characters_in_the_native_launcher() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(fs::read_to_string(marker).unwrap(), "launched");
+    assert_eq!(
+        fs::read_to_string(marker).unwrap(),
+        "launched --started-at-login"
+    );
 }
 
 #[test]

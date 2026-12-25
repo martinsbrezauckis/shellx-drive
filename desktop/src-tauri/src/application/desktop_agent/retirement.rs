@@ -87,7 +87,7 @@ pub(crate) async fn turn_off_for_pending_disconnect(
                     Ok(())
                 } else {
                     Err(DesktopError::Credential(
-                        "Drive did not confirm that remote agent control is off. This computer's sign-in and its agent credential are both missing."
+                        "Remote agent control could not be turned off, because the saved sign-in of this computer is missing. Choose \u{201c}Remove without signing out\u{201d}."
                             .to_string(),
                     ))
                 };

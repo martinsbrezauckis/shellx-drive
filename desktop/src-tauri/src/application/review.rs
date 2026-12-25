@@ -8,10 +8,17 @@ use serde::Serialize;
 use shellx_drive_desktop_core::ReviewAction;
 use tauri::{AppHandle, State, WebviewWindow};
 
-use super::{ConnectionManager, DesktopView, Runtime};
+use super::{commands::present_error, ConnectionManager, DesktopView, Runtime};
 
+pub(super) mod answers;
 mod confirmation;
 mod native;
+
+pub(crate) const NOT_OPEN: &str = "This question is not open any more, so nothing was done. If the file was changed meanwhile, the changed version is kept and syncs.";
+pub(crate) const HAS_CHANGED: &str =
+    "This question is gone or has changed, so nothing was done. Choose Sync now and answer again.";
+pub(crate) const OTHER_LOCATION_OPEN: &str =
+    "Another location is open now. Open this question again and answer it.";
 
 pub(crate) use confirmation::{
     ensure_review_confirmation_pair, prepare_review_confirmation,
@@ -39,8 +46,8 @@ pub(crate) fn prepare_review_action(
 ) -> Result<ReviewConfirmation, String> {
     let runtime = manager
         .resolve(connection_id.as_deref())
-        .map_err(|error| error.to_string())?;
-    prepare_review_confirmation(&runtime, review_id, action).map_err(|error| error.to_string())
+        .map_err(present_error)?;
+    prepare_review_confirmation(&runtime, review_id, action).map_err(present_error)
 }
 
 /// The renderer may request a decision, but only the native dialog callback
@@ -58,9 +65,10 @@ pub(crate) async fn choose_review_action(
 ) -> Result<DesktopView, String> {
     let runtime = manager
         .resolve(connection_id.as_deref())
-        .map_err(|error| error.to_string())?;
+        .map_err(present_error)?;
     let prompt = native_review_prompt(&runtime, &review_id, action, &confirmation_id)?;
-    execute_after_native_choice(show_native_review_dialog(&window, prompt).await, || async {
+    let confirmed = show_native_review_dialog(&window, prompt).await;
+    let done = execute_after_native_choice(confirmed, || async {
         #[cfg(target_os = "windows")]
         {
             return super::windows::choose_review_action_impl(
@@ -95,7 +103,11 @@ pub(crate) async fn choose_review_action(
             .await;
         }
     })
-    .await
+    .await?;
+    Ok(done.unwrap_or_else(|| {
+        super::invalidate_pending_confirmation(&runtime);
+        runtime.view()
+    }))
 }
 
 #[cfg(test)]

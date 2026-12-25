@@ -47,9 +47,7 @@ pub(crate) fn prepare_review_confirmation_for_pair(
         .reviews
         .iter()
         .find(|item| item.id == review_id)
-        .ok_or_else(|| {
-            DesktopError::InvalidState("That review item is no longer pending.".to_string())
-        })?;
+        .ok_or_else(|| DesktopError::InvalidState(super::NOT_OPEN.to_string()))?;
     // Keep unsupported conflict/path actions queued. No confirmation must
     // imply an execution route that the native adapter does not have.
     resolve_review_decision(item, action)?;
@@ -132,9 +130,7 @@ pub(crate) fn ensure_review_confirmation_pair(
         .map(|item| review_confirmation_fingerprint(&state, item))
         .transpose()?;
     if current.as_deref() != Some(fingerprint) {
-        return Err(DesktopError::InvalidState(
-            "The review is gone or has changed. Recheck and confirm the current item.".to_string(),
-        ));
+        return Err(DesktopError::InvalidState(super::HAS_CHANGED.to_string()));
     }
     Ok(())
 }
@@ -152,13 +148,15 @@ pub(crate) fn take_review_confirmation(
         .lock()
         .expect("review confirmation lock")
         .take()
-        .ok_or_else(|| "Review that exact action once more before confirming.".to_string())?;
+        .ok_or_else(|| {
+            "This question is not open any more. Open it again and answer it.".to_string()
+        })?;
     if confirmation.id != confirmation_id
         || confirmation.review_id != review_id
         || confirmation.action != action
         || confirmation.expires_at <= Utc::now()
     {
-        return Err("The review confirmation expired or did not match this action.".to_string());
+        return Err("This answer came too late or does not fit the question, so nothing was done. Answer it again.".to_string());
     }
     Ok(confirmation)
 }

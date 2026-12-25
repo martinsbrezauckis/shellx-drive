@@ -106,17 +106,34 @@ fn macos_applications_exception_requires_the_system_admin_boundary() {
 }
 
 #[test]
-fn executable_admission_guidance_names_the_native_installation() {
-    let error = executable::validate_stable_executable(Path::new("relative"), false)
-        .unwrap_err()
-        .to_string();
-    #[cfg(target_os = "macos")]
-    {
-        assert!(error.contains("/Applications"));
-        assert!(!error.contains("AppImage"));
+fn a_refused_program_names_the_folder_that_others_may_change_and_what_to_do() {
+    let home = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::var_os("HOME").unwrap())
+        .unwrap();
+    let shared = fs::canonicalize(home.path()).unwrap().join("Shared");
+    let inner = shared.join("Apps");
+    fs::create_dir_all(&inner).unwrap();
+    let program = inner.join("ShellX_Drive.AppImage");
+    fs::write(&program, b"binary").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&inner, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    let error = executable::validate_stable_executable(&program, true).unwrap_err();
+    let text = error.for_person();
+    let named = format!("\u{201c}{}\u{201d}", shared.display());
+    assert!(text.contains(&named), "{text}");
+    for word in ["root", "executable", "launch-at-login", "world write"] {
+        assert!(!text.contains(word), "{text}");
     }
+    assert!(text.contains("turn off Launch at login"), "{text}");
+    #[cfg(target_os = "macos")]
+    assert!(
+        text.contains("Applications") && !text.contains("AppImage"),
+        "{text}"
+    );
     #[cfg(target_os = "linux")]
-    assert!(error.contains("AppImage"));
+    assert!(text.contains("Move the app to a folder"), "{text}");
 }
 
 #[cfg(target_os = "linux")]

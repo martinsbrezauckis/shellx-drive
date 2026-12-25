@@ -1,5 +1,8 @@
 use serde::Serialize;
-use shellx_drive_desktop_core::{ActivityEntry, CoordinatorViewSnapshot, DesktopState};
+use shellx_drive_desktop_core::{
+    saved_error_for_person, saved_result_for_person, ActivityEntry, CoordinatorViewSnapshot,
+    DesktopState, SyncPair,
+};
 
 use super::{model::*, ConnectionManager};
 use crate::application::{runtime::pair_location_label, DesktopView, Runtime};
@@ -59,7 +62,7 @@ impl ConnectionManager {
                 let (mut view, connection_folder) = project_connection_snapshot(runtime, snapshot);
                 view.launch_at_login = catalog.preferences.launch_at_login;
                 if let Some(error) = &profile.recovery_error {
-                    view.error = Some(error.clone());
+                    view.error = Some(saved_error_for_person(error));
                     if profile.lifecycle == ConnectionLifecycle::Recovery {
                         view.status = "error";
                     }
@@ -116,6 +119,23 @@ pub(super) fn project_connection_snapshot(
     (view, connection_folder)
 }
 
+/// Which location of its server this is. The only one needs no name, and two of
+/// the same name are told apart by their folders.
+fn name_among(state: &DesktopState, pair: &SyncPair) -> Option<String> {
+    let label = pair_location_label(pair);
+    let mut others = state
+        .pairs()
+        .filter(|other| other.local_root != pair.local_root)
+        .peekable();
+    others.peek()?;
+    let folder = pair.local_root.file_name()?.to_string_lossy();
+    Some(if others.any(|other| pair_location_label(other) == label) {
+        format!("{label} ({folder})")
+    } else {
+        label
+    })
+}
+
 fn connection_activity(state: &DesktopState) -> Vec<ActivityEntry> {
     let active = state
         .activity
@@ -149,15 +169,9 @@ fn connection_activity(state: &DesktopState) -> Vec<ActivityEntry> {
         .take(MAX_CONNECTION_ACTIVITY)
         .map(|(pair, _, entry)| {
             let mut entry = entry.clone();
-            if let Some(pair) = pair {
-                // Display names can repeat; the reserved physical-folder path
-                // makes the root label unambiguous without changing file paths.
-                entry.result = format!(
-                    "{} [{}] · {}",
-                    pair_location_label(pair),
-                    pair.local_root.display(),
-                    entry.result
-                );
+            entry.result = saved_result_for_person(&entry.result);
+            if let Some(name) = pair.and_then(|pair| name_among(state, pair)) {
+                entry.result = format!("{name} · {}", entry.result);
             }
             entry
         })

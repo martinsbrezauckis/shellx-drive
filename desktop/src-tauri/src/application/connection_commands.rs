@@ -1,6 +1,10 @@
 //! App preferences and explicit, scoped connection lifecycle commands.
 
-use super::{connections::ConnectionsView, ConnectionManager, Runtime};
+use super::{
+    commands::{present_error, set_login_entry},
+    connections::ConnectionsView,
+    tray_menu, ConnectionManager, Runtime,
+};
 
 static PREFERENCE_PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use serde::Serialize;
@@ -43,11 +47,19 @@ pub(crate) fn complete_connection(
         .map_err(present_error)?;
     start_connection_polling(&app, &runtime);
     super::desktop_agent::start_polling(&app, &runtime);
-    Ok(view)
+    Ok(shown_in_menu(&app, view))
+}
+
+/// The menu of the icon names every server. It is written anew at each sync, but a
+/// server that was removed or renamed has none that would do it.
+fn shown_in_menu(app: &AppHandle, view: ConnectionsView) -> ConnectionsView {
+    tray_menu::update(app);
+    view
 }
 
 #[tauri::command]
 pub(crate) fn save_connection(
+    app: AppHandle,
     manager: State<'_, ConnectionManager>,
     connection_id: String,
     name: String,
@@ -55,6 +67,7 @@ pub(crate) fn save_connection(
 ) -> Result<ConnectionsView, String> {
     manager
         .save_connection(&connection_id, name, interval_seconds)
+        .map(|view| shown_in_menu(&app, view))
         .map_err(present_error)
 }
 
@@ -116,11 +129,11 @@ fn persist_preferences_locked(
     manager.ensure_mutation_allowed()?;
     let previous = manager.preferences();
     let primary = manager.app_service_runtime();
-    primary.platform.set_launch_at_login(launch_at_login)?;
+    set_login_entry(&primary, launch_at_login)?;
     match manager.save_preferences(theme, launch_at_login, default_sync_interval_seconds) {
         Ok(view) => Ok(view),
         Err(error) => {
-            primary.platform.set_launch_at_login(previous.launch_at_login).map_err(|rollback| DesktopError::InvalidState(format!(
+            set_login_entry(&primary, previous.launch_at_login).map_err(|rollback| DesktopError::InvalidState(format!(
                 "App preferences were not saved and launch-at-login needs repair: {error}; {rollback}"
             )))?;
             Err(error)
@@ -203,9 +216,11 @@ async fn retire_connection(
         || state.has_pending_disconnect_cleanup()
         || state.pending_desktop_agent_disconnect().is_some()
     {
-        return Err(DesktopError::InvalidState("Connection removal is still finishing. Retry Remove server; local files stay in their folder.".into()));
+        return Err(DesktopError::InvalidState("Removing this server is not finished. Choose \u{201c}Remove server\u{201d} again. Your files stay in their folders.".into()));
     }
-    manager.finish_removal(id)
+    manager
+        .finish_removal(id)
+        .map(|view| shown_in_menu(app, view))
 }
 
 #[tauri::command]
@@ -246,8 +261,4 @@ pub(crate) fn start_connection_polling(app: &AppHandle, runtime: &Arc<Runtime>) 
     super::linux::sync::start_polling(app, runtime);
     #[cfg(target_os = "macos")]
     super::macos::sync::start_polling(app, runtime);
-}
-
-fn present_error(error: DesktopError) -> String {
-    error.to_string()
 }

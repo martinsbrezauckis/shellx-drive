@@ -315,15 +315,24 @@ fn a_location_that_stood_still_goes_on_where_it_was_after_a_restart() {
 #[test]
 fn a_removal_that_was_left_open_finishes_after_a_restart() {
     let directory = test_fixture_directory();
-    let cleanup = |pair: &SyncPair| DisconnectMarkerCleanup {
-        local_root: pair.local_root.clone(),
-        marker: PairMarker::from(pair),
-    };
+    let cleanup = |pair: &SyncPair| DisconnectMarkerCleanup::from(pair);
     let pair = paired(&directory.path().join("Drive"));
-    fs::write(pair.local_root.join("kept.txt"), b"user bytes").unwrap();
-    UnixRootGuard::clean_disconnected_folder(&cleanup(&pair)).unwrap();
+    let [kept, same, link] = ["kept.txt", "same.txt", "link"].map(|it| pair.local_root.join(it));
+    fs::write(&kept, b"user bytes").unwrap();
+    // A link stops the sync, but not the removal.
+    fs::hard_link(&kept, &same).unwrap();
+    std::os::unix::fs::symlink(directory.path(), &link).unwrap();
+    UnixRootGuard::clean_disconnected_folder(&cleanup(&pair));
     assert!(!pair.local_root.join(PAIR_MARKER_FILE).exists());
-    assert!(pair.local_root.join("kept.txt").exists());
+    assert_eq!(fs::read(&same).unwrap(), b"user bytes");
+    assert!(kept.exists() && fs::read_link(&link).unwrap() == directory.path());
+
+    // What cannot be recognized as the marker of this location stays.
+    let pair = paired(&directory.path().join("Unknown"));
+    let marker = pair.local_root.join(PAIR_MARKER_FILE);
+    fs::write(&marker, b"{").unwrap();
+    UnixRootGuard::clean_disconnected_folder(&cleanup(&pair));
+    assert_eq!(fs::read(&marker).unwrap(), b"{");
 
     // Another folder at the path is left alone, whatever it holds.
     let pair = paired(&directory.path().join("Other"));
@@ -332,7 +341,7 @@ fn a_removal_that_was_left_open_finishes_after_a_restart() {
     fs::rename(&pair.local_root, directory.path().join("aside")).unwrap();
     fs::create_dir(&pair.local_root).unwrap();
     fs::write(&marker, &bytes).unwrap();
-    UnixRootGuard::clean_disconnected_folder(&cleanup(&pair)).unwrap();
+    UnixRootGuard::clean_disconnected_folder(&cleanup(&pair));
     assert_eq!(fs::read(&marker).unwrap(), bytes);
 }
 

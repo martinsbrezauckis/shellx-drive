@@ -17,6 +17,15 @@ pub struct SyncPassLimits {
     pub max_requests: usize,
 }
 
+const NO_LIMITS: SyncPassLimits = SyncPassLimits {
+    max_manifest_items: usize::MAX,
+    max_actions: usize::MAX,
+    max_downloads: usize::MAX,
+    max_download_bytes: u64::MAX,
+    max_upload_bytes: u64::MAX,
+    max_requests: usize::MAX,
+};
+
 impl Default for SyncPassLimits {
     fn default() -> Self {
         Self {
@@ -46,6 +55,8 @@ pub struct SyncPassAdmission {
 pub struct SyncCycleBudget {
     limits: SyncPassLimits,
     used: SyncPassAdmission,
+    /// A body went in already.
+    has_transfer: bool,
     manifest_transport: Arc<Mutex<ManifestTransport>>,
 }
 
@@ -72,6 +83,7 @@ impl SyncCycleBudget {
                 upload_bytes: 0,
                 estimated_requests: 0,
             },
+            has_transfer: false,
             manifest_transport: Arc::new(Mutex::new(ManifestTransport {
                 remaining_bytes: max_bytes,
                 remaining_requests: limits.max_requests,
@@ -137,6 +149,30 @@ impl SyncCycleBudget {
             DesktopError::InvalidState("sync cycle request estimate overflowed".to_string())
         })?;
         self.charge(next)
+    }
+
+    /// Take one action in, unless there is no room for it any more. The first transfer
+    /// of a cycle always goes in: a file that is larger than all the room there is
+    /// would never have its turn.
+    pub(crate) fn admit_action(
+        &mut self,
+        action: &SyncAction,
+        remote: &HashMap<&str, &RemoteEntry>,
+    ) -> Result<bool> {
+        let cost = cost_of(action, remote)?;
+        let has_body = cost.downloads > 0 || cost.estimated_requests > 1;
+        if has_body && !self.has_transfer {
+            self.has_transfer = true;
+            let limits = std::mem::replace(&mut self.limits, NO_LIMITS);
+            let charged = self.charge(cost);
+            self.limits = limits;
+            return charged.map(|_| true);
+        }
+        match self.charge(cost) {
+            Ok(_) => Ok(true),
+            Err(DesktopError::SyncCycleBudgetExceeded(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Charge separately confirmed review or restore work in this cycle.
@@ -257,62 +293,26 @@ pub fn validate_sync_pass(
     let mut downloads = 0usize;
     let mut download_bytes = 0u64;
     let mut upload_bytes = 0u64;
-    // Every action needs one request. A resumable upload also needs a
-    // session request and one PUT for each chunk, including an empty finish.
-    // Reserve the worst case before the first remote mutation.
     let mut estimated_requests = actions.len().checked_add(2).ok_or_else(|| {
         DesktopError::InvalidState("sync pass request estimate overflowed".to_string())
     })?;
+    let overflowed = |what: &str| {
+        let text = format!("sync pass {what} overflowed");
+        DesktopError::InvalidState(text)
+    };
     for action in actions {
-        let uploaded = match action {
-            SyncAction::UploadNew {
-                is_directory: false,
-                local,
-                ..
-            }
-            | SyncAction::UploadExisting { local, .. } => local.size_bytes,
-            _ => 0,
-        };
-        upload_bytes = upload_bytes.checked_add(uploaded).ok_or_else(|| {
-            DesktopError::InvalidState("sync pass upload byte count overflowed".to_string())
-        })?;
-        if matches!(
-            action,
-            SyncAction::UploadNew {
-                is_directory: false,
-                ..
-            } | SyncAction::UploadExisting { .. }
-        ) {
-            let chunks = uploaded.div_ceil(RESUMABLE_UPLOAD_CHUNK_BYTES).max(1);
-            estimated_requests = estimated_requests
-                .checked_add(usize::try_from(chunks).map_err(|_| {
-                    DesktopError::InvalidState("sync pass request estimate overflowed".to_string())
-                })?)
-                .ok_or_else(|| {
-                    DesktopError::InvalidState("sync pass request estimate overflowed".to_string())
-                })?;
-        }
-        let remote_id = match action {
-            SyncAction::Download { remote_id, .. }
-            | SyncAction::WriteRemoteConflictCopy { remote_id, .. } => remote_id,
-            _ => continue,
-        };
-        let entry = by_id.get(remote_id.as_str()).ok_or_else(|| {
-            DesktopError::InvalidState(
-                "sync plan references a download missing from the manifest".to_string(),
-            )
-        })?;
-        let bytes = entry.size_bytes.ok_or_else(|| {
-            DesktopError::InvalidState(format!(
-                "Drive manifest omitted the size of remote file {remote_id}"
-            ))
-        })?;
-        downloads = downloads.checked_add(1).ok_or_else(|| {
-            DesktopError::InvalidState("sync pass download count overflowed".to_string())
-        })?;
-        download_bytes = download_bytes.checked_add(bytes).ok_or_else(|| {
-            DesktopError::InvalidState("sync pass download byte count overflowed".to_string())
-        })?;
+        let cost = cost_of(action, &by_id)?;
+        // The action itself is counted above.
+        estimated_requests = estimated_requests
+            .checked_add(cost.estimated_requests - 1)
+            .ok_or_else(|| overflowed("request estimate"))?;
+        downloads += cost.downloads;
+        download_bytes = download_bytes
+            .checked_add(cost.download_bytes)
+            .ok_or_else(|| overflowed("download byte count"))?;
+        upload_bytes = upload_bytes
+            .checked_add(cost.upload_bytes)
+            .ok_or_else(|| overflowed("upload byte count"))?;
     }
     if downloads > limits.max_downloads {
         return Err(DesktopError::InvalidState(format!(
@@ -346,6 +346,52 @@ pub fn validate_sync_pass(
         upload_bytes,
         estimated_requests,
     })
+}
+
+/// Every action needs one request. A resumable upload also needs one PUT for each
+/// chunk, including an empty finish: this is the worst case.
+fn cost_of(action: &SyncAction, remote: &HashMap<&str, &RemoteEntry>) -> Result<SyncPassAdmission> {
+    let mut cost = SyncPassAdmission {
+        manifest_items: 0,
+        actions: 1,
+        downloads: 0,
+        download_bytes: 0,
+        upload_bytes: 0,
+        estimated_requests: 1,
+    };
+    match action {
+        SyncAction::UploadNew {
+            is_directory: false,
+            local,
+            ..
+        }
+        | SyncAction::UploadExisting { local, .. } => {
+            cost.upload_bytes = local.size_bytes;
+            let chunks = local.size_bytes.div_ceil(RESUMABLE_UPLOAD_CHUNK_BYTES);
+            cost.estimated_requests = usize::try_from(chunks.max(1))
+                .ok()
+                .and_then(|chunks| chunks.checked_add(1))
+                .ok_or_else(|| {
+                    DesktopError::InvalidState("sync pass request estimate overflowed".to_string())
+                })?;
+        }
+        SyncAction::Download { remote_id, .. }
+        | SyncAction::WriteRemoteConflictCopy { remote_id, .. } => {
+            let entry = remote.get(remote_id.as_str()).ok_or_else(|| {
+                DesktopError::InvalidState(
+                    "sync plan references a download missing from the manifest".to_string(),
+                )
+            })?;
+            cost.downloads = 1;
+            cost.download_bytes = entry.size_bytes.ok_or_else(|| {
+                DesktopError::InvalidState(format!(
+                    "Drive manifest omitted the size of remote file {remote_id}"
+                ))
+            })?;
+        }
+        _ => {}
+    }
+    Ok(cost)
 }
 
 #[cfg(test)]

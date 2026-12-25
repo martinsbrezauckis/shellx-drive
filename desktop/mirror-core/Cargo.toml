@@ -10,6 +10,8 @@ description = "Platform-neutral, safety-first mirror core for ShellX Drive Deskt
 base64.workspace = true
 chrono.workspace = true
 directories.workspace = true
+icu_normalizer.workspace = true
+icu_properties.workspace = true
 keyring.workspace = true
 libc.workspace = true
 reqwest.workspace = true
@@ -26,4 +28,4 @@ walkdir.workspace = true
 glib = "=0.18.5"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Threading"] }

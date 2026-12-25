@@ -1,11 +1,14 @@
 use std::{path::Path, sync::Arc};
 
 use shellx_drive_desktop_core::{
-    CredentialStore, DesktopState, FakeCredentialStore, Result as CoreResult, StateStore, SyncPair,
+    CredentialStore, DesktopState, DirectoryIdentity, FakeCredentialStore, Result as CoreResult,
+    StateStore, SyncPair,
 };
 
 use super::*;
+use crate::session_identity::SessionIdentity;
 
+mod background;
 mod lifecycle;
 mod missing_folder;
 mod persistence;
@@ -164,6 +167,29 @@ fn preferences_precede_setup_and_account_admission_uses_verified_identity() {
         .manager
         .reserve_identity(&work, "https://drive.example.test", "another@example.test")
         .is_err());
+}
+
+/// "Preview" was read as "review", and "Disconnect" as a removal.
+#[test]
+fn an_account_that_is_here_already_is_told_with_any_server_name() {
+    for name in ["Work", "Preview", "Disconnect", "Mr. Smith", "a: b"] {
+        let harness = Harness::fresh();
+        harness.preferences();
+        harness.add(name, "work@example.test");
+        let second = harness.manager.begin_connection("Second".to_string());
+        let error = harness
+            .manager
+            .reserve_identity(
+                &second.unwrap(),
+                "https://drive.example.test",
+                "work@example.test",
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.for_person(),
+            format!("This account of this server is already here as \u{201c}{name}\u{201d}.")
+        );
+    }
 }
 
 #[test]

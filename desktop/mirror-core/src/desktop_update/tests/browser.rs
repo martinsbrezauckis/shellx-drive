@@ -22,6 +22,7 @@ fn restart_readback_clears_only_the_observed_browser_target() {
             version: "1.2.3".to_string(),
             candidate_id: Some("candidate-1".to_string()),
             agent_command_id: None,
+            first_start: true,
         }
     );
     assert!(state.pending_desktop_update_restart.is_none());

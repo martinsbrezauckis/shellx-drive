@@ -25,7 +25,7 @@ pub use exact::{
 };
 #[cfg(target_os = "linux")]
 #[allow(unused_imports)]
-pub use unix::{LinuxCredentialStore, PendingLinuxCredentialStore};
+pub use unix::{ensure_linux_keyring_works, LinuxCredentialStore, PendingLinuxCredentialStore};
 #[cfg(target_os = "linux")]
 pub use unix::{LinuxDesktopAgentCredentialStore, LinuxDesktopAgentDisconnectCredentialStore};
 #[cfg(target_os = "macos")]

@@ -1,7 +1,10 @@
 //! Exact request-to-response binding for server mutations.
 
-use crate::{BaselineEntry, RemoteEntry, RemoteEntryKind, RemoteFile, RemoteFileKind};
+use crate::{composed, BaselineEntry, RemoteEntry, RemoteEntryKind, RemoteFile, RemoteFileKind};
 
+/// Whether this is the new item that was asked for. An item with another name is none,
+/// whatever Drive says: a folder here would be bound to one that other people may see.
+/// Only the form of the name can be another one.
 pub fn created_remote_response_matches(
     file: &RemoteFile,
     expected_workspace_id: &str,
@@ -13,7 +16,7 @@ pub fn created_remote_response_matches(
     !file.id.is_empty()
         && file.workspace_id == expected_workspace_id
         && file.parent_id.as_deref() == expected_parent_id
-        && file.name == expected_name
+        && composed(&file.name) == composed(expected_name)
         && file.kind == expected_kind
         && file.revision == 1
         && !file.trashed

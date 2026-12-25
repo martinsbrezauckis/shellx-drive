@@ -39,7 +39,7 @@ pub(crate) async fn discover_workspace_choice_page(
         )
         .await?;
         Ok::<WorkspaceChoicePage, DesktopError>(WorkspaceChoicePage {
-            workspaces: workspace_choices(&page.roots),
+            workspaces: workspace_choices(&page.roots, &runtime.coordinator.snapshot()),
             next_cursor: page.next_cursor,
         })
     };
@@ -47,7 +47,8 @@ pub(crate) async fn discover_workspace_choice_page(
         .await
         .map_err(|_| {
             DesktopError::InvalidState(
-                "Drive root discovery took too long; check the server and try again.".to_string(),
+                "Loading the locations took too long. Check your connection, then try again."
+                    .to_string(),
             )
         })?
 }

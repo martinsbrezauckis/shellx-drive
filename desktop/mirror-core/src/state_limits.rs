@@ -50,6 +50,9 @@ pub(crate) fn validate_desktop_state(state: &DesktopState) -> Result<()> {
                 ));
             }
             ensure_path("disconnect cleanup local root", &marker.local_root)?;
+            if let Some(base) = &marker.base {
+                ensure_path("disconnect cleanup base", base)?;
+            }
             ensure_text(
                 "disconnect cleanup marker workspace ID",
                 &marker.marker.workspace_id,
@@ -135,6 +138,25 @@ pub(crate) fn validate_desktop_state(state: &DesktopState) -> Result<()> {
             profile.last_error.as_deref(),
         )?;
     }
+    let exchanges = &state.unfinished_exchanges;
+    ensure_count(
+        "unfinished exchanges",
+        exchanges.len(),
+        MAX_BASELINE_ENTRIES,
+    )?;
+    for exchange in exchanges {
+        ensure_text("exchange location", &exchange.location, MAX_ID_BYTES)?;
+        validate_baseline_entry(&exchange.arriving)?;
+        if let Some(from) = &exchange.from {
+            ensure_path("exchange path", from)?;
+        }
+        if let Some(id) = &exchange.replaced_id {
+            ensure_text("exchange item ID", id, MAX_ID_BYTES)?;
+        }
+        if let Some(hash) = &exchange.replaced_hash {
+            ensure_text("exchange content hash", hash, 256)?;
+        }
+    }
     for (pair_id, metadata) in &state.sync_roots {
         ensure_text("sync root pair ID", pair_id, MAX_ID_BYTES)?;
         metadata.root.validate()?;
@@ -176,15 +198,7 @@ fn validate_sync_collections(
     ensure_count("activity", activity.len(), MAX_ACTIVITY_ENTRIES)?;
     for (key, entry) in baseline {
         ensure_text("baseline key", key, MAX_ID_BYTES)?;
-        ensure_text("baseline remote ID", &entry.remote_id, MAX_ID_BYTES)?;
-        if let Some(parent_id) = &entry.parent_id {
-            ensure_text("baseline parent ID", parent_id, MAX_ID_BYTES)?;
-        }
-        ensure_path("baseline path", &entry.relative_path)?;
-        ensure_text("baseline kind", &entry.kind, 32)?;
-        if let Some(hash) = &entry.content_hash {
-            ensure_text("baseline content hash", hash, 256)?;
-        }
+        validate_baseline_entry(entry)?;
     }
     for review in reviews {
         ensure_text("review ID", &review.id, MAX_ID_BYTES)?;
@@ -199,6 +213,19 @@ fn validate_sync_collections(
     }
     if let Some(error) = last_error {
         ensure_text("last error", error, MAX_TEXT_BYTES)?;
+    }
+    Ok(())
+}
+
+fn validate_baseline_entry(entry: &BaselineEntry) -> Result<()> {
+    ensure_text("baseline remote ID", &entry.remote_id, MAX_ID_BYTES)?;
+    if let Some(parent_id) = &entry.parent_id {
+        ensure_text("baseline parent ID", parent_id, MAX_ID_BYTES)?;
+    }
+    ensure_path("baseline path", &entry.relative_path)?;
+    ensure_text("baseline kind", &entry.kind, 32)?;
+    if let Some(hash) = &entry.content_hash {
+        ensure_text("baseline content hash", hash, 256)?;
     }
     Ok(())
 }

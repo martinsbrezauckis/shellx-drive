@@ -86,7 +86,10 @@ fn a_lost_device_credential_does_not_prove_that_control_is_off() {
     let mut state = pending_removal();
     let before = state.clone();
     let error = remove(&mut state, &devices, false).expect_err("Drive confirmed nothing");
-    assert!(error.to_string().contains("did not confirm"), "{error}");
+    assert!(
+        error.to_string().contains("could not be turned off"),
+        "{error}"
+    );
     assert_eq!(state, before, "the removal and agent control stay pending");
     assert!(!state.abandon_remote_sessions(), "control is still on");
 }

@@ -4,7 +4,7 @@ use std::{fmt, sync::Mutex};
 
 use serde::Serialize;
 use shellx_drive_desktop_core::DesktopError;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_updater::UpdaterExt;
 use uuid::Uuid;
 
@@ -74,6 +74,31 @@ impl fmt::Display for DesktopUpdateServiceError {
 }
 
 impl std::error::Error for DesktopUpdateServiceError {}
+
+/// Bring the window back in front after an update that the person started. The
+/// new program was started by the old one or by the installer, and Windows and
+/// macOS do not let such a program take the front by itself. Entering the level
+/// above all windows and leaving it again puts the window in front of the others.
+pub(crate) fn show_after_update(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_always_on_top(true);
+        let _ = window.set_always_on_top(false);
+        let _ = window.set_focus();
+    }
+}
+
+/// What the window gets. It knows the texts of the updater and says them in plain
+/// words (ui/app-update-failure.mjs); the technical text goes to the log here.
+pub(crate) fn present_update_error(error: DesktopUpdateServiceError) -> String {
+    match error {
+        DesktopUpdateServiceError::Lifecycle(error) => super::commands::present_error(error),
+        error => {
+            eprintln!("ShellX Drive update: {error}");
+            error.to_string()
+        }
+    }
+}
 
 impl From<DesktopError> for DesktopUpdateServiceError {
     fn from(error: DesktopError) -> Self {

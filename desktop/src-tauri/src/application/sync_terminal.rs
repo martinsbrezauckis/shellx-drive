@@ -7,6 +7,8 @@ use shellx_drive_desktop_core::{
     ActivityEntry, DesktopError, DesktopState, Result as CoreResult, SyncRun,
 };
 
+use crate::application::commands::present_error;
+
 #[cfg(test)]
 mod conformance_tests;
 pub(crate) mod failure;
@@ -27,7 +29,7 @@ pub(crate) struct SyncCycleTerminal {
 
 impl SyncCycleTerminal {
     pub(crate) fn record_budget_exhaustion(&mut self, run: &mut SyncRun, error: DesktopError) {
-        run.record_active_error(error.to_string());
+        run.record_active_error(present_error(error));
         run.append_active_activity(ActivityEntry {
             at: Utc::now(),
             direction: "Drive".to_string(),
@@ -51,7 +53,7 @@ impl SyncCycleTerminal {
                     .to_string(),
             });
         } else {
-            run.record_active_error(error.to_string());
+            run.record_active_error(present_error(error));
             run.append_active_activity(ActivityEntry {
                 at: Utc::now(),
                 direction: "Drive".to_string(),

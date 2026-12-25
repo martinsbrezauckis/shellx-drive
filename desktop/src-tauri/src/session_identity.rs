@@ -2,8 +2,10 @@ mod credential_keys;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod durable_keys;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use durable_keys::canonical_credential_identity;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
-pub(crate) use durable_keys::{canonical_credential_identity, pending_credential_slot};
+pub(crate) use durable_keys::pending_credential_slot;
 
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", test))]
 pub(crate) use credential_keys::ServiceCredentialKey;

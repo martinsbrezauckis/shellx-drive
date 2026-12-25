@@ -1,5 +1,7 @@
 //! Fail-closed credential retirement for the normal Disconnect command.
 
+use shellx_drive_desktop_core::sync_pair_identity_matches;
+
 use super::{pending_session_retirement::*, *};
 
 /// Disconnect is offboarding, not best-effort cleanup. It retains the pair
@@ -11,6 +13,9 @@ pub(super) async fn retire_stored_credentials_for_disconnect(
     fallback: Option<&SessionIdentity>,
 ) -> CoreResult<()> {
     let stored = stored_session_credentials(runtime, state, fallback)?;
+    if let Some(pair) = &state.pair {
+        cancel_uploads(&runtime.store, pair, &stored).await;
+    }
     let direct_retirements = direct_retirement_records(state, &stored);
     let direct_records = direct_retirements
         .iter()
@@ -53,4 +58,17 @@ pub(super) async fn retire_stored_credentials_for_disconnect(
     // Credential Manager and pair-marker removal happen only after the
     // disconnected state itself is durable in `disconnect_cleanup`.
     runtime.store.save(state)
+}
+
+/// Nobody will go on with them, and Drive would hold their space for a day.
+async fn cancel_uploads(store: &StateStore, pair: &SyncPair, stored: &[StoredSessionCredential]) {
+    let owner = stored.iter().find(|credential| {
+        let identity = &credential.identity;
+        sync_pair_identity_matches(pair, &identity.server_url, &identity.email)
+    });
+    if let (Some(owner), Ok(client)) = (owner, DriveHttpClient::new(&pair.server_url)) {
+        client
+            .cancel_open_uploads(&owner.bearer_token, store, pair)
+            .await;
+    }
 }

@@ -5,16 +5,16 @@ use std::{path::PathBuf, sync::Arc};
 
 use chrono::Utc;
 use shellx_drive_desktop_core::{
-    converge_sync_roots, ensure_empty_local_root, plan_local_root_locations,
-    plan_selected_root_location, sync_pair_id, DesktopState, DriveHttpClient, PairMarker,
-    PairMarkerDisposition, SyncPair, SyncRoot,
+    converge_sync_roots, ensure_only_leftovers, plan_local_root_locations,
+    plan_selected_root_location, remove_empty_folders, remove_leftovers, sync_pair_id,
+    DesktopState, DriveHttpClient, PairMarker, PairMarkerDisposition, SyncPair, SyncRoot,
 };
 use tauri::State;
 
 use super::*;
 use crate::platform::unix::filesystem::UnixRootGuard;
 use crate::{
-    application::sync_terminal::session::admit_user_session_response,
+    application::{begin_stopped, stop_sync, sync_terminal::session::admit_user_session_response},
     session_identity::SessionIdentity,
 };
 
@@ -71,7 +71,7 @@ pub(crate) async fn start_pair_impl(
     let token = runtime.current_token(&session).map_err(macos_error)?;
     let client = DriveHttpClient::new(&session.server_url).map_err(macos_error)?;
     let selected = admit_user_session_response(
-        &runtime,
+        runtime,
         &session,
         &token,
         client
@@ -88,7 +88,7 @@ pub(crate) async fn start_pair_impl(
     // This is the final authority read for the root the person selected. An
     // item grant never falls back to a workspace-wide manifest.
     let selected_manifest = admit_user_session_response(
-        &runtime,
+        runtime,
         &session,
         &token,
         client.sync_root_manifest(&token, &selected).await,
@@ -97,32 +97,32 @@ pub(crate) async fn start_pair_impl(
     .map_err(macos_error)?;
     let roots = vec![selected_manifest.root.clone()];
 
+    let mut stopped = stop_sync(runtime).await.map_err(macos_error)?;
     let _publication = runtime.auth_publication.lock().await;
     if !runtime.auth_offboarding.may_publish(pairing_generation) {
-        return Err("Pairing was canceled by a newer sign-in or Disconnect.".to_string());
+        return Err(
+            "This stopped, because you signed in again or are removing this server.".to_string(),
+        );
     }
     runtime
         .require_captured_setup_session_during_publication(&session, &token)
         .map_err(macos_error)?;
-    let mut operation = runtime
-        .coordinator
-        .begin_lifecycle_operation()
-        .map_err(macos_error)?;
+    let mut operation = begin_stopped(&mut stopped).map_err(macos_error)?;
     let current = runtime.coordinator.snapshot();
     if let Some(existing) = current.sync_root_base.as_ref() {
         if existing != &base {
             return Err(
-                "All accessible Drive locations use the existing local Drive folder. Disconnect this PC before choosing another folder."
+                "This server already has a local Drive folder, and its locations stay together there. To use another folder, choose Edit server."
                     .to_string(),
             );
         }
     } else {
-        ensure_empty_local_root(&base).map_err(macos_error)?;
+        ensure_only_leftovers(&base).map_err(macos_error)?;
     }
 
-    let id = manager
-        .id_for_runtime(runtime)
-        .ok_or_else(|| "Drive connection is no longer registered.".to_string())?;
+    let id = manager.id_for_runtime(runtime).ok_or_else(|| {
+        "This server is not in the app any more. Open Servers and try again.".to_string()
+    })?;
     let admission = manager.admission.lock().await;
     if current.pair_count() == 0 {
         manager
@@ -132,6 +132,9 @@ pub(crate) async fn start_pair_impl(
         manager
             .validate_add_root_folder(&id, &base)
             .map_err(macos_error)?;
+    }
+    if current.sync_root_base.is_none() {
+        remove_leftovers(&base).map_err(macos_error)?;
     }
     let base_guard = UnixRootGuard::acquire(&base, None).map_err(macos_error)?;
     let mut candidate = current;
@@ -155,27 +158,32 @@ pub(crate) async fn start_pair_impl(
                 && pair.remote_root_id == selected_manifest.root.root_file_id
         })
         .map(sync_pair_id)
-        .ok_or_else(|| "The selected Drive root could not be materialized safely.".to_string())?;
+        .ok_or_else(|| "The folder of this location could not be made. Try again.".to_string())?;
     candidate
         .activate_pair(&selected_pair_id)
         .map_err(macos_error)?;
     if let Err(error) = runtime.store.save(&candidate) {
-        rollback_created_markers(&created);
+        rollback_created_markers(&created, Some(&base));
         return Err(macos_error(error));
     }
     operation
         .publish_persisted_state(candidate.clone())
         .map_err(macos_error)?;
-    invalidate_pending_confirmation(&runtime);
+    invalidate_pending_confirmation(runtime);
     operation.finish_state(candidate);
     drop(admission);
     drop(_publication);
-    shell::update_tray(&app, &runtime);
+    shell::update_tray(app, runtime);
     if !manager.may_sync(runtime) {
         return Ok(runtime.view());
     }
-    sync::start_polling(&app, &runtime);
-    sync::sync_now_impl(&app, &runtime).await
+    sync::start_polling(app, runtime);
+    // The page waits for this answer, and the sync can take hours.
+    let (app, added) = (app.clone(), Arc::clone(runtime));
+    tauri::async_runtime::spawn(async move {
+        let _ = sync::sync_now_impl(&app, &added).await;
+    });
+    Ok(runtime.view())
 }
 
 /// Refresh only configured root authority. Newly available locations require
@@ -195,6 +203,7 @@ pub(crate) async fn refresh_authorized_roots(runtime: &Runtime) -> CoreResult<()
     .await?;
     candidate.root_discovery_overflow = overflow;
     let Some(base) = candidate.sync_root_base.clone() else {
+        candidate.reconcile_sync_roots(&discovered, Utc::now())?;
         operation.finish_state(candidate);
         return Ok(());
     };
@@ -209,11 +218,11 @@ pub(crate) async fn refresh_authorized_roots(runtime: &Runtime) -> CoreResult<()
         Err(error) => return Err(error),
     };
     if let Err(error) = candidate.reconcile_sync_roots(&discovered, Utc::now()) {
-        rollback_created_markers(&created);
+        rollback_created_markers(&created, Some(&base));
         return Err(error);
     }
     if let Err(error) = runtime.store.save(&candidate) {
-        rollback_created_markers(&created);
+        rollback_created_markers(&created, Some(&base));
         return Err(error);
     }
     operation.finish_state(candidate);
@@ -245,19 +254,19 @@ pub(crate) async fn select_pair_impl(
     runtime
         .ensure_disconnect_cleanup_complete()
         .map_err(macos_error)?;
+    let mut stopped = stop_sync(runtime).await.map_err(macos_error)?;
     let _publication = runtime.auth_publication.lock().await;
-    let mut operation = runtime
-        .coordinator
-        .begin_lifecycle_operation()
-        .map_err(macos_error)?;
+    let mut operation = begin_stopped(&mut stopped).map_err(macos_error)?;
     let mut candidate = runtime.coordinator.snapshot();
     let selected = candidate
         .pairs()
         .find(|pair| sync_pair_id(pair) == pair_id.trim())
         .cloned()
-        .ok_or_else(|| "That Drive location is no longer configured.".to_string())?;
+        .ok_or_else(|| {
+            "This location is not in the app any more. Open Servers and try again.".to_string()
+        })?;
     let expected = selected.local_root_identity.as_ref().ok_or_else(|| {
-        "This Drive location has no macOS root identity. Pair the location again.".to_string()
+        "A much older version of ShellX Drive connected this folder. Remove this server and add it again. Your files stay in their folders.".to_string()
     })?;
     crate::platform::unix::filesystem::UnixRootGuard::acquire(&selected.local_root, Some(expected))
         .map_err(macos_error)?
@@ -304,7 +313,7 @@ fn materialize_roots_with_guard(
     let locations = if roots.len() == 1 {
         vec![plan_selected_root_location(state, &roots[0], base)?]
     } else {
-        plan_local_root_locations(&roots)?
+        plan_local_root_locations(state, &roots, base)?
     };
     for location in locations {
         let root = roots
@@ -317,16 +326,17 @@ fn materialize_roots_with_guard(
             continue;
         }
         let local_root = base.join(&location.relative_path);
+        let take_back = |error| {
+            remove_empty_folders(&local_root, base);
+            rollback_created_markers(&created, Some(base));
+            Err(error)
+        };
         let root_guard = match base_guard.ensure_child_root(&location.relative_path) {
             Ok(guard) => guard,
-            Err(error) => {
-                rollback_created_markers(&created);
-                return Err(error);
-            }
+            Err(error) => return take_back(error),
         };
         if let Err(error) = root_guard.ensure_empty_root() {
-            rollback_created_markers(&created);
-            return Err(error);
+            return take_back(error);
         }
         let pair = SyncPair {
             server_url: server_url.to_string(),
@@ -344,10 +354,7 @@ fn materialize_roots_with_guard(
             &PairMarker::from(&pair),
         ) {
             Ok(disposition) => disposition,
-            Err(error) => {
-                rollback_created_markers(&created);
-                return Err(error);
-            }
+            Err(error) => return take_back(error),
         };
         if let Err(error) = state
             .configure_pair(pair.clone())
@@ -356,8 +363,7 @@ fn materialize_roots_with_guard(
             if disposition == PairMarkerDisposition::Created {
                 let _ = root_guard.remove_exact_pair_marker(&PairMarker::from(&pair));
             }
-            rollback_created_markers(&created);
-            return Err(error);
+            return take_back(error);
         }
         if disposition == PairMarkerDisposition::Created {
             created.push(pair);
@@ -366,13 +372,18 @@ fn materialize_roots_with_guard(
     Ok(created)
 }
 
-fn rollback_created_markers(created: &[SyncPair]) {
+/// These locations could not be saved, so everything that was made for them goes again.
+/// Otherwise the folder that the person chose would not be empty at the next try.
+fn rollback_created_markers(created: &[SyncPair], base: Option<&std::path::Path>) {
     for pair in created.iter().rev() {
         if let Ok(guard) = crate::platform::unix::filesystem::UnixRootGuard::acquire(
             &pair.local_root,
             pair.local_root_identity.as_ref(),
         ) {
             let _ = guard.remove_exact_pair_marker(&PairMarker::from(pair));
+        }
+        if let Some(base) = base {
+            remove_empty_folders(&pair.local_root, base);
         }
     }
 }

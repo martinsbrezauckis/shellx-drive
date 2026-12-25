@@ -152,13 +152,11 @@ fn an_owner_file_that_0_1_15_synced_leaves_the_plan_without_a_deletion_on_either
 
 #[cfg(unix)]
 #[test]
-fn a_link_inside_a_hidden_folder_is_still_reported() {
+fn nobody_is_asked_about_what_is_in_a_hidden_folder() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir(root.path().join(".venv")).unwrap();
     std::os::unix::fs::symlink("/usr/bin/env", root.path().join(".venv/python")).unwrap();
     fs::write(root.path().join(".venv/one"), b"x").unwrap();
     fs::hard_link(root.path().join(".venv/one"), root.path().join(".venv/two")).unwrap();
-    // Every later safety check of the whole folder refuses links, so the person
-    // has to see which ones they are.
-    assert_eq!(scan(root.path()).issues.len(), 3);
+    assert_eq!(scan(root.path()), LocalTreeInspection::default());
 }

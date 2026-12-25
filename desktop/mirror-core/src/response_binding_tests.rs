@@ -49,26 +49,28 @@ fn move_response_requires_exact_identity_revision_and_destination() {
 }
 
 #[test]
-fn created_response_rejects_a_cross_workspace_or_stale_envelope() {
+fn created_response_rejects_another_workspace_another_name_and_an_old_item() {
     let mut created = file();
     created.revision = 1;
-    assert!(created_remote_response_matches(
-        &created,
-        "workspace-1",
-        Some("folder-9"),
-        "renamed.pdf",
-        RemoteFileKind::File,
-        Some("same-body")
-    ));
+    let matches = |file: &RemoteFile, name: &str| {
+        let kind = RemoteFileKind::File;
+        let parent = Some("folder-9");
+        created_remote_response_matches(file, "workspace-1", parent, name, kind, Some("same-body"))
+    };
+    assert!(matches(&created, "renamed.pdf"));
+    // It can be another folder, which other people see.
+    assert!(!matches(&created, "Renamed.pdf"));
+    assert!(!matches(&created, "private.pdf"));
+    created.name = "ģ".to_string();
+    assert!(matches(&created, "g\u{327}"));
+    assert!(!matches(&created, "g"));
+    let old = RemoteFile {
+        revision: 2,
+        ..created.clone()
+    };
+    assert!(!matches(&old, "ģ"));
     created.workspace_id = "other".to_string();
-    assert!(!created_remote_response_matches(
-        &created,
-        "workspace-1",
-        Some("folder-9"),
-        "renamed.pdf",
-        RemoteFileKind::File,
-        Some("same-body")
-    ));
+    assert!(!matches(&created, "ģ"));
 }
 
 #[test]

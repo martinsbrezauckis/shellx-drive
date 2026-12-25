@@ -10,7 +10,7 @@ use std::{
     io::{Seek, SeekFrom},
 };
 
-use shellx_drive_desktop_core::{LocalEntry, LocalScanLimits, Result as CoreResult};
+use shellx_drive_desktop_core::{KnownFiles, LocalEntry, LocalScanLimits, Result as CoreResult};
 
 use super::descriptor::file_identity;
 
@@ -23,17 +23,22 @@ mod renames;
 #[cfg(target_os = "linux")]
 pub(super) use linux::prepare_staged_file_replacement;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::LinuxPreparedReplacement;
+pub(crate) use linux::LinuxPreparedReplacement as PreparedReplacement;
 #[cfg(target_os = "macos")]
 pub(super) use macos::prepare_staged_file_replacement;
 #[cfg(target_os = "macos")]
-pub(crate) use macos::MacOsPreparedReplacement;
+pub(crate) use macos::MacOsPreparedReplacement as PreparedReplacement;
 pub(super) use renames::{
     move_complete_root_to_recovery, move_entry_noreplace, move_entry_to_recovery,
     publish_staged_entry_noreplace,
 };
 
-fn file_matches_local_entry(file: &fs::File, expected: &LocalEntry) -> CoreResult<bool> {
+/// The file is read. `known` is for one in the location; a private copy has no memory.
+fn file_matches_local_entry(
+    file: &fs::File,
+    expected: &LocalEntry,
+    known: &KnownFiles,
+) -> CoreResult<bool> {
     if expected.is_directory {
         return Ok(false);
     }
@@ -44,10 +49,7 @@ fn file_matches_local_entry(file: &fs::File, expected: &LocalEntry) -> CoreResul
     }
     let mut reader = file.try_clone()?;
     reader.seek(SeekFrom::Start(0))?;
-    let (hash, bytes) = shellx_drive_desktop_core::hash_reader_bounded(
-        &mut reader,
-        LocalScanLimits::default().max_file_bytes,
-    )?;
+    let (hash, bytes) = known.read(&mut reader, LocalScanLimits::default().max_file_bytes)?;
     Ok(bytes == expected.size_bytes
         && expected.content_hash.as_deref() == Some(hash.as_str())
         && file_identity(file)? == before)

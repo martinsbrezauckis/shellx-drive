@@ -15,12 +15,12 @@ pub(super) async fn add_root(
 ) -> Result<DesktopView, String> {
     let runtime = manager
         .resolve(connection_id.as_deref())
-        .map_err(|error| error.to_string())?;
+        .map_err(crate::application::commands::present_error)?;
     let base = runtime
         .coordinator
         .snapshot()
         .sync_root_base
-        .ok_or_else(|| "Connect a first Drive root before adding another.".to_string())?;
+        .ok_or_else(|| "Finish adding this server first. Then add more locations.".to_string())?;
     super::roots::start_pair_impl(
         &app,
         &runtime,

@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 /// Existing sync roots retain their native recorded identity and marker.
 /// A disconnected disk belonging to another connection need not stop their
-/// checks. New admission uses the stricter helper below.
+/// checks, nor a folder that this account may not open. New admission uses the
+/// stricter helper below.
 pub(crate) fn ensure_existing_folder_separate(
     candidate: &Path,
     reservations: &[(String, PathBuf)],
@@ -20,7 +21,7 @@ pub(crate) fn ensure_existing_folder_separate(
     }
     let available = reservations
         .iter()
-        .filter(|(_, path)| path.exists())
+        .filter(|(_, path)| path.canonicalize().is_ok())
         .cloned()
         .collect::<Vec<_>>();
     ensure_separate_folder(candidate, &available)
@@ -46,7 +47,7 @@ pub(crate) fn ensure_separate_folder(
         // disk must never be interpreted as an unconfigured connection.
         let reserved_canonical = reserved.canonicalize().map_err(|_| {
             DesktopError::InvalidState(format!(
-                "Drive cannot verify the folder owned by {owner}. Reconnect its disk before choosing another local folder."
+                "Drive cannot verify the folder owned by \u{201c}{owner}\u{201d}. Reconnect its disk before choosing another local folder."
             ))
         })?;
         if lexical_overlap(&candidate_canonical, &reserved_canonical) {
@@ -68,20 +69,15 @@ pub(crate) fn ensure_separate_folder(
 
 fn folder_conflict(owner: &str) -> DesktopError {
     DesktopError::InvalidState(format!(
-        "Choose a separate folder. This location belongs to {owner}."
+        "Choose a separate folder. This location belongs to \u{201c}{owner}\u{201d}."
     ))
 }
 
 fn lexical_overlap(left: &Path, right: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
-        let normalize = |path: &Path| {
-            path.components()
-                .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
-                .collect::<Vec<_>>()
-        };
-        let left = normalize(left);
-        let right = normalize(right);
+        use shellx_drive_desktop_core::place_key;
+        let (left, right) = (place_key(left), place_key(right));
         left.starts_with(&right) || right.starts_with(&left)
     }
     #[cfg(not(target_os = "windows"))]
@@ -133,7 +129,7 @@ mod tests {
             assert!(ensure_separate_folder(candidate, &owned)
                 .unwrap_err()
                 .to_string()
-                .contains("belongs to Work"));
+                .contains("belongs to \u{201c}Work\u{201d}"));
         }
         ensure_separate_folder(&personal, &owned).unwrap();
     }

@@ -10,14 +10,15 @@ use std::{
 
 use shellx_drive_desktop_core::{
     copy_and_hash_reader_bounded, ensure_single_linked_regular_file, validate_private_staging_file,
-    DesktopError, LocalEntry, LocalScanLimits, Result as CoreResult,
+    DesktopError, KnownFiles, LocalEntry, LocalScanLimits, Result as CoreResult,
 };
 
 use super::{
     super::{
         descriptor::{
-            destination_parent, device_number, entry_at_matches, file_identity,
-            open_absolute_parent, open_regular_file_at, rename_exchange_at, FileIdentity,
+            destination_parent, device_number, ensure_same_parent, entry_at_matches, file_identity,
+            not_there, open_absolute_parent, open_regular_file_at, rename_exchange_at,
+            FileIdentity,
         },
         ReplacingPublication, UnixRootGuard,
     },
@@ -60,10 +61,11 @@ pub(crate) fn prepare_staged_file_replacement(
         ));
     }
 
-    let existing = open_regular_file_at(&destination_parent, &destination_leaf)?;
+    let existing =
+        open_regular_file_at(&destination_parent, &destination_leaf).map_err(not_there)?;
     ensure_single_linked_regular_file(&existing, relative_destination)?;
     let existing_identity = file_identity(&existing)?;
-    if !file_matches_local_entry(&existing, expected_local)? {
+    if !file_matches_local_entry(&existing, expected_local, &guard.known_files)? {
         return Ok(None);
     }
     let staged_identity = file_identity(&staged_file)?;
@@ -103,10 +105,10 @@ impl MacOsPreparedReplacement {
     pub(crate) fn publish<F>(
         self,
         guard: &UnixRootGuard,
-        mut revalidate_local: F,
+        revalidate_local: F,
     ) -> CoreResult<ReplacingPublication>
     where
-        F: FnMut() -> CoreResult<()>,
+        F: FnOnce() -> CoreResult<()>,
     {
         let mut exchange_completed = false;
         let result: CoreResult<ReplacingPublication> = (|| {
@@ -144,6 +146,7 @@ impl MacOsPreparedReplacement {
                     recovery_leaf: None,
                 });
             }
+            ensure_same_parent(guard, &self.relative_destination, &self.destination_parent)?;
             rename_exchange_at(
                 &self.staging_parent,
                 &self.staging_leaf,
@@ -162,6 +165,7 @@ impl MacOsPreparedReplacement {
             )? || !file_matches_local_entry(
                 &open_regular_file_at(&self.staging_parent, &self.staging_leaf)?,
                 &self.expected_local,
+                &KnownFiles::default(),
             )? || !private_recovery_matches(&self.private_recovery, &self.expected_local)?
             {
                 return Ok(ReplacingPublication::NeedsReview {
@@ -173,8 +177,10 @@ impl MacOsPreparedReplacement {
 
         match result {
             Ok(outcome) => Ok(outcome),
+            // Nothing was exchanged, so the error says what is wrong with this item.
+            Err(error) if !exchange_completed => Err(error),
             Err(_) => Ok(ReplacingPublication::NeedsReview {
-                recovery_leaf: exchange_completed.then(|| "local-recovery".to_string()),
+                recovery_leaf: Some("local-recovery".to_string()),
             }),
         }
     }
@@ -194,7 +200,7 @@ fn current_destination_matches(
         return Ok(false);
     }
     ensure_single_linked_regular_file(existing, relative_destination)?;
-    file_matches_local_entry(existing, expected_local)
+    file_matches_local_entry(existing, expected_local, &guard.known_files)
 }
 
 fn recovery_staging_path(staged: &Path) -> CoreResult<PathBuf> {
@@ -209,7 +215,7 @@ fn private_recovery_matches(path: &Path, expected: &LocalEntry) -> CoreResult<bo
     let recovery = open_regular_file_at(&parent, &leaf)?;
     validate_private_staging_file(&recovery)?;
     ensure_single_linked_regular_file(&recovery, path)?;
-    file_matches_local_entry(&recovery, expected)
+    file_matches_local_entry(&recovery, expected, &KnownFiles::default())
 }
 
 fn copy_open_file_to_private_staging(

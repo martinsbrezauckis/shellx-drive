@@ -45,7 +45,7 @@ pub(crate) fn run_from_args() -> i32 {
 pub(crate) use shell::update_tray;
 
 fn macos_error(error: DesktopError) -> String {
-    error.to_string()
+    super::commands::present_error(error)
 }
 
 #[cfg(test)]

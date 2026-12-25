@@ -100,6 +100,9 @@ fn a_removal_stuck_since_0_1_15_finishes_once_the_person_leaves_the_session() {
     let mut state = store.load().unwrap();
     let error = sign_out_without_a_bearer(&store, &mut state).unwrap_err();
     assert!(error.to_string().contains("saved sign-in is missing"));
+    assert!(error
+        .for_person()
+        .ends_with("Choose \u{201c}Remove without signing out\u{201d}."));
     assert!(
         state.active_remote_session.is_some(),
         "a retry may still work"

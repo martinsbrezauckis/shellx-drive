@@ -10,7 +10,9 @@ use shellx_drive_desktop_core::{
 };
 use tauri::{AppHandle, State};
 
-use super::{ConnectionManager, DesktopView, Runtime};
+use super::{
+    begin_stopped, commands::present_error, stop_sync, ConnectionManager, DesktopView, Runtime,
+};
 
 mod actions;
 mod credentials;
@@ -88,19 +90,17 @@ pub(crate) async fn set_desktop_agent_control(
 ) -> Result<DesktopView, String> {
     let runtime = manager
         .resolve(connection_id.as_deref())
-        .map_err(|error| error.to_string())?;
-    manager
-        .ensure_mutation_allowed()
-        .map_err(|error| error.to_string())?;
+        .map_err(present_error)?;
+    manager.ensure_mutation_allowed().map_err(present_error)?;
     if enabled {
         enable_after_local_confirmation(&runtime)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(present_error)?;
         start_polling(&app, &runtime);
     } else {
         disable_after_local_confirmation(&runtime)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(present_error)?;
         stop_polling(&runtime);
     }
     Ok(runtime.view())
@@ -112,11 +112,12 @@ pub(crate) async fn set_desktop_agent_control(
 pub(crate) async fn enable_after_local_confirmation(runtime: &Runtime) -> CoreResult<()> {
     runtime.ensure_disconnect_cleanup_complete()?;
     runtime.require_candidate_recovery_complete()?;
+    let mut stopped = stop_sync(runtime).await?;
     let _publication = runtime.auth_publication.lock().await;
     // Admit the complete enrollment before issuing a new remote device or
     // writing its credential. Sync, removal and updater restart reservation
     // must not reject publication after the side effects have already happened.
-    let mut operation = runtime.coordinator.begin_lifecycle_operation()?;
+    let mut operation = begin_stopped(&mut stopped)?;
     let state = runtime.coordinator.snapshot();
     let pair = state.pair.as_ref().ok_or(DesktopError::NeedsSetup)?;
     let enrollment_fingerprint =
@@ -164,8 +165,9 @@ pub(crate) async fn enable_after_local_confirmation(runtime: &Runtime) -> CoreRe
 /// deletion and state removal happen.
 pub(crate) async fn disable_after_local_confirmation(runtime: &Runtime) -> CoreResult<()> {
     runtime.ensure_disconnect_cleanup_complete()?;
+    let mut stopped = stop_sync(runtime).await?;
     let _publication = runtime.auth_publication.lock().await;
-    let mut operation = runtime.coordinator.begin_lifecycle_operation()?;
+    let mut operation = begin_stopped(&mut stopped)?;
     let state = runtime.coordinator.snapshot();
     if !state.desktop_agent_control.enabled {
         return Ok(());

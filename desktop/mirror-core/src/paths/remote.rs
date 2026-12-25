@@ -1,22 +1,21 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    is_supported_windows_name_character, windows_paths_compare_ignore_case, MAX_PATH_DEPTH,
-    MAX_WINDOWS_COMPONENT_CHARS, MAX_WINDOWS_PATH_CHARS,
+    composed, place_key, why_not, MAX_PATH_DEPTH, MAX_WINDOWS_PATH_CHARS, TOO_LONG_TOGETHER,
 };
 use crate::{error::Result, mirror::RemoteEntry, DesktopError};
 
 const MAX_REMOTE_PARENT_WALK: usize = 256;
 const MAX_REMOTE_PATH_OUTPUT_BYTES: usize = 12 * 1024 * 1024;
 
-/// A remote-relative path Drive cannot safely represent in the selected
-/// Windows mirror. Unlike a local filesystem error, this is manifest data:
-/// callers retain it as a durable review and do not publish around it.
+/// A Drive item that cannot be on this computer under its name. Unlike a local
+/// filesystem error, this is manifest data: the person is asked about it, and
+/// only this item and what is in it wait.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RemotePathIssue {
     pub remote_id: String,
@@ -29,7 +28,23 @@ pub struct RemotePathIssue {
 #[derive(Clone, Debug, Eq, PartialEq, Default)]
 pub struct RemotePathMapping {
     pub paths: BTreeMap<String, PathBuf>,
+    /// One for each item that has no usable name, and none for what is in it.
     pub issues: Vec<RemotePathIssue>,
+    /// Those items and everything in them. They are in Drive, although they have
+    /// no path here, so nobody may take them for deleted.
+    pub left_out: BTreeSet<String>,
+}
+
+impl RemotePathMapping {
+    /// Whether another item than `own` has this name in Drive, also in another
+    /// case.
+    pub fn is_taken(&self, path: &Path, own: Option<&str>) -> bool {
+        let issues = self.issues.iter();
+        self.paths
+            .iter()
+            .chain(issues.map(|issue| (&issue.remote_id, &issue.path)))
+            .any(|(id, other)| Some(id.as_str()) != own && super::is_same_place(other, path))
+    }
 }
 
 #[derive(Clone)]
@@ -43,6 +58,8 @@ enum RemoteProjection {
     Incompatible {
         path: PathBuf,
         reason: String,
+        /// This item is in one that has no usable name itself.
+        inside: bool,
     },
 }
 
@@ -89,8 +106,16 @@ pub fn inspect_remote_paths(
                 reserve_remote_output(&mut output_bytes, &entry.id, &path, "")?;
                 candidates.push((entry.id.clone(), path));
             }
-            RemoteProjection::Incompatible { path, reason } => {
+            RemoteProjection::Incompatible {
+                path,
+                reason,
+                inside,
+            } => {
                 reserve_remote_output(&mut output_bytes, &entry.id, &path, &reason)?;
+                mapping.left_out.insert(entry.id.clone());
+                if inside {
+                    continue;
+                }
                 mapping.issues.push(RemotePathIssue {
                     remote_id: entry.id.clone(),
                     path,
@@ -105,39 +130,29 @@ pub fn inspect_remote_paths(
     for (_, path) in &candidates {
         *exact_counts.entry(path.clone()).or_default() += 1;
     }
-    let mut ordered = (0..candidates.len()).collect::<Vec<_>>();
-    ordered.sort_by(|left, right| {
-        windows_paths_compare_ignore_case(&candidates[*left].1, &candidates[*right].1)
-            .then(left.cmp(right))
-    });
-    let mut colliding = HashSet::new();
-    let mut group_start = 0;
-    while group_start < ordered.len() {
-        let mut group_end = group_start + 1;
-        while group_end < ordered.len()
-            && windows_paths_compare_ignore_case(
-                &candidates[ordered[group_start]].1,
-                &candidates[ordered[group_end]].1,
-            )
-            .is_eq()
-        {
-            group_end += 1;
-        }
-        if group_end - group_start > 1 {
-            colliding.extend(ordered[group_start..group_end].iter().copied());
-        }
-        group_start = group_end;
+    let mut places = HashMap::<_, Vec<_>>::new();
+    for (at, (_, path)) in candidates.iter().enumerate() {
+        places.entry(place_key(path)).or_default().push(at);
     }
-    for (index, (remote_id, path)) in candidates.into_iter().enumerate() {
-        if colliding.contains(&index) {
+    let shared = places.into_values().filter(|items| items.len() > 1);
+    let colliding = shared.flatten().collect::<HashSet<_>>();
+    // Each folder comes before what is in it.
+    let mut candidates = candidates.into_iter().enumerate().collect::<Vec<_>>();
+    candidates.sort_by_key(|(_, (_, path))| path.components().count());
+    for (at, (remote_id, path)) in candidates {
+        let parent = index[remote_id.as_str()].parent_id.as_ref();
+        if parent.is_some_and(|parent| mapping.left_out.contains(parent)) {
+            mapping.left_out.insert(remote_id);
+        } else if colliding.contains(&at) {
             let exact_collision = exact_counts.get(&path).copied().unwrap_or(0) > 1;
             let reason = if exact_collision {
-                "two Drive items map to this exact Windows path".to_string()
+                "two items in Drive have this name".to_string()
             } else {
-                "Windows treats this Drive path as the same path when matching case-insensitively"
+                "another item in Drive has nearly the same name, and Windows or macOS takes both for one"
                     .to_string()
             };
             reserve_remote_output(&mut output_bytes, &remote_id, &path, &reason)?;
+            mapping.left_out.insert(remote_id.clone());
             mapping.issues.push(RemotePathIssue {
                 remote_id,
                 path,
@@ -170,7 +185,11 @@ pub fn map_remote_paths(
     Err(if issue.collision {
         DesktopError::CaseCollision(issue.path.display().to_string())
     } else {
-        DesktopError::UnsafePath(format!("{}: {}", issue.path.display(), issue.reason))
+        DesktopError::UnsafePath(format!(
+            "\u{201c}{}\u{201d}: {}",
+            issue.path.display(),
+            issue.reason
+        ))
     })
 }
 
@@ -206,10 +225,9 @@ fn project_remote_entry<'a>(
         }
         if chain.len() >= MAX_REMOTE_PARENT_WALK {
             break RemoteProjection::Incompatible {
-                path: PathBuf::new(),
-                reason: format!(
-                    "remote ancestry exceeds the {MAX_REMOTE_PARENT_WALK}-component inspection limit"
-                ),
+                path: PathBuf::from(short_name(&node.name)),
+                reason: format!("it is more than {MAX_REMOTE_PARENT_WALK} folders deep"),
+                inside: false,
             };
         }
         chain.push(node);
@@ -236,116 +254,73 @@ fn empty_remote_projection() -> RemoteProjection {
 }
 
 fn extend_remote_projection(parent: RemoteProjection, name: &str) -> RemoteProjection {
-    let RemoteProjection::Compatible {
-        mut path,
-        depth,
-        utf16_len,
-    } = parent
-    else {
-        return parent;
+    let (mut path, depth, utf16_len) = match parent {
+        RemoteProjection::Compatible {
+            path,
+            depth,
+            utf16_len,
+        } => (path, depth, utf16_len),
+        RemoteProjection::Incompatible { path, reason, .. } => {
+            return RemoteProjection::Incompatible {
+                path,
+                reason,
+                inside: true,
+            }
+        }
+        outside => return outside,
     };
+    // Only this item waits, so its place is never the folder that it is in.
     if depth >= MAX_PATH_DEPTH {
         return RemoteProjection::Incompatible {
-            path,
-            reason: format!("path depth exceeds the {MAX_PATH_DEPTH}-component Windows limit"),
+            path: path.join(short_name(name)),
+            reason: format!("it is more than {MAX_PATH_DEPTH} folders deep"),
+            inside: false,
         };
     }
-    let component_utf16_len = name
-        .encode_utf16()
-        .take(MAX_WINDOWS_COMPONENT_CHARS + 1)
-        .count();
-    if let Some(reason) = remote_component_issue(name, component_utf16_len) {
-        let issue_path = if component_utf16_len <= MAX_WINDOWS_COMPONENT_CHARS
-            && utf16_len
-                .saturating_add(usize::from(depth > 0))
-                .saturating_add(component_utf16_len)
-                <= MAX_WINDOWS_PATH_CHARS
-        {
-            path.join(name)
+    // A file that a Mac sent from its browser can have a name in parts, see `composed`.
+    let name = &*composed(name);
+    let length = name.encode_utf16().count();
+    let length = utf16_len.saturating_add(length + usize::from(depth > 0));
+    let is_too_long = length > MAX_WINDOWS_PATH_CHARS;
+    let reason = why_not(name).or_else(|| is_too_long.then(|| TOO_LONG_TOGETHER.to_string()));
+    if let Some(reason) = reason {
+        let shown = if is_too_long {
+            short_name(name)
         } else {
-            path
+            one_name(name)
         };
         return RemoteProjection::Incompatible {
-            path: issue_path,
+            path: path.join(shown),
             reason,
-        };
-    }
-    let projected_utf16_len = utf16_len
-        .saturating_add(usize::from(depth > 0))
-        .saturating_add(component_utf16_len);
-    if projected_utf16_len > MAX_WINDOWS_PATH_CHARS {
-        return RemoteProjection::Incompatible {
-            path,
-            reason: format!(
-                "path is longer than {MAX_WINDOWS_PATH_CHARS} Windows UTF-16 characters"
-            ),
+            inside: false,
         };
     }
     path.push(name);
     RemoteProjection::Compatible {
         path,
         depth: depth + 1,
-        utf16_len: projected_utf16_len,
+        utf16_len: length,
     }
 }
 
-fn remote_component_issue(name: &str, utf16_len: usize) -> Option<String> {
-    if name.is_empty() || name.ends_with([' ', '.']) {
-        return Some("a Windows name may not be empty or end with a space or period".to_string());
+/// A name that cannot be used, as one part of a path: it must not look like
+/// another item, or like the folder that it is in.
+fn one_name(name: &str) -> String {
+    if name.chars().all(|character| character == '.') {
+        return "(no name)".to_string();
     }
-    if utf16_len > MAX_WINDOWS_COMPONENT_CHARS {
-        return Some(format!(
-            "a Windows path component is longer than {MAX_WINDOWS_COMPONENT_CHARS} UTF-16 characters"
-        ));
+    name.replace(['/', '\\'], "\u{2044}")
+}
+
+/// The beginning of a name that is too long to be shown, or that is in too many
+/// folders.
+fn short_name(name: &str) -> String {
+    const SHOWN: usize = 40;
+    let mut short = one_name(&name.chars().take(SHOWN).collect::<String>());
+    if name.chars().nth(SHOWN).is_some() {
+        short.push('\u{2026}');
     }
-    if name.chars().any(|character| {
-        character.is_control()
-            || matches!(
-                character,
-                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
-            )
-    }) {
-        return Some("name contains a character Windows cannot create".to_string());
-    }
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    if matches!(
-        stem.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    ) {
-        return Some("name is reserved by Windows".to_string());
-    }
-    if !name.chars().all(is_supported_windows_name_character) {
-        return Some(
-            "contains Unicode whose Windows normalization or case mapping is not safely supported in v0.1"
-                .to_string(),
-        );
-    }
-    None
+    short
 }
 
 fn reserve_remote_output(
@@ -365,4 +340,222 @@ fn reserve_remote_output(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mirror::{RemoteEntry, RemoteEntryKind};
+    use crate::validate_local_relative;
+
+    fn remote(id: &str, parent_id: Option<&str>, name: &str) -> RemoteEntry {
+        RemoteEntry {
+            id: id.into(),
+            parent_id: parent_id.map(str::to_owned),
+            name: name.into(),
+            kind: RemoteEntryKind::File,
+            revision: 1,
+            content_hash: Some(id.into()),
+            size_bytes: Some(1),
+            trashed: false,
+        }
+    }
+
+    #[test]
+    fn rejects_windows_reserved_names_and_case_collisions() {
+        assert!(validate_local_relative(Path::new("AUX.txt")).is_err());
+        let entries = vec![
+            remote("a", None, "Report.txt"),
+            remote("b", None, "report.txt"),
+        ];
+        assert!(matches!(
+            map_remote_paths(&entries, None),
+            Err(DesktopError::CaseCollision(_))
+        ));
+        let unicode_entries = vec![
+            remote("upper", None, "Ä.txt"),
+            remote("lower", None, "ä.txt"),
+        ];
+        assert!(matches!(
+            map_remote_paths(&unicode_entries, None),
+            Err(DesktopError::CaseCollision(_))
+        ));
+        let exact_duplicate_entries = vec![
+            remote("first", None, "same.txt"),
+            remote("second", None, "same.txt"),
+        ];
+        assert!(matches!(
+            map_remote_paths(&exact_duplicate_entries, None),
+            Err(DesktopError::CaseCollision(_))
+        ));
+    }
+
+    #[test]
+    fn accepts_ordinary_precomposed_latin_and_latvian_names() {
+        let entries = vec![
+            RemoteEntry {
+                id: "folder".into(),
+                parent_id: None,
+                name: "Rīga".into(),
+                kind: RemoteEntryKind::Folder,
+                revision: 1,
+                content_hash: None,
+                size_bytes: None,
+                trashed: false,
+            },
+            remote("file", Some("folder"), "Ābols un Žanis - résumé.txt"),
+        ];
+        let mapping = inspect_remote_paths(&entries, None).unwrap();
+        assert!(mapping.issues.is_empty());
+        assert_eq!(
+            mapping.paths["file"],
+            PathBuf::from("Rīga/Ābols un Žanis - résumé.txt")
+        );
+        assert_eq!(map_remote_paths(&entries, None).unwrap(), mapping.paths);
+    }
+
+    #[test]
+    fn returns_stable_manifest_issues_for_incompatible_windows_paths() {
+        let long_component = "x".repeat(256);
+        let long_prefix = "p".repeat(130);
+        let long_leaf = "q".repeat(110);
+        let entries = vec![
+            remote("reserved", None, "AUX.txt"),
+            remote("trailing", None, "draft. "),
+            remote("component", None, &long_component),
+            RemoteEntry {
+                id: "long-parent".into(),
+                parent_id: None,
+                name: long_prefix,
+                kind: RemoteEntryKind::Folder,
+                revision: 1,
+                content_hash: None,
+                size_bytes: None,
+                trashed: false,
+            },
+            remote("long-path", Some("long-parent"), &long_leaf),
+            remote("exact-a", None, "same.txt"),
+            remote("exact-b", None, "same.txt"),
+            remote("case-a", None, "Report.txt"),
+            remote("case-b", None, "report.txt"),
+        ];
+
+        let first = inspect_remote_paths(&entries, None).unwrap();
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        let second = inspect_remote_paths(&reversed, None).unwrap();
+        assert_eq!(first.issues, second.issues);
+        assert_eq!(first.paths.len(), 1);
+        assert_eq!(first.paths["long-parent"], PathBuf::from("p".repeat(130)));
+        assert_eq!(first.issues.len(), 8);
+        assert!(first.issues.iter().any(|issue| {
+            issue.path == Path::new("AUX.txt") && issue.reason.starts_with("AUX is a name")
+        }));
+        assert!(first.issues.iter().any(|issue| {
+            issue.path == Path::new("draft. ") && issue.reason.contains("ends with a space")
+        }));
+        assert!(first
+            .issues
+            .iter()
+            .any(|issue| issue.remote_id == "component"
+                && issue.path == Path::new(&format!("{}\u{2026}", "x".repeat(40)))
+                && issue.reason == "its name is too long"));
+        assert!(first
+            .issues
+            .iter()
+            .any(|issue| issue.remote_id == "long-path"
+                && issue.path.starts_with("p".repeat(130))
+                && issue.reason == TOO_LONG_TOGETHER));
+        assert_eq!(
+            first
+                .issues
+                .iter()
+                .filter(|issue| issue.reason == "two items in Drive have this name")
+                .count(),
+            2
+        );
+        assert_eq!(
+            first
+                .issues
+                .iter()
+                .filter(|issue| issue.reason.contains("nearly the same name"))
+                .count(),
+            2
+        );
+        assert!(matches!(
+            map_remote_paths(&entries, None),
+            Err(DesktopError::UnsafePath(_)) | Err(DesktopError::CaseCollision(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_remote_ids_without_silently_rebinding_a_path() {
+        let entries = vec![
+            remote("same-id", None, "first.txt"),
+            remote("same-id", None, "second.txt"),
+        ];
+        assert!(matches!(
+            inspect_remote_paths(&entries, None),
+            Err(DesktopError::InvalidState(message)) if message.contains("duplicate item id: same-id")
+        ));
+    }
+
+    #[test]
+    fn selected_folder_is_the_local_root() {
+        let entries = vec![
+            RemoteEntry {
+                id: "folder".into(),
+                parent_id: None,
+                name: "Product".into(),
+                kind: RemoteEntryKind::Folder,
+                revision: 1,
+                content_hash: None,
+                size_bytes: None,
+                trashed: false,
+            },
+            remote("child", Some("folder"), "readme.md"),
+        ];
+        let paths = map_remote_paths(&entries, Some("folder")).unwrap();
+        assert_eq!(paths["child"], PathBuf::from("readme.md"));
+        assert!(!paths.contains_key("folder"));
+    }
+
+    #[test]
+    fn hostile_remote_path_expansion_is_rejected_before_retaining_large_paths() {
+        let oversized_name = "x".repeat(2 * 1024 * 1024);
+        let entries = vec![remote("oversized", None, &oversized_name)];
+        let mapping = inspect_remote_paths(&entries, None).unwrap();
+        assert!(mapping.paths.is_empty());
+        assert_eq!(mapping.issues.len(), 1);
+        assert_eq!(mapping.issues[0].remote_id, "oversized");
+        assert!(mapping.issues[0].path.as_os_str().len() < 60);
+        assert!(mapping.issues[0].reason == "its name is too long");
+
+        let mut deep = Vec::new();
+        let mut parent = None;
+        for index in 0..(MAX_PATH_DEPTH + 4) {
+            let id = format!("deep-{index}");
+            deep.push(RemoteEntry {
+                id: id.clone(),
+                parent_id: parent,
+                name: "n".to_string(),
+                kind: RemoteEntryKind::Folder,
+                revision: 1,
+                content_hash: None,
+                size_bytes: None,
+                trashed: false,
+            });
+            parent = Some(id);
+        }
+        let mapping = inspect_remote_paths(&deep, None).unwrap();
+        // One question, although more items are too deep.
+        let [issue] = mapping.issues.as_slice() else {
+            panic!("{:?}", mapping.issues)
+        };
+        assert!(issue.reason.contains("too long") || issue.reason.contains("folders deep"));
+        assert!(mapping.left_out.len() > 1);
+        assert!(mapping.issues.iter().all(|issue| {
+            issue.path.to_string_lossy().encode_utf16().count() <= MAX_WINDOWS_PATH_CHARS + 50
+        }));
+    }
 }

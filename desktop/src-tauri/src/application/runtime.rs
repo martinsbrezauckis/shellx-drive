@@ -15,7 +15,10 @@ use shellx_drive_desktop_core::{
     RemoteSessionRecord, Result as CoreResult, ReviewAction, StateStore, SyncPair, SyncStatus,
 };
 
-use crate::{application::local_usage::LocalUsageCache, session_identity::SessionIdentity};
+use crate::{
+    application::{local_usage::LocalUsageCache, sign_in_watch::SignIn},
+    session_identity::SessionIdentity,
+};
 
 #[path = "connection_runtime.rs"]
 mod connection_state;
@@ -181,6 +184,27 @@ impl Runtime {
             .is_some()
     }
 
+    /// A password store that is locked or does not answer can open later, so it
+    /// is no reason for a new sign-in.
+    pub(crate) fn sign_in(&self) -> SignIn {
+        let state = self.coordinator.snapshot();
+        let Some(pair) = state.pair.as_ref() else {
+            return SignIn::Fine;
+        };
+        if state.paused
+            || state.has_pending_disconnect_cleanup()
+            || self.candidate_recovery_pending()
+        {
+            return SignIn::Unknown;
+        }
+        let key = Self::credential_key(&pair.server_url, &pair.account_email);
+        match self.platform.credentials().get(&key) {
+            Ok(Some(_)) => SignIn::Fine,
+            Ok(None) => SignIn::Missing,
+            Err(_) => SignIn::Unknown,
+        }
+    }
+
     pub(crate) fn status_for_view_snapshot(
         &self,
         snapshot: &CoordinatorViewSnapshot,
@@ -319,7 +343,7 @@ pub(crate) fn pair_location_label(pair: &SyncPair) -> String {
     pair.remote_root_name
         .as_ref()
         .map(|root_name| format!("{} / {root_name}", pair.workspace_name))
-        .unwrap_or_else(|| format!("{} / Workspace root", pair.workspace_name))
+        .unwrap_or_else(|| pair.workspace_name.clone())
 }
 
 pub(crate) fn status_code(status: SyncStatus) -> &'static str {

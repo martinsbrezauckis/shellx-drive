@@ -11,16 +11,17 @@ mod recovery;
 use chrono::Utc;
 use serde::Serialize;
 use shellx_drive_desktop_core::{
-    classify_exact_credential_removal, classify_exact_credential_write, CredentialStore,
-    DesktopError, DisconnectRequest, DriveHttpClient, ExactCredentialRemoval, ExactCredentialWrite,
-    LinuxCredentialStore, LoginOutcome, PendingLinuxCredentialStore, RemoteSessionRecord,
-    Result as CoreResult,
+    classify_exact_credential_removal, classify_exact_credential_write, ensure_linux_keyring_works,
+    CredentialStore, DesktopError, DisconnectRequest, DriveHttpClient, ExactCredentialRemoval,
+    ExactCredentialWrite, LinuxCredentialStore, LoginOutcome, PendingLinuxCredentialStore,
+    RemoteSessionRecord, Result as CoreResult,
 };
 use tauri::{AppHandle, State};
 
 use crate::{
     application::{
         auth_publication::{canceled_sign_in, publish_second_factor},
+        commands::{present_error, SignInError},
         connections::ConnectionManager,
         PendingLogin, Runtime,
     },
@@ -46,7 +47,7 @@ pub(super) async fn login_password(
     server_url: String,
     email: String,
     password: String,
-) -> Result<LoginReply, String> {
+) -> Result<LoginReply, SignInError> {
     manager.ensure_mutation_allowed().map_err(present_error)?;
     let runtime = manager
         .resolve(connection_id.as_deref())
@@ -54,6 +55,7 @@ pub(super) async fn login_password(
     runtime
         .ensure_disconnect_cleanup_complete()
         .map_err(present_error)?;
+    ensure_linux_keyring_works().map_err(present_error)?;
     let client = DriveHttpClient::new(&server_url).map_err(present_error)?;
     runtime
         .require_linux_candidate_recovery_identity(client.normalized_url(), &email)
@@ -74,7 +76,7 @@ pub(super) async fn login_password(
         .await
         .map_err(present_error)?;
     if !runtime.auth_offboarding.may_publish(generation) {
-        return Err(present_error(canceled_sign_in()));
+        return Err(present_error(canceled_sign_in()).into());
     }
     crate::application::candidate_admission::ensure_candidate_admission(
         &runtime.coordinator.snapshot(),
@@ -103,8 +105,7 @@ pub(super) async fn login_password(
                 expires_at,
                 generation,
             )
-            .await
-            .map_err(present_error)?;
+            .await?;
             update_tray(&app, &runtime);
             Ok(LoginReply {
                 kind: "authenticated",
@@ -145,7 +146,7 @@ pub(super) async fn continue_login(
     password: String,
     totp_code: Option<String>,
     recovery_code: Option<String>,
-) -> Result<LoginReply, String> {
+) -> Result<LoginReply, SignInError> {
     manager.ensure_mutation_allowed().map_err(present_error)?;
     let runtime = manager
         .resolve(connection_id.as_deref())
@@ -153,6 +154,7 @@ pub(super) async fn continue_login(
     runtime
         .ensure_disconnect_cleanup_complete()
         .map_err(present_error)?;
+    ensure_linux_keyring_works().map_err(present_error)?;
     let pending = runtime
         .pending_login
         .lock()
@@ -162,10 +164,14 @@ pub(super) async fn continue_login(
             "Start with password sign-in before entering a second factor.".to_string()
         })?;
     if pending.email != email || pending.password != password {
-        return Err("Password sign-in changed; start sign-in again.".to_string());
+        return Err("Password sign-in changed; start sign-in again."
+            .to_string()
+            .into());
     }
     if !runtime.auth_offboarding.may_publish(pending.generation) {
-        return Err("Sign-in was canceled; start sign-in again.".to_string());
+        return Err("Sign-in was canceled; start sign-in again."
+            .to_string()
+            .into());
     }
     let client = DriveHttpClient::new(&pending.server_url).map_err(present_error)?;
     runtime
@@ -178,7 +184,7 @@ pub(super) async fn continue_login(
         .await
         .map_err(present_error)?;
     if !runtime.auth_offboarding.may_publish(pending.generation) {
-        return Err(present_error(canceled_sign_in()));
+        return Err(present_error(canceled_sign_in()).into());
     }
     crate::application::candidate_admission::ensure_candidate_admission(
         &runtime.coordinator.snapshot(),
@@ -212,8 +218,7 @@ pub(super) async fn continue_login(
                 expires_at,
                 pending.generation,
             )
-            .await
-            .map_err(present_error)?;
+            .await?;
             update_tray(&app, &runtime);
             Ok(LoginReply {
                 kind: "authenticated",
@@ -222,7 +227,8 @@ pub(super) async fn continue_login(
         }
         LoginOutcome::RequiresSecondFactor { account_email } => Err(format!(
             "Drive still requires a second factor for {account_email}. Enter one current code."
-        )),
+        )
+        .into()),
     }
 }
 
@@ -404,8 +410,4 @@ async fn publish_authenticated_session(
     *runtime.session.lock().expect("session lock") = Some(identity);
     runtime.set_candidate_recovery_pending(false);
     Ok(())
-}
-
-fn present_error(error: DesktopError) -> String {
-    error.to_string()
 }

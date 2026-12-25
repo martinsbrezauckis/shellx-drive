@@ -1,7 +1,10 @@
 //! Truthful desktop-view projection across every materialized Drive root.
 
 use chrono::Utc;
-use shellx_drive_desktop_core::{sync_pair_id, CoordinatorViewSnapshot, DisconnectCleanupIntent};
+use shellx_drive_desktop_core::{
+    saved_error_for_person, saved_result_for_person, sync_pair_id, CoordinatorViewSnapshot,
+    DisconnectCleanupIntent,
+};
 
 use crate::application::{
     runtime::{host_label, pair_location_label, status_code, Runtime},
@@ -26,6 +29,13 @@ impl Runtime {
         let status = status_code(self.status_for_view_snapshot(&snapshot));
         let credential_recovery_pending = self.candidate_recovery_pending();
         let state = snapshot.state;
+        let mut open_files = snapshot.open_files;
+        let open_files = state
+            .pairs()
+            .filter_map(|pair| open_files.remove(&sync_pair_id(pair)))
+            .flatten()
+            .map(|path| path.display().to_string())
+            .collect();
         let local_usage = self
             .local_usage_cache
             .measure_all(state.pairs().map(|pair| pair.local_root.as_path()));
@@ -77,7 +87,7 @@ impl Runtime {
                     drive_location: pair_location_label(pair),
                     local_root: pair.local_root.display().to_string(),
                     sync_status,
-                    error,
+                    error: error.as_deref().map(saved_error_for_person),
                 }
             })
             .collect();
@@ -138,9 +148,20 @@ impl Runtime {
                     &state,
                     self.platform.desktop_agent_credentials(),
                 ),
-            error: state.aggregate_error(),
+            error: state
+                .aggregate_error()
+                .as_deref()
+                .map(saved_error_for_person),
             reviews: state.reviews,
-            activity: state.activity,
+            open_files,
+            activity: state
+                .activity
+                .into_iter()
+                .map(|mut entry| {
+                    entry.result = saved_result_for_person(&entry.result);
+                    entry
+                })
+                .collect(),
         }
     }
 }

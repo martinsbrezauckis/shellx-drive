@@ -4,7 +4,7 @@
 
 use chrono::Utc;
 use shellx_drive_desktop_core::{
-    DesktopState, DisconnectCleanupIntent, MacOsCredentialStore, StateStore,
+    forget_open_uploads, DesktopState, DisconnectCleanupIntent, MacOsCredentialStore, StateStore,
 };
 use tauri::State;
 
@@ -103,7 +103,7 @@ pub(crate) async fn disconnect_impl(
         }
         state
             .pending_disconnect_cleanup_mut()
-            .ok_or_else(|| "Disconnect cleanup state was lost before local cleanup.".to_string())?
+            .ok_or_else(|| "The removal could not be finished. Close ShellX Drive, open it again, and choose Remove server.".to_string())?
             .confirm_remote_retirement();
         state = state.into_disconnected(Utc::now());
         runtime.store.save(&state).map_err(macos_error)?;
@@ -145,7 +145,7 @@ pub(crate) fn complete_local_cleanup_with_finalizer(
         .pending_disconnect_cleanup()
         .and_then(|cleanup| cleanup.marker.clone())
     {
-        crate::platform::unix::filesystem::UnixRootGuard::clean_disconnected_folder(&marker)?;
+        crate::platform::unix::filesystem::UnixRootGuard::clean_disconnected_folder(&marker);
         let mut next = state.clone();
         next.pending_disconnect_cleanup_mut()
             .expect("cleanup remains present")
@@ -165,6 +165,7 @@ pub(crate) fn complete_local_cleanup_with_finalizer(
         store.save(&next)?;
         *state = next;
     }
+    forget_open_uploads(store)?;
     let mut next = state.clone();
     finalize(&mut next)?;
     store.save(&next)?;

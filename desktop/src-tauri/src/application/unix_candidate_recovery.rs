@@ -13,6 +13,7 @@ use shellx_drive_desktop_core::{
 use crate::session_identity::{pending_credential_slot, ServiceCredentialKey, SessionIdentity};
 
 mod prior;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use prior::retire_prior_candidate_sessions;
 
 pub(super) struct RecoveryStores<'a> {

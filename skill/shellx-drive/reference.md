@@ -147,32 +147,32 @@ Use the native desktop app to set up and manage local connections. Follow the
 [Linux](../../docs/public/LINUX_DESKTOP.md) guide for package installation and
 platform requirements.
 
-1. On first launch, choose appearance, launch at login, and the default sync
-   check interval in **App preferences**, then **Save and continue**.
-2. Open **Servers → Add server**, enter a friendly name and HTTPS server URL,
-   and choose **Validate server**.
+1. On first launch, choose the appearance, **Launch at login**, and **Check for
+   changes every** in **App settings**, then **Save and continue**.
+2. Open **Servers → Add server**, enter the HTTPS address of the server and a
+   name, and choose **Continue**.
 3. Enter **Account email** and the current **Server password**, including a new
    password after changing or resetting it on the server. Provide TOTP or a
    recovery code only when the account requires it.
-4. Select an accessible Drive root. Use **Browse…** in the native folder picker
-   to choose a dedicated empty ordinary local container separate from other
-   connections and sync tools. Choose an interval or **Use app default**, then
-   **Connect and start syncing**.
+4. Select a location in Drive. Use **Browse…** in the native folder picker to
+   choose a dedicated empty ordinary local folder separate from other servers and
+   sync tools. Choose how often to check for changes, or keep the app setting,
+   then **Connect and start syncing**. **Add location** adds more later.
 
 Multiple servers and distinct accounts on the same server keep independent
-sign-ins, folders, roots, reviews, pause state, and remote-agent enrollments.
-A duplicate verified server/account offers its existing saved connection.
+sign-ins, folders, locations, reviews, pause state, and remote-agent enrollments.
+A server and account that is already there offers **Open that server**.
 Selecting a server changes the displayed details while configured, unpaused
 connections continue syncing. Click its folder path in **Servers** to open the
 local base, including while paused or awaiting sign-in.
 
-**Edit server** changes the selected connection's friendly name and interval.
-**Update sign-in** renews the same account while preserving its folder and sync
+**Edit server** changes the name of the selected server and how often it checks.
+**Sign in again** renews the same account while preserving its folder and sync
 settings. Folder replacement uses **Browse…** to select a new empty separate
 folder and requires confirmation before **Save server**; resolve pending reviews
 first. Drive starts a fresh sync there and keeps the old files in place.
 **Remove server** safely retires only the selected connection and retains its
-local files, other connections, and app preferences.
+local files, the other servers, and the app settings.
 
 **App settings** owns appearance, launch at login, the default interval, and
 desktop updates. The initial interval is 20 seconds; supported choices are

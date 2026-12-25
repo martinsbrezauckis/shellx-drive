@@ -19,6 +19,10 @@ pub struct DesktopUpdateRestartIntent {
     candidate_id: Option<String>,
     #[serde(default)]
     agent_command_id: Option<String>,
+    /// The new version has started once. An intent of an agent stays here until
+    /// the agent has the result, which can be some starts later.
+    #[serde(default)]
+    started: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -28,12 +32,39 @@ pub enum DesktopUpdateRestartReadback {
         version: String,
         candidate_id: Option<String>,
         agent_command_id: Option<String>,
+        first_start: bool,
     },
     Unconfirmed {
         target_version: String,
         candidate_id: Option<String>,
         agent_command_id: Option<String>,
     },
+}
+
+impl DesktopUpdateRestartReadback {
+    /// The update is in, and the person at this computer started it. No later
+    /// start says so again.
+    pub fn is_update_of_person(&self) -> bool {
+        matches!(
+            self,
+            Self::Applied {
+                agent_command_id: None,
+                ..
+            }
+        )
+    }
+
+    /// The update is in, and an agent started it. Again no later start says so.
+    pub fn is_update_of_agent(&self) -> bool {
+        matches!(
+            self,
+            Self::Applied {
+                agent_command_id: Some(_),
+                first_start: true,
+                ..
+            }
+        )
+    }
 }
 
 impl DesktopUpdateRestartIntent {
@@ -44,6 +75,7 @@ impl DesktopUpdateRestartIntent {
             target_version,
             candidate_id: Some(candidate_id),
             agent_command_id: None,
+            started: false,
         })
     }
 

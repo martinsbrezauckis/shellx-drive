@@ -2,10 +2,23 @@ use std::{fs, path::PathBuf, process::Command};
 
 use shellx_drive_desktop_core::{DesktopState, SyncPair};
 
-use super::super::root_materialization::ensure_local_directory_pinned;
+use super::super::{local_side::tests::hold, root_materialization::ensure_local_directory_pinned};
 use super::*;
 
 struct SubstDrive(String);
+
+impl SubstDrive {
+    fn to(folder: &Path) -> Option<Self> {
+        let letters = (b'D'..=b'Z').rev().map(|it| format!("{}:", char::from(it)));
+        let mut free = letters.filter(|drive| !Path::new(&format!("{drive}\\")).exists());
+        // Another test may take the same letter at the same time.
+        free.find(|drive| {
+            let mut subst = Command::new("subst.exe");
+            subst.arg(drive).arg(folder).status().unwrap().success()
+        })
+        .map(Self)
+    }
+}
 
 impl Drop for SubstDrive {
     fn drop(&mut self) {
@@ -174,46 +187,73 @@ fn a_missing_or_replaced_disconnected_root_has_nothing_to_clean() {
     assert!(nothing_to_clean());
 }
 
-#[tokio::test]
-async fn pinned_root_blocks_remote_mutation_callback_after_marker_removal() {
+/// Another program has the folder open and shares it with nobody, or this account may
+/// not open it.
+#[test]
+fn a_location_that_cannot_be_opened_stops_only_itself() {
     let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path().join("Drive");
-    fs::create_dir(&root).unwrap();
-    let pair = physically_bound_pair("workspace", root.clone());
-    pair_marker::write_or_recognize(&root, &PairMarker::from(&pair)).unwrap();
+    let [open, closed] = ["open", "closed"].map(|name| fixture.path().join(name));
     let mut state = DesktopState::default();
-    state.configure_pair(pair.clone()).unwrap();
-
-    let _initial_guard = guard_configured_pair_roots(&state, &root).unwrap();
-    fs::remove_file(root.join(pair_marker::MARKER_FILE)).unwrap();
-    let mut called = false;
-    let result = super::super::with_current_pair_remote_mutation(&state, &pair, || {
-        called = true;
-        async { Ok(()) }
-    })
-    .await;
-    assert!(result.is_err());
-    assert!(!called);
+    for root in [&open, &closed] {
+        fs::create_dir(root).unwrap();
+        let mut pair = physically_bound_pair("workspace", root.clone());
+        pair.workspace_id = root.display().to_string();
+        pair_marker::write_or_recognize(root, &PairMarker::from(&pair)).unwrap();
+        state.configure_pair(pair).unwrap();
+    }
+    let only_itself = |what: &str| {
+        if let Err(error) = guard_configured_pair_roots(&state, &open) {
+            panic!("{what}: {error}");
+        }
+        let error = guard_configured_pair_roots(&state, &closed).err();
+        let told = error.expect(what).for_person();
+        assert!(told.contains(&*closed.to_string_lossy()), "{what}: {told}");
+    };
+    let of_another_server = || validate_connection_folder_identity(&open, &closed);
+    let held = hold(&closed, 0);
+    only_itself("held");
+    of_another_server().expect("held");
+    drop(held);
+    let rights = |change: [&str; 2]| {
+        let mut command = Command::new("icacls.exe");
+        assert!(command
+            .arg(&closed)
+            .args(change)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    };
+    rights(["/deny", "*S-1-1-0:(RD)"]);
+    only_itself("not to be listed");
+    of_another_server().expect("not to be listed");
+    rights(["/deny", "*S-1-1-0:(F)"]);
+    only_itself("no access");
+    rights(["/remove:d", "*S-1-1-0"]);
+    guard_configured_pair_roots(&state, &closed).unwrap();
 }
 
-#[tokio::test]
-async fn current_pair_runs_remote_mutation_callback_with_root_pinned() {
+/// What cannot be read may still be the folder of another location.
+#[test]
+fn a_held_location_below_another_one_is_still_found() {
     let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path().join("Drive");
-    fs::create_dir(&root).unwrap();
-    let pair = physically_bound_pair("workspace", root.clone());
-    pair_marker::write_or_recognize(&root, &PairMarker::from(&pair)).unwrap();
+    let outer = fixture.path().join("outer");
+    fs::create_dir_all(outer.join("child")).unwrap();
+    let Some(drive) = SubstDrive::to(&outer) else {
+        return;
+    };
+    let child = PathBuf::from(format!("{}\\child", drive.0));
     let mut state = DesktopState::default();
-    state.configure_pair(pair.clone()).unwrap();
-
-    let mut called = false;
-    super::super::with_current_pair_remote_mutation(&state, &pair, || {
-        called = true;
-        async { Ok(()) }
-    })
-    .await
-    .unwrap();
-    assert!(called);
+    state.configure_pair(pair("child", child.clone())).unwrap();
+    let _held = hold(&child, 0);
+    assert!(
+        guard_configured_pair_roots(&state, &outer).is_err_and(|error| {
+            error
+                .to_string()
+                .contains("same or nested Windows directory")
+        })
+    );
+    assert!(validate_connection_folder_identity(&outer, &child).is_err());
 }
 
 #[test]
@@ -222,20 +262,10 @@ fn subst_alias_nested_root_is_rejected() {
     let outer = fixture.path().join("outer");
     let child = outer.join("child");
     fs::create_dir_all(&child).unwrap();
-    let drive = (b'D'..=b'Z')
-        .rev()
-        .map(|letter| format!("{}:", char::from(letter)))
-        .find(|drive| !Path::new(&format!("{drive}\\")).exists())
-        .expect("a temporary SUBST drive letter is required");
-    let status = Command::new("subst.exe")
-        .args([&drive, outer.to_str().unwrap()])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let _mapping = SubstDrive(drive.clone());
+    let drive = SubstDrive::to(&outer).expect("a temporary SUBST drive letter is required");
 
     let mut state = DesktopState::default();
     state.configure_pair(pair("outer", outer.clone())).unwrap();
-    let alias_child = PathBuf::from(format!("{drive}\\child"));
+    let alias_child = PathBuf::from(format!("{}\\child", drive.0));
     assert!(guard_configured_pair_roots(&state, &alias_child).is_err());
 }

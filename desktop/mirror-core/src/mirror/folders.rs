@@ -13,8 +13,6 @@ use std::collections::VecDeque;
 
 use super::*;
 
-pub(super) const NAME_TAKEN_HERE: &str = "Drive has another item with this name. Rename the one here, then choose Recheck review. The one from Drive then comes beside it.";
-
 /// Both sides, and what is known of them, after the steps planned so far.
 pub(super) struct Sides<'a> {
     rows: &'a BTreeMap<&'a str, &'a RemoteEntry>,
@@ -30,9 +28,17 @@ pub(super) struct Sides<'a> {
     pub held: HashSet<String>,
     /// Local paths of such items, and of new folders that are planned already.
     pub claimed: HashSet<PathBuf>,
+    /// Where the held items are, on both sides.
+    pub waits: Vec<PathBuf>,
     pub steps: Vec<SyncAction>,
     names_here: BTreeSet<Name>,
     names_there: BTreeMap<Name, String>,
+    /// What is here although the scan could not list it, and what is in Drive
+    /// although it has no usable name.
+    unread: BTreeMap<PathBuf, &'a LocalPathIssue>,
+    /// Files among them that have no known name here. Each may be a missing one.
+    strangers: Vec<&'a LocalPathIssue>,
+    left_out: &'a BTreeSet<String>,
     /// The known folder that each known item was in, and the other way round.
     above: HashMap<String, String>,
     inside: HashMap<String, Vec<String>>,
@@ -51,26 +57,6 @@ pub(super) struct Sides<'a> {
     saved_elsewhere: HashSet<PathBuf>,
 }
 
-/// A path the way Windows and macOS compare it.
-struct Name(PathBuf);
-
-impl Ord for Name {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        crate::paths::windows_paths_compare_ignore_case(&self.0, &other.0)
-    }
-}
-impl PartialOrd for Name {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl PartialEq for Name {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-impl Eq for Name {}
-
 enum Settled {
     /// Nothing is left to plan for this folder.
     Done,
@@ -79,32 +65,41 @@ enum Settled {
     Waits(String, Option<String>),
     /// Only a person can go on.
     Asks(String),
+    /// It ends by itself, for example when another program closes a file.
+    Stays,
 }
 
 impl<'a> Sides<'a> {
     pub fn new(
         rows: &'a BTreeMap<&'a str, &'a RemoteEntry>,
-        there: BTreeMap<String, PathBuf>,
+        there: &'a crate::RemotePathMapping,
         known: BTreeMap<String, BaselineEntry>,
-        local: &[LocalEntry],
+        local: &'a LocalTreeInspection,
     ) -> Self {
-        let here = local
-            .iter()
-            .map(|entry| (entry.relative_path.clone(), entry.clone()));
-        let names_there = there.iter().map(|(id, path)| (Name(path.clone()), id));
+        let here = local.entries.iter();
+        let here = here.map(|entry| (entry.relative_path.clone(), entry.clone()));
+        let unread = local.issues.iter();
+        let unread = unread.map(|issue| (issue.path.clone(), issue));
+        let names_here = local.entries.iter().map(|entry| &entry.relative_path);
+        let names_here = names_here.chain(local.issues.iter().map(|issue| &issue.path));
+        let left_out = there.issues.iter();
+        let left_out = left_out.map(|issue| (&issue.remote_id, &issue.path));
+        let names_there = there.paths.iter().chain(left_out);
+        let names_there = names_there.map(|(id, path)| (Name::of(path), id.clone()));
         let mut sides = Self {
             rows,
             here: here.collect(),
-            names_here: local
-                .iter()
-                .map(|e| Name(e.relative_path.clone()))
-                .collect(),
-            names_there: names_there.map(|(name, id)| (name, id.clone())).collect(),
-            there,
+            names_here: names_here.map(|path| Name::of(path)).collect(),
+            names_there: names_there.collect(),
+            unread: unread.collect(),
+            strangers: Vec::new(),
+            left_out: &there.left_out,
+            there: there.paths.clone(),
             known,
             forgotten: Vec::new(),
             held: HashSet::new(),
             claimed: HashSet::new(),
+            waits: Vec::new(),
             steps: Vec::new(),
             above: HashMap::new(),
             inside: HashMap::new(),
@@ -118,6 +113,7 @@ impl<'a> Sides<'a> {
         };
         sides.connect();
         sides.find_here();
+        sides.find_strangers();
         sides
     }
 
@@ -178,6 +174,20 @@ impl<'a> Sides<'a> {
         }
     }
 
+    /// A file that the scan could not read is no other one when it has the name of
+    /// a known one, or a document that is open all day would put off every question.
+    fn find_strangers(&mut self) {
+        if self.unread.is_empty() {
+            return;
+        }
+        let known = self.known.keys().filter(|id| !self.place.contains_key(*id));
+        let known = known.filter_map(|id| self.its_place(id));
+        let known = known.collect::<HashSet<_>>();
+        let unread = self.unread.values().copied();
+        let strangers = unread.filter(|issue| issue.is_file && !known.contains(&issue.path));
+        self.strangers = strangers.collect();
+    }
+
     /// This local folder is the known or new one from now on.
     fn take(&mut self, id: &str, path: PathBuf) {
         if let Some(saved) = self.known.get_mut(id) {
@@ -192,8 +202,13 @@ impl<'a> Sides<'a> {
     pub fn settle_folders(
         &mut self,
         witness: impl Fn(&str, &[String], &BTreeMap<String, PathBuf>) -> Option<FolderRemoteWitness>,
-        reviews: &mut Vec<ReviewItem>,
+        plan: &mut ReconcilePlan,
     ) {
+        // They are in Drive, but not under a name that they can have here.
+        let left_out = self.known.keys().filter(|id| self.left_out.contains(*id));
+        for id in left_out.cloned().collect::<Vec<_>>() {
+            self.hold(&id);
+        }
         let known = self.known.iter().filter(|(_, entry)| is_folder(entry));
         let known = known.map(|(id, entry)| (entry.relative_path.clone(), id.clone()));
         let new = self.rows.iter().filter(|(id, row)| {
@@ -233,16 +248,148 @@ impl<'a> Sides<'a> {
         for id in open.keys() {
             self.hold(id);
         }
+        let held = self.held.iter().filter_map(|id| self.known.get(id));
+        let held = held.map(|saved| saved.relative_path.clone());
+        held.for_each(|path| plan.waiting.add_saved(path));
         self.settle_paths();
-        let questions = questions.into_iter().filter(|(id, review)| {
-            let known = self.known.get(id).map(|saved| &saved.relative_path);
-            let mut above = known.unwrap_or(&self.there[id]).ancestors().skip(1);
+        self.hold_unread_files();
+        self.note_what_waits();
+        for (id, review) in questions {
+            // A question names the places of its item. When a folder around one of
+            // them moves in this pass, it would name a place that is gone.
+            let known = self.known.get(&id).map(|saved| &saved.relative_path);
+            let places = [known, self.place.get(&id), self.there.get(&id)];
+            let mut above = places
+                .into_iter()
+                .flatten()
+                .flat_map(|path| path.ancestors().skip(1));
             let has_button = review.kind == ReviewKind::LocalDeletion;
-            !above.any(|path| {
+            let later = above.any(|path| {
                 self.moved.contains(path) || has_button && self.saved_elsewhere.contains(path)
-            })
+            });
+            if later {
+                plan.asked_later.push((id, review.kind));
+                continue;
+            }
+            if review.kind == ReviewKind::PathConflict {
+                let names = [self.place.get(&id), self.there.get(&id)];
+                let names = names.into_iter().flatten().cloned().collect();
+                plan.taken_names.insert(review.id.clone(), (id, names));
+            }
+            plan.reviews.push(review);
+        }
+    }
+
+    /// A known file that the scan could not list is there, whatever Drive has.
+    fn hold_unread_files(&mut self) {
+        let unread = self.known.iter().filter(|(_, saved)| {
+            !is_folder(saved)
+                && !self.here.contains_key(&saved.relative_path)
+                && self.is_unread(&saved.relative_path)
         });
-        reviews.extend(questions.map(|(_, review)| review));
+        let unread = unread.map(|(id, saved)| (id.clone(), saved.relative_path.clone()));
+        for (id, path) in unread.collect::<Vec<_>>() {
+            self.held.insert(id);
+            self.claimed.insert(path);
+        }
+    }
+
+    fn note_what_waits(&mut self) {
+        for id in &self.held {
+            let known = self.known.get(id).map(|saved| &saved.relative_path);
+            let places = [self.there.get(id), self.place.get(id), known];
+            self.waits.extend(places.into_iter().flatten().cloned());
+        }
+    }
+
+    /// At or below an item that the scan could not list nothing is known.
+    fn is_unread(&self, path: &Path) -> bool {
+        let mut around = path.ancestors();
+        !self.unread.is_empty() && around.any(|path| self.unread.contains_key(path))
+    }
+
+    /// Another program keeps this item from being read. That ends by itself.
+    pub fn is_open(&self, path: &Path) -> bool {
+        let issue = self.unread.get(path);
+        issue.is_some_and(|issue| !issue.needs_a_person())
+    }
+
+    /// A known file that is not at its place may be one that the scan could not
+    /// read, renamed and edited, or it may be in a folder that went with it. Then
+    /// nobody is asked about a deletion. Returns the question, or none when it can
+    /// be read again soon.
+    pub fn may_be_unread(&self, id: &str) -> Option<Option<String>> {
+        let saved = &self.known[id];
+        let row = self
+            .rows
+            .get(id)
+            .filter(|row| row.content_hash == saved.content_hash);
+        let size = row.and_then(|row| row.size_bytes);
+        let files = self.strangers.iter();
+        let files = files.filter(|issue| issue.may_be_file(saved.content_hash.as_deref(), size));
+        // With another version in Drive nobody knows the old size any more, and any file
+        // could be it. That version comes back and this file stays, so nothing is lost.
+        let is_known = |issue: &LocalPathIssue| row.is_some() || issue.content_hash.is_some();
+        let files = files.filter(|issue| !issue.needs_a_person() || is_known(issue));
+        if let Some(file) = files.min_by_key(|issue| !issue.needs_a_person()) {
+            let item = "file is not at its place any more. It may be";
+            return Some(file.needs_a_person().then(|| may_be(item, file)));
+        }
+        let at = saved.relative_path.parent()?;
+        let gone = !at.as_os_str().is_empty() && !self.above.contains_key(id);
+        let folder = self.unread_folder().filter(|_| gone)?;
+        let item = "file is not at its place any more. It may be in";
+        Some(folder.needs_a_person().then(|| may_be(item, folder)))
+    }
+
+    /// A known folder that is not here any more may be one that the scan could not
+    /// list, or be in it. Taking it for deleted would be a guess.
+    fn unread_folder(&self) -> Option<&'a LocalPathIssue> {
+        let unread = self.unread.values().copied();
+        let unread = unread.filter(|issue| issue.may_be_a_folder());
+        unread.min_by_key(|issue| !issue.needs_a_person())
+    }
+
+    /// The question about such a folder, or that it waits. One question is enough
+    /// for it and everything in it.
+    fn may_be_unread_folder(&self, id: &str) -> Option<Settled> {
+        let unread = self.unread_folder()?;
+        if !unread.needs_a_person() {
+            return Some(Settled::Stays);
+        }
+        let above = self.above.get(id).filter(|above| {
+            let settled = [&self.placed, &self.held, &self.left];
+            !self.place.contains_key(*above) && settled.iter().all(|ids| !ids.contains(*above))
+        });
+        if let Some(above) = above {
+            return Some(Settled::Waits(above.clone(), None));
+        }
+        let item = "folder is not at its place any more. It may be in, or be,";
+        Some(Settled::Asks(may_be(item, unread)))
+    }
+
+    /// A folder does not move while it holds something that could not be listed:
+    /// nobody knows what would go along.
+    fn cannot_move(&self, folder: &Path, to: &Path, side: &str) -> Option<Settled> {
+        let inside = (
+            std::ops::Bound::Included(folder),
+            std::ops::Bound::Unbounded,
+        );
+        let inside = self.unread.range::<Path, _>(inside);
+        let mut inside = inside.take_while(|(path, _)| path.starts_with(folder));
+        let first = inside.next()?;
+        let all = std::iter::once(first).chain(inside);
+        let issue = all
+            .map(|(_, issue)| issue)
+            .find(|issue| issue.needs_a_person());
+        Some(issue.map_or(Settled::Stays, |issue| {
+            Settled::Asks(format!(
+                "This folder was renamed or moved {side} to {}, but it cannot move with {} in it: {}",
+                shown(to),
+                shown(&issue.path),
+                issue.told()
+            ))
+        }))
     }
 
     fn settle(
@@ -251,12 +398,22 @@ impl<'a> Sides<'a> {
         witness: &impl Fn(&str, &[String], &BTreeMap<String, PathBuf>) -> Option<FolderRemoteWitness>,
         questions: &mut Vec<(String, ReviewItem)>,
     ) -> Settled {
+        if self.known.contains_key(id) && !self.place.contains_key(id) {
+            let unread = self.its_place(id).is_some_and(|at| self.is_unread(&at));
+            if unread {
+                self.hold(id);
+                return Settled::Done;
+            }
+            if let Some(settled) = self.may_be_unread_folder(id) {
+                return settled;
+            }
+        }
         let Some(row) = self.rows.get(id) else {
             self.settle_trashed(id);
             return Settled::Done;
         };
         if row.kind != RemoteEntryKind::Folder {
-            return Settled::Asks("Drive now has a file in place of this folder. Rename the folder here, then choose Recheck review.".to_string());
+            return Settled::Asks("Drive now has a file in place of this folder. Rename the folder here, then choose Sync now.".to_string());
         }
         if self.known.contains_key(id) && !self.place.contains_key(id) {
             // Gone here. Another one with its name is taken for the same folder,
@@ -290,12 +447,22 @@ impl<'a> Sides<'a> {
         let here = self.place.get(id);
         let above = self.above.get(id);
         let stays = above.is_none_or(|above| !self.left.contains(above));
-        if stays && here.is_some_and(|here| !self.moved_here(id, here)) {
-            self.hold(id);
-            // `plan_items` asks about the folder itself.
-            self.held.remove(id);
-        } else {
+        let here = here.filter(|here| stays && !self.moved_here(id, here));
+        let Some(here) = here.cloned() else {
             self.forget(id);
+            return;
+        };
+        self.hold(id);
+        // `plan_items` asks about the folder itself. A folder that was moved out of
+        // it here is no part of it any more.
+        self.held.remove(id);
+        for inside in self.all_inside(id) {
+            let place = self.place.get(&inside);
+            if place.is_some_and(|place| !place.starts_with(&here)) {
+                for id in self.all_inside(&inside).into_iter().chain([inside]) {
+                    self.held.remove(&id);
+                }
+            }
         }
     }
 
@@ -318,16 +485,16 @@ impl<'a> Sides<'a> {
             self.placed.insert(id.to_string());
             return Settled::Done;
         }
-        let taken = self.names_here.get(&Name(to.clone()));
+        let taken = self.names_here.get(&Name::of(&to));
         let taken = taken
-            .map(|name| name.0.clone())
+            .map(|name| name.path.clone())
             .filter(|at| Some(at) != here.as_ref());
         match (here, taken) {
             (None, Some(at)) if at == to && self.is_free_folder(&at) => self.take(id, at),
             (here, Some(at)) => {
                 let question = match here {
-                    Some(_) => name_is_taken(&to),
-                    None => NAME_TAKEN_HERE.to_string(),
+                    Some(_) => name_is_taken(&to, &at),
+                    None => new_name_is_taken(&to, &at),
                 };
                 return self.wait_for(self.owner.get(&at).cloned(), question);
             }
@@ -336,18 +503,21 @@ impl<'a> Sides<'a> {
                     remote_id: id.to_string(),
                     relative_path: to.clone(),
                 });
-                self.names_here.insert(Name(to.clone()));
+                self.names_here.insert(Name::of(&to));
                 self.here.insert(to.clone(), new_directory(&to));
                 self.take(id, to);
             }
             (Some(from), None) => {
+                if let Some(waits) = self.cannot_move(&from, &to, "in Drive") {
+                    return waits;
+                }
                 let mut ids = self.all_inside_there(id);
                 ids.push(id.to_string());
                 let identity = self.here[&from].directory_identity.clone();
                 let (Some(identity), Some(witness)) = (identity, witness(id, &ids, &self.there))
                 else {
                     return Settled::Asks(format!(
-                        "Drive renamed or moved this folder to {}. Do the same here, then choose Recheck review.",
+                        "Drive renamed or moved this folder to {}. Do the same here, then choose Sync now.",
                         shown(&to)
                     ));
                 };
@@ -379,19 +549,22 @@ impl<'a> Sides<'a> {
                 break;
             }
             let owner = self.owner.get(parent).filter(|id| !self.left.contains(*id));
-            let there = || self.names_there.get(&Name(parent.to_path_buf()));
+            let there = || self.names_there.get(&Name::of(parent));
             match owner.or_else(there) {
                 Some(owner) if self.placed.contains(owner) => break,
                 Some(owner) => return Settled::Waits(owner.clone(), None),
                 None => new_parents.push(parent.to_path_buf()),
             }
         }
-        let taken = self.names_there.get(&Name(to.to_path_buf()));
+        let taken = self.names_there.get(&Name::of(to));
         if let Some(other) = taken.filter(|other| *other != id) {
             return self.wait_for(Some(other.clone()), format!(
-                "This folder was renamed or moved here to {}, but Drive has another item there. Rename one of the two, then choose Recheck review.",
+                "This folder was renamed or moved here to {}, but Drive has another item there. Rename one of the two, then choose Sync now.",
                 shown(to)
             ));
+        }
+        if let Some(waits) = self.cannot_move(to, to, "here") {
+            return waits;
         }
         for parent in new_parents.into_iter().rev() {
             self.claimed.insert(parent.clone());
@@ -403,7 +576,7 @@ impl<'a> Sides<'a> {
         }
         let identity = self.here[to].directory_identity.clone();
         let Some(identity) = identity else {
-            return Settled::Asks("This folder was renamed or moved here. Do the same in Drive, then choose Recheck review.".to_string());
+            return Settled::Asks("This folder was renamed or moved here. Do the same in Drive, then choose Sync now.".to_string());
         };
         let from = self.there[id].clone();
         self.steps.push(SyncAction::MoveRemote {
@@ -417,11 +590,11 @@ impl<'a> Sides<'a> {
         ids.push(id.to_string());
         for id in &ids {
             let path = self.there.get_mut(id).expect("a live item");
-            self.names_there.remove(&Name(path.clone()));
+            self.names_there.remove(&Name::of(path));
             rebase(path, &from, to);
         }
         for id in ids {
-            self.names_there.insert(Name(self.there[&id].clone()), id);
+            self.names_there.insert(Name::of(&self.there[&id]), id);
         }
         let parent = self.parent_there(id).map(str::to_string);
         if let Some(inside) = parent.and_then(|parent| self.inside_there.get_mut(&parent)) {
@@ -480,22 +653,35 @@ impl<'a> Sides<'a> {
                 match open.get(at) {
                     Some(Settled::Asks(question)) => break Some((at, question.clone())),
                     Some(Settled::Waits(other, _)) => at = other,
-                    _ => break None,
+                    _ => break self.asks_nowhere_else(at, &way).map(|text| (at, text)),
                 }
             };
             covered.extend(way);
             if let Some((id, question)) = asks {
-                let there = &self.there[id];
-                let at = self
-                    .known
-                    .get(id)
-                    .map_or(there, |saved| &saved.relative_path);
+                let known = self.known.get(id).map(|saved| &saved.relative_path);
+                let at = known.unwrap_or_else(|| &self.there[id]);
                 let mut item = path_conflict_review(at, question);
                 item.is_directory = true;
                 item.descendant_count = self.all_inside(id).len();
                 questions.push((id.clone(), item));
             }
         }
+    }
+
+    /// `plan_items` asks about a folder that was deleted in Drive, but not when it
+    /// is in one that waits. When that one waits for this very folder, nobody
+    /// would ask.
+    fn asks_nowhere_else(&self, id: &str, way: &[&String]) -> Option<String> {
+        let in_drive = self.rows.contains_key(id) || self.left_out.contains(id);
+        let deleted = self.known.contains_key(id) && !in_drive;
+        let place = self.place.get(id).filter(|_| deleted)?;
+        let mut above = std::iter::successors(self.above.get(id), |id| self.above.get(*id));
+        above.any(|id| way.contains(&id)).then(|| {
+            format!(
+                "This folder was deleted in Drive, and here it is {}. To keep it, rename it. Otherwise delete it here too. Then choose Sync now.",
+                shown(place)
+            )
+        })
     }
 
     fn was_moved_only_here(&self, id: &str) -> bool {
@@ -507,7 +693,7 @@ impl<'a> Sides<'a> {
 
     fn move_it_out(&self, id: &str) -> String {
         format!(
-            "This folder was moved here into a folder that Drive moved into this one. Move {} out of there, then choose Recheck review.",
+            "This folder was moved here into a folder that Drive moved into this one. Move {} out of there, then choose Sync now.",
             shown(&self.place[id])
         )
     }
@@ -520,9 +706,23 @@ impl<'a> Sides<'a> {
             .any(|path| self.moved.contains(path) || self.saved_elsewhere.contains(path))
     }
 
+    /// Nothing of this item is at its place here. Another synced folder, or one
+    /// that comes from Drive in this pass, may have the name of a file.
+    pub fn is_gone(&self, saved: &BaselineEntry) -> bool {
+        let at = &saved.relative_path;
+        let folder = !is_folder(saved) && self.owner.contains_key(at);
+        folder || !self.here.contains_key(at)
+    }
+
     pub fn parent_placed(&self, id: &str) -> bool {
         let parent = self.parent_there(id);
         parent.is_none_or(|parent| self.placed.contains(parent))
+    }
+
+    pub fn placed_folders(&self) -> BTreeMap<PathBuf, String> {
+        let placed = self.placed.iter();
+        let placed = placed.map(|id| (self.there[id].clone(), id.clone()));
+        placed.collect()
     }
 
     pub fn is_placed(&self, id: &str) -> bool {
@@ -531,8 +731,19 @@ impl<'a> Sides<'a> {
 
     /// Nothing else has this name here, also not in another case.
     pub fn free_here(&self, path: &Path, own: &Path) -> bool {
-        let taken = self.names_here.get(&Name(path.to_path_buf()));
-        taken.is_none_or(|taken| taken.0 == own)
+        self.name_here(path).is_none_or(|taken| taken == own)
+    }
+
+    /// The same for Drive.
+    pub fn free_there(&self, path: &Path, own: &str) -> bool {
+        let taken = self.names_there.get(&Name::of(path));
+        taken.is_none_or(|taken| taken == own)
+    }
+
+    /// The item here that has this name, also in another case.
+    pub fn name_here(&self, path: &Path) -> Option<&Path> {
+        let taken = self.names_here.get(&Name::of(path));
+        taken.map(|taken| taken.path.as_path())
     }
 
     /// One file moves here, with what is known of it.
@@ -586,7 +797,7 @@ impl<'a> Sides<'a> {
             _ if folder.as_os_str().is_empty() => true,
             Some(owner) => self.placed.contains(owner),
             None => {
-                !self.names_there.contains_key(&Name(folder.to_path_buf()))
+                !self.names_there.contains_key(&Name::of(folder))
                     && folder
                         .parent()
                         .is_none_or(|above| self.takes_new_items(above))
@@ -735,11 +946,19 @@ impl<'a> Sides<'a> {
                 self.owner.insert(now.clone(), id.clone());
                 self.place.insert(id, now.clone());
             }
-            self.names_here.remove(&Name(path));
-            self.names_here.insert(Name(now.clone()));
+            self.names_here.remove(&Name::of(&path));
+            self.names_here.insert(Name::of(&now));
             self.here.insert(now, entry);
         }
     }
+}
+
+fn may_be(item: &str, unread: &LocalPathIssue) -> String {
+    format!(
+        "This {item} {}, which cannot be synced: {}",
+        shown(&unread.path),
+        unread.told()
+    )
 }
 
 /// The item at `root` and everything in it. Paths are in the order of their

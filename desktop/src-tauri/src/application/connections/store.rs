@@ -147,7 +147,14 @@ impl CatalogStore {
         if *storage == ConnectionStorage::Profile {
             let parent = store.path().parent().expect("derived state parent");
             let directory = DirectoryPin::open(parent)?;
-            ensure_private_staging_directory(parent)?;
+            // Not one to move away, as for the folder of a transfer.
+            ensure_private_staging_directory(parent).map_err(|error| match error {
+                DesktopError::UnsafePath(_) => DesktopError::UnsafePath(format!(
+                    "others may open the settings folder: {}",
+                    parent.display()
+                )),
+                error => error,
+            })?;
             directory.verify()?;
         }
         let _file = open_regular_file(store.path())?;

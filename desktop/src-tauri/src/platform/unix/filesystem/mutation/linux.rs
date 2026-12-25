@@ -4,20 +4,20 @@ use std::{
     ffi::OsString,
     fs,
     io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use shellx_drive_desktop_core::{
-    ensure_single_linked_regular_file, validate_private_staging_file, DesktopError, LocalEntry,
-    Result as CoreResult,
+    ensure_single_linked_regular_file, validate_private_staging_file, DesktopError, KnownFiles,
+    LocalEntry, Result as CoreResult,
 };
 
 use super::{
     super::{
         descriptor::{
-            create_regular_file_at, destination_parent, device_number, entry_at_matches,
-            file_identity, open_absolute_parent, open_regular_file_at, rename_exchange_at,
-            FileIdentity,
+            create_regular_file_at, destination_parent, device_number, ensure_same_parent,
+            entry_at_matches, file_identity, not_there, open_absolute_parent, open_regular_file_at,
+            rename_exchange_at, FileIdentity,
         },
         ReplacingPublication, UnixRootGuard,
     },
@@ -25,6 +25,7 @@ use super::{
 };
 
 pub(crate) struct LinuxPreparedReplacement {
+    relative_destination: PathBuf,
     destination_parent: fs::File,
     destination_leaf: OsString,
     staging_parent: fs::File,
@@ -60,10 +61,11 @@ pub(crate) fn prepare_staged_file_replacement(
         ));
     }
 
-    let existing = open_regular_file_at(&destination_parent, &destination_leaf)?;
+    let existing =
+        open_regular_file_at(&destination_parent, &destination_leaf).map_err(not_there)?;
     ensure_single_linked_regular_file(&existing, relative_destination)?;
     let existing_identity = file_identity(&existing)?;
-    if !file_matches_local_entry(&existing, expected_local)? {
+    if !file_matches_local_entry(&existing, expected_local, &guard.known_files)? {
         return Ok(None);
     }
     let staged_identity = file_identity(&staged_file)?;
@@ -82,12 +84,13 @@ pub(crate) fn prepare_staged_file_replacement(
     ensure_single_linked_regular_file(&recovery, Path::new(&recovery_leaf))?;
     let recovery_identity = file_identity(&recovery)?;
     if copied != expected_local.size_bytes
-        || !file_matches_local_entry(&recovery, expected_local)?
-        || !file_matches_local_entry(&existing, expected_local)?
+        || !file_matches_local_entry(&recovery, expected_local, &KnownFiles::default())?
+        || !file_matches_local_entry(&existing, expected_local, &guard.known_files)?
     {
         return Ok(None);
     }
     Ok(Some(LinuxPreparedReplacement {
+        relative_destination: relative_destination.to_path_buf(),
         destination_parent,
         destination_leaf,
         staging_parent,
@@ -116,17 +119,18 @@ impl LinuxPreparedReplacement {
         let mut exchange_completed = false;
         let result: CoreResult<ReplacingPublication> = (|| {
             guard.ensure_identity("replacement publication")?;
-            if !self.current_destination_matches()? || !self.private_recovery_matches()? {
+            if !self.current_destination_matches(guard)? || !self.private_recovery_matches()? {
                 return Ok(ReplacingPublication::NeedsReview {
                     recovery_leaf: None,
                 });
             }
             revalidate_local()?;
-            if !self.current_destination_matches()? || !self.private_recovery_matches()? {
+            if !self.current_destination_matches(guard)? || !self.private_recovery_matches()? {
                 return Ok(ReplacingPublication::NeedsReview {
                     recovery_leaf: None,
                 });
             }
+            ensure_same_parent(guard, &self.relative_destination, &self.destination_parent)?;
             rename_exchange_at(
                 &self.staging_parent,
                 &self.staging_leaf,
@@ -145,6 +149,7 @@ impl LinuxPreparedReplacement {
             )? || !file_matches_local_entry(
                 &open_regular_file_at(&self.staging_parent, &self.staging_leaf)?,
                 &self.expected_local,
+                &KnownFiles::default(),
             )? || !self.private_recovery_matches()?
             {
                 return Ok(ReplacingPublication::NeedsReview {
@@ -155,19 +160,23 @@ impl LinuxPreparedReplacement {
         })();
 
         match result {
-            Ok(outcome) => Ok(outcome),
-            Err(_) => Ok(ReplacingPublication::NeedsReview {
-                recovery_leaf: exchange_completed.then(|| "local-recovery".to_string()),
+            Err(_) if exchange_completed => Ok(ReplacingPublication::NeedsReview {
+                recovery_leaf: Some("local-recovery".to_string()),
             }),
+            result => result,
         }
     }
 
-    fn current_destination_matches(&self) -> CoreResult<bool> {
+    fn current_destination_matches(&self, guard: &UnixRootGuard) -> CoreResult<bool> {
         Ok(entry_at_matches(
             &self.destination_parent,
             &self.destination_leaf,
             self.existing_identity,
-        )? && file_matches_local_entry(&self.existing, &self.expected_local)?)
+        )? && file_matches_local_entry(
+            &self.existing,
+            &self.expected_local,
+            &guard.known_files,
+        )?)
     }
 
     fn private_recovery_matches(&self) -> CoreResult<bool> {
@@ -178,6 +187,7 @@ impl LinuxPreparedReplacement {
         )? && file_matches_local_entry(
             &open_regular_file_at(&self.staging_parent, &self.recovery_leaf)?,
             &self.expected_local,
+            &KnownFiles::default(),
         )?)
     }
 }

@@ -89,7 +89,8 @@ fn device_credentials_legacy_crash_resume_cannot_adopt_another_retained_owners_r
             .iter()
             .any(
                 |connection| connection.id == super::super::super::LEGACY_CONNECTION_ID
-                    && connection.view.error.as_deref() == Some(RECOVERY)
+                    && connection.view.error
+                        == Some(shellx_drive_desktop_core::saved_error_for_person(RECOVERY))
             ));
     }
 }

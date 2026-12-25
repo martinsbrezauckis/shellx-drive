@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use shellx_drive_desktop_core::{DesktopState, Result as CoreResult};
+use shellx_drive_desktop_core::{DesktopError, DesktopState, Result as CoreResult};
 
 use super::{migration::*, model::*, ConnectionManager, ConnectionsView};
 
@@ -91,10 +91,10 @@ impl ConnectionManager {
                     state_identity_keys(&other.coordinator.snapshot()).contains(&key)
                 });
             if duplicate {
-                return Err(invalid(format!(
-                    "this server account already belongs to {} (connection {})",
-                    profile.name, profile.id
-                )));
+                return Err(DesktopError::AccountAlreadyHere {
+                    connection_id: profile.id.clone(),
+                    name: profile.name.clone(),
+                });
             }
         }
         drop(runtimes);
@@ -339,7 +339,8 @@ impl ConnectionManager {
 
     /// Retain both sides of a reviewed folder replacement until native
     /// publication and catalog completion agree about the new binding.
-    pub(crate) fn retain_folder_reservation(
+    #[cfg(test)]
+    pub(super) fn retain_folder_reservation(
         &self,
         id: &str,
         path: std::path::PathBuf,

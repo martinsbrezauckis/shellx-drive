@@ -17,6 +17,10 @@ use sha2::{Digest, Sha256};
 use crate::{DesktopError, DesktopState, Result, SyncPair};
 
 pub const MAX_DISCOVERY_ROOTS: usize = 100;
+/// The folders that the app makes in the local Drive folder: for the files of the
+/// person, and for everything that others share.
+pub(crate) const OWN_FOLDER: &str = "My files";
+pub(crate) const SHARED_FOLDER: &str = "Shared with me";
 const MAX_ROOT_FIELD_BYTES: usize = 4 * 1024;
 const MAX_ROOT_LABEL_BYTES: usize = 1024;
 
@@ -155,13 +159,15 @@ impl SyncRoot {
     }
 
     fn namespace_components(&self) -> Vec<String> {
+        // One's own files are in the private workspace, which the server calls so, and
+        // another workspace is under its own name, or people take it for a private one.
         if self.kind == SyncRootKind::Workspace && self.role == SyncRootRole::Owner {
-            return vec!["My files".to_string()];
+            return vec![namespace_component(&self.label, OWN_FOLDER)];
         }
         vec![
-            "Shared with me".to_string(),
-            namespace_component(&self.owner_label),
-            namespace_component(&self.label),
+            SHARED_FOLDER.to_string(),
+            namespace_component(&self.owner_label, "Shared root"),
+            namespace_component(&self.label, "Shared root"),
         ]
     }
 }
@@ -175,11 +181,16 @@ pub struct LocalRootLocation {
     pub relative_path: PathBuf,
 }
 
-pub fn plan_local_root_locations(roots: &[SyncRoot]) -> Result<Vec<LocalRootLocation>> {
+/// A folder for each of these locations that has none yet.
+pub fn plan_local_root_locations(
+    state: &DesktopState,
+    roots: &[SyncRoot],
+    base: &Path,
+) -> Result<Vec<LocalRootLocation>> {
     let mut roots = converge_sync_roots(roots)?;
     roots.sort_by(|left, right| left.id.cmp(&right.id));
     let mut seen = BTreeSet::new();
-    let mut used = BTreeSet::new();
+    let mut used = used_folders(state, base);
     let mut locations = Vec::with_capacity(roots.len());
     for root in roots {
         root.validate()?;
@@ -188,71 +199,71 @@ pub fn plan_local_root_locations(roots: &[SyncRoot]) -> Result<Vec<LocalRootLoca
                 "Drive root discovery returned the same opaque root twice".to_string(),
             ));
         }
-        let stable_key = root.local_identity_key();
-        let mut components = root.namespace_components();
-        let mut relative_path = components.iter().collect::<PathBuf>();
-        if !used.insert(namespace_collision_key(&relative_path)) {
-            let suffix = stable_key.rsplit('-').next().unwrap_or("root");
-            let last = components.last_mut().expect("root namespace has a label");
-            *last = format!("{last} ({})", &suffix[..8.min(suffix.len())]);
-            relative_path = components.iter().collect();
-            if !used.insert(namespace_collision_key(&relative_path)) {
-                return Err(DesktopError::InvalidState(
-                    "Drive root discovery produced an ambiguous local namespace".to_string(),
-                ));
-            }
+        if pair_of(state, &root).is_some() {
+            continue;
         }
-        locations.push(LocalRootLocation {
-            root_id: root.id,
-            stable_key,
-            relative_path,
-        });
+        let location = new_location(&root, &used)?;
+        used.insert(crate::place_key(&location.relative_path));
+        locations.push(location);
     }
     Ok(locations)
 }
 
-/// Plan one explicitly selected root against folders already assigned to
-/// configured pairs. A page contains only that root, so page-local collision
-/// detection alone cannot protect the existing local namespace.
+/// The folder of the location that the person chose: the one that it has, or a new one.
 pub fn plan_selected_root_location(
     state: &DesktopState,
     root: &SyncRoot,
     base: &Path,
 ) -> Result<LocalRootLocation> {
-    let mut location = plan_local_root_locations(std::slice::from_ref(root))?
-        .pop()
-        .expect("one selected root has one location");
-    if let Some(pair) = state.pairs().find(|pair| {
+    root.validate()?;
+    match pair_of(state, root) {
+        Some(pair) => Ok(LocalRootLocation {
+            root_id: root.id.clone(),
+            stable_key: root.local_identity_key(),
+            relative_path: configured_relative_path(pair, base)?,
+        }),
+        None => new_location(root, &used_folders(state, base)),
+    }
+}
+
+fn pair_of<'a>(state: &'a DesktopState, root: &SyncRoot) -> Option<&'a SyncPair> {
+    state.pairs().find(|pair| {
         pair.workspace_id == root.workspace_id && pair.remote_root_id == root.root_file_id
-    }) {
-        location.relative_path = configured_relative_path(pair, base)?;
-        return Ok(location);
-    }
-    let occupied: BTreeSet<_> = state
-        .pairs()
-        .map(|pair| configured_relative_path(pair, base).map(|path| namespace_collision_key(&path)))
-        .collect::<Result<_>>()?;
-    if occupied.contains(&namespace_collision_key(&location.relative_path)) {
-        let mut components = root.namespace_components();
-        let suffix = location.stable_key.rsplit('-').next().unwrap_or("root");
-        for length in [8, 16, suffix.len()] {
-            let last = components.last_mut().expect("root namespace has a label");
-            *last = format!(
-                "{} ({})",
-                root.namespace_components().last().unwrap(),
-                &suffix[..length]
-            );
-            let proposed = components.iter().collect::<PathBuf>();
-            if !occupied.contains(&namespace_collision_key(&proposed)) {
-                location.relative_path = proposed;
-                return Ok(location);
-            }
-        }
-        return Err(DesktopError::InvalidState(
+    })
+}
+
+/// The folders that no new location can have: those of the others, and the one above
+/// everything that is shared. A location outside of `base` is in nobody's way.
+fn used_folders(state: &DesktopState, base: &Path) -> BTreeSet<Vec<String>> {
+    let used = state.pairs();
+    let used = used.filter_map(|pair| configured_relative_path(pair, base).ok());
+    let used = used.chain([PathBuf::from(SHARED_FOLDER)]);
+    used.map(|path| crate::place_key(&path)).collect()
+}
+
+fn new_location(root: &SyncRoot, used: &BTreeSet<Vec<String>>) -> Result<LocalRootLocation> {
+    let stable_key = root.local_identity_key();
+    let suffix = stable_key.rsplit('-').next().unwrap_or("root");
+    let mut components = root.namespace_components();
+    let name = components.pop().expect("a location has a name");
+    let folder = components.iter().collect::<PathBuf>();
+    let lengths = [8, 16, suffix.len()].map(|length| length.min(suffix.len()));
+    let longer = lengths.map(|length| format!("{name} ({})", &suffix[..length]));
+    let mut names = std::iter::once(name).chain(longer);
+    let free = names.find_map(|name| {
+        let path = folder.join(name);
+        (!used.contains(&crate::place_key(&path))).then_some(path)
+    });
+    let relative_path = free.ok_or_else(|| {
+        DesktopError::InvalidState(
             "Drive root selection conflicts with an existing local namespace".to_string(),
-        ));
-    }
-    Ok(location)
+        )
+    })?;
+    Ok(LocalRootLocation {
+        root_id: root.id.clone(),
+        stable_key,
+        relative_path,
+    })
 }
 
 fn configured_relative_path(pair: &SyncPair, base: &Path) -> Result<PathBuf> {
@@ -496,38 +507,28 @@ fn optional(label: &str, value: Option<&str>, maximum: usize) -> Result<()> {
     Ok(())
 }
 
-fn namespace_component(label: &str) -> String {
-    let mut component = label
-        .trim()
-        .chars()
-        .map(|character| match character {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => ' ',
-            value if value.is_control() => ' ',
-            value => value,
-        })
-        .collect::<String>();
-    component = component.trim_matches([' ', '.']).to_string();
-    component = if component.is_empty() {
-        "Shared root".to_string()
-    } else {
-        component.chars().take(120).collect()
+/// The name of a new folder for this owner or location: its own name, without what no
+/// name can have. An existing location keeps the folder that it has.
+fn namespace_component(label: &str, without_name: &str) -> String {
+    let label = crate::paths::composed(label.trim());
+    let label = label.chars().map(|character| match character {
+        '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => ' ',
+        value if value.is_control() => ' ',
+        value => value,
+    });
+    // A letter can have up to four bytes, and a name 255 with the end that tells two
+    // folders apart.
+    let mut bytes = 0;
+    let fits = |character: &char| {
+        bytes += character.len_utf8();
+        bytes <= 180
     };
-    if crate::validate_windows_compatible_relative(PathBuf::from(&component).as_path()).is_err() {
-        "Shared root".to_string()
-    } else {
-        component
+    let component = label.take(120).take_while(fits).collect::<String>();
+    let component = component.trim_matches(|one: char| one == '.' || one.is_whitespace());
+    match crate::validate_local_relative(Path::new(component)) {
+        Ok(()) => component.to_string(),
+        Err(_) => without_name.to_string(),
     }
-}
-
-/// Namespace components use the same intentionally narrow Unicode/case policy
-/// as desktop publication. Combining aliases are rejected before this point,
-/// so lowercasing this supported subset is a stable Windows/macOS collision
-/// key without placing opaque server IDs in the visible path.
-fn namespace_collision_key(path: &Path) -> String {
-    path.components()
-        .map(|component| component.as_os_str().to_string_lossy().to_lowercase())
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 pub fn validate_root_pair_binding(pair: &SyncPair, root: &SyncRoot) -> Result<()> {
@@ -573,6 +574,10 @@ mod tests {
         }
     }
 
+    fn new_folders(roots: &[SyncRoot]) -> Result<Vec<LocalRootLocation>> {
+        plan_local_root_locations(&DesktopState::default(), roots, Path::new("/Drive"))
+    }
+
     #[test]
     fn local_locations_show_my_files_and_shared_owner_root_without_remote_ids() {
         let mut owned = root(
@@ -581,7 +586,7 @@ mod tests {
             SyncRootRole::Owner,
         );
         owned.owner_label = "Casey Example".to_string();
-        owned.label = "Private Drive".to_string();
+        owned.label = "My files".to_string();
         let shared = root(
             "item-grant:opaque-grant",
             SyncRootKind::ItemGrant,
@@ -589,7 +594,7 @@ mod tests {
         );
         let mut shared = shared;
         shared.workspace_id = "workspace-2".to_string();
-        let locations = plan_local_root_locations(&[shared.clone(), owned]).unwrap();
+        let locations = new_folders(&[shared.clone(), owned]).unwrap();
         assert_eq!(
             locations[0].relative_path,
             PathBuf::from("Shared with me/Avery Example/Projects")
@@ -614,7 +619,7 @@ mod tests {
         two.id = "item-grant:two".to_string();
         two.grant_id = Some("grant-2".to_string());
         two.root_file_id = Some("folder-2".to_string());
-        let locations = plan_local_root_locations(&[one, two]).unwrap();
+        let locations = new_folders(&[one, two]).unwrap();
         assert_ne!(locations[0].relative_path, locations[1].relative_path);
         assert!(locations.iter().all(|location| {
             !location
@@ -639,7 +644,7 @@ mod tests {
         let mut state = DesktopState::default();
         let mut first_pair = pair();
         first_pair.local_root = base.join(
-            plan_local_root_locations(std::slice::from_ref(&existing)).unwrap()[0]
+            new_folders(std::slice::from_ref(&existing)).unwrap()[0]
                 .relative_path
                 .clone(),
         );
@@ -798,15 +803,136 @@ mod tests {
         lower.grant_id = Some("lower".to_string());
         lower.root_file_id = Some("folder-2".to_string());
         lower.owner_label = "aux".to_string();
-        let locations = plan_local_root_locations(&[upper, lower]).unwrap();
+        let locations = new_folders(&[upper, lower]).unwrap();
         assert_ne!(locations[0].relative_path, locations[1].relative_path);
         assert!(locations.iter().all(|location| {
-            crate::validate_windows_compatible_relative(&location.relative_path).is_ok()
+            crate::validate_local_relative(&location.relative_path).is_ok()
                 && !location
                     .relative_path
                     .to_string_lossy()
                     .contains("item-grant")
         }));
+    }
+
+    fn shared(number: usize, owner: &str, label: &str) -> SyncRoot {
+        SyncRoot {
+            workspace_id: format!("workspace-{number}"),
+            root_file_id: Some(format!("folder-{number}")),
+            owner_label: owner.to_string(),
+            label: label.to_string(),
+            ..root(
+                &format!("item-grant:{number}"),
+                SyncRootKind::ItemGrant,
+                SyncRootRole::Editor,
+            )
+        }
+    }
+
+    #[test]
+    fn a_folder_of_a_location_has_the_name_of_the_location() {
+        let long = "报".repeat(120);
+        for (owner, label, folder) in [
+            ("Анна Озола", "Счета № 5", "Анна Озола/Счета № 5"),
+            ("山田", "写真 😀", "山田/写真 😀"),
+            ("Li\u{304}ga", "Līgumi", "Līga/Līgumi"),
+            ("a/b", " Q1: plan? ", "a b/Q1  plan"),
+            ("NUL", "...", "Shared root/Shared root"),
+            ("Anna", &long, &format!("Anna/{}", "报".repeat(60))),
+        ] {
+            let plan = new_folders(&[shared(1, owner, label)]).unwrap();
+            let expected = Path::new("Shared with me").join(folder);
+            assert_eq!(plan[0].relative_path, expected);
+            crate::validate_local_relative(&expected).unwrap();
+        }
+        // Two that Windows or macOS takes for one get two folders.
+        let two = [shared(1, "Анна", "ОТЧЁТ"), shared(2, "АННА", "отчёт")];
+        let plan = new_folders(&two).unwrap();
+        assert!(!crate::is_same_place(
+            &plan[0].relative_path,
+            &plan[1].relative_path
+        ));
+    }
+
+    /// As the server names them: only the private workspace is called "My files".
+    #[test]
+    fn a_workspace_of_ones_own_has_its_name_whatever_came_first() {
+        let own = |number: usize, label: &str| SyncRoot {
+            id: format!("workspace:{number}"),
+            kind: SyncRootKind::Workspace,
+            role: SyncRootRole::Owner,
+            root_file_id: None,
+            grant_id: None,
+            ..shared(number, "Anna", label)
+        };
+        let base = Path::new("/Drive");
+        let add = |state: &mut DesktopState, root: &SyncRoot, folder: Option<&str>| {
+            let plan = plan_selected_root_location(state, root, base).unwrap();
+            let folder = folder.map_or(plan.relative_path, PathBuf::from);
+            let pair = SyncPair {
+                workspace_id: root.workspace_id.clone(),
+                remote_root_id: root.root_file_id.clone(),
+                local_root: base.join(&folder),
+                ..pair()
+            };
+            state.configure_pair(pair.clone()).unwrap();
+            state.record_sync_root(&pair, root.clone()).unwrap();
+            folder.to_str().unwrap().to_string()
+        };
+        let (mine, team) = (own(1, "My files"), own(2, "Team files"));
+        for (first, second) in [(&mine, &team), (&team, &mine)] {
+            let mut state = DesktopState::default();
+            for root in [first, second] {
+                assert_eq!(add(&mut state, root, None), root.label);
+            }
+            // Renamed in Drive, both keep their folders.
+            for root in [first, second] {
+                let mut renamed = root.clone();
+                renamed.label = "Other".to_string();
+                let plan = plan_selected_root_location(&state, &renamed, base).unwrap();
+                assert_eq!(plan.relative_path, Path::new(&root.label));
+            }
+        }
+        // The folder that 0.1.17 gave the other workspace stays, and nothing goes in it.
+        let mut state = DesktopState::default();
+        add(&mut state, &team, Some("My files"));
+        let all = plan_local_root_locations(&state, &[team.clone(), mine.clone()], base).unwrap();
+        assert_eq!(all.len(), 1, "{all:?}");
+        let folder = add(&mut state, &mine, None);
+        assert_eq!(all[0].relative_path, Path::new(&folder));
+        assert!(folder.starts_with("My files ("), "{folder}");
+        let plan = plan_selected_root_location(&state, &team, base).unwrap();
+        assert_eq!(plan.relative_path, Path::new("My files"));
+        // The folder of everything that is shared is no location.
+        let folder = add(&mut state, &own(3, "shared with ME"), None);
+        assert!(folder.starts_with("shared with ME ("), "{folder}");
+        assert_eq!(add(&mut state, &own(4, "..."), None).split(' ').count(), 3);
+    }
+
+    /// Up to 0.1.17 every folder with such a name was called "Shared root".
+    #[test]
+    fn a_location_keeps_the_folder_that_it_has() {
+        let base = Path::new("/Drive");
+        let connected = shared(1, "Анна", "Счета");
+        let mut state = DesktopState::default();
+        let pair = SyncPair {
+            workspace_id: connected.workspace_id.clone(),
+            remote_root_id: connected.root_file_id.clone(),
+            local_root: base.join("Shared with me/Shared root/Shared root"),
+            ..pair()
+        };
+        state.configure_pair(pair.clone()).unwrap();
+        state.record_sync_root(&pair, connected.clone()).unwrap();
+        state
+            .reconcile_sync_roots(std::slice::from_ref(&connected), Utc::now())
+            .unwrap();
+        let plan = plan_selected_root_location(&state, &connected, base).unwrap();
+        let folder = Path::new("Shared with me/Shared root/Shared root");
+        assert_eq!(plan.relative_path, folder);
+        assert_eq!(state.pair.as_ref().unwrap().local_root, pair.local_root);
+
+        let other = shared(2, "Анна", "Планы");
+        let plan = plan_selected_root_location(&state, &other, base).unwrap();
+        assert_eq!(plan.relative_path, Path::new("Shared with me/Анна/Планы"));
     }
 
     #[test]

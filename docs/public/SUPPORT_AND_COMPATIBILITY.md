@@ -10,12 +10,12 @@ and evaluation.
 | --- | --- | --- |
 | Server | One self-hosted Linux x86-64 server managed with systemd. | Use the authenticated release package and follow [First install](FIRST_INSTALL.md). The host needs standard installer tools and a compatible system runtime. Keep the server on loopback behind an HTTPS reverse proxy that you administer. |
 | Browser app | File management, previews, guest links, guest uploads, account security, backups, and server administration. | Files are server-readable to support these features. Encrypt locally before upload when you want to keep a payload confidential from the host. |
-| Desktop sync | Multiple independent server/account connections, including distinct accounts on the same server, with up to 100 accessible roots per connection. | Give each connection a dedicated empty ordinary local base folder through **Browse…**. Manage its sign-in, folder, settings, and removal from its server details. |
-| Desktop preferences and history | Shared appearance and launch preferences, default and per-connection sync check intervals, clickable local folder paths, and combined History with filters, search, and paging. | Save app preferences on first launch, then use **Servers → Add server**. Renew sign-in with the current server password; enter a second factor when requested. |
+| Desktop sync | Multiple independent server/account connections, including distinct accounts on the same server, with up to 100 locations for each. | Give each connection a dedicated empty ordinary local base folder through **Browse…**. Manage its sign-in, folder, settings, and removal from its server details. |
+| Desktop preferences and history | Shared appearance and launch preferences, how often to check for changes, for the app and for each server, clickable local folder paths, and combined History with filters, search, and paging. | Save the app settings on first launch, then use **Servers → Add server**. Sign in again with the current server password; enter a second factor when requested. |
 | Windows desktop | The shared desktop application has an NSIS package for Windows x86-64. | Verify the signed release installer against its release manifest and publisher identity. |
 | macOS desktop | The shared desktop application has macOS arm64 package, signing, notarization, and updater routes. | Use only a Developer-ID-signed, notarized, and stapled release package. |
 | Linux desktop | The shared desktop application has Linux x86-64 AppImage/Debian package and updater routes. | Use a signed release package on a system with glibc 2.39 or newer (Ubuntu 24.04, Debian 13, or newer), with GTK 3, WebKitGTK 4.1, an AppIndicator tray runtime, and a Secret Service desktop session. |
-| Human sharing | Account/group Viewer or Editor grants, an explicit administrator-controlled Everyone policy, guest links, upload drops, owner/recipient views, and scoped desktop roots preserve one canonical file entity. | Item grants authorize the shared item; workspace membership supplies workspace and WebDAV access. Revocation stops future server access and retains bytes already downloaded to recipient devices. |
+| Human sharing | Account/group Viewer or Editor grants, an explicit administrator-controlled Everyone policy, guest links, upload drops, owner/recipient views, and shared locations in the desktop app preserve one canonical file entity. | Item grants authorize the shared item; workspace membership supplies workspace and WebDAV access. Revocation stops future server access and retains bytes already downloaded to recipient devices. |
 | WebDAV and adapters | Nested WebDAV, a limited Google Drive API subset, and office-provider handoff routes are included. | Use the routes and supported operations described in [API.md](API.md). |
 | Hosted mode | Optional administrator-provisioned tenant metadata is available on the self-hosted server. | Administrators provision tenant access. |
 
@@ -50,7 +50,7 @@ and evaluation.
 - The initial desktop targets are Windows x86-64, macOS arm64, and Linux
   x86-64 with the required runtime APIs. Follow the platform installation guide
   to verify the signed package and configure the required runtime.
-- Keep local sync roots on ordinary local filesystems. The client deliberately
+- Keep the local folders on ordinary local filesystems. The client deliberately
   rejects or reviews symbolic links, reparse points, hard links, and ambiguous
   paths, keeping ordinary files as the sync inputs.
 

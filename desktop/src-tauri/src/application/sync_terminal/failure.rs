@@ -41,7 +41,7 @@ pub(crate) fn persist_terminal_failure(
         runtime.save()?;
         return Ok(TerminalFailure::Offline);
     }
-    runtime.coordinator.record_error(error.to_string());
+    runtime.coordinator.record_error(error.for_person());
     runtime.save()?;
     Ok(TerminalFailure::Persistent(error))
 }

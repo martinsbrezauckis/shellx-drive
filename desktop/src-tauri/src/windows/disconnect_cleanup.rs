@@ -5,9 +5,9 @@ use super::*;
 #[path = "disconnect_cleanup/local.rs"]
 mod local;
 pub(crate) use local::{
-    complete_local_cleanup_with_finalizer, complete_pending_local_cleanup,
-    persist_disconnect_cleanup_intent, resume_disconnected_local_cleanup, scoped_credential_slots,
-    DISCONNECT_CLEANUP_PENDING_ERROR,
+    clean_disconnected_folder, complete_local_cleanup_with_finalizer,
+    complete_pending_local_cleanup, persist_disconnect_cleanup_intent,
+    resume_disconnected_local_cleanup, scoped_credential_slots, DISCONNECT_CLEANUP_PENDING_ERROR,
 };
 
 pub(crate) async fn disconnect_impl(

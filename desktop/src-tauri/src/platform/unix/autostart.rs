@@ -13,6 +13,8 @@ use std::{
 use directories::BaseDirs;
 use shellx_drive_desktop_core::{DesktopError, Result as CoreResult};
 
+use crate::application::background::STARTED_AT_LOGIN;
+
 #[cfg(target_os = "macos")]
 const AUTOSTART_FILE: &str = "com.shellx.drive.desktop.plist";
 #[cfg(target_os = "linux")]
@@ -118,14 +120,16 @@ fn autostart_contents_for(executable: &Path) -> CoreResult<String> {
         }
         let argument = argument.replace('\\', "\\\\");
         Ok(format!(
-            "[Desktop Entry]\nType=Application\nName=ShellX Drive\nExec=\"{argument}\"\nX-GNOME-Autostart-enabled=true\n{AUTOSTART_OWNERSHIP_MARKER}\n"
+            "[Desktop Entry]\nType=Application\nName=ShellX Drive\nExec=\"{argument}\" {STARTED_AT_LOGIN}\nX-GNOME-Autostart-enabled=true\n{AUTOSTART_OWNERSHIP_MARKER}\n"
         ))
     }
     #[cfg(target_os = "macos")]
     {
         let executable = xml_escape(executable);
+        // Without AbandonProcessGroup launchd ends the app that starts itself
+        // again after an update, because the first one has ended.
         Ok(format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.shellx.drive.desktop</string><key>ProgramArguments</key><array><string>{executable}</string></array><key>RunAtLoad</key><true/>{AUTOSTART_OWNERSHIP_MARKER}</dict></plist>\n"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>com.shellx.drive.desktop</string><key>ProgramArguments</key><array><string>{executable}</string><string>{STARTED_AT_LOGIN}</string></array><key>RunAtLoad</key><true/><key>AbandonProcessGroup</key><true/>{AUTOSTART_OWNERSHIP_MARKER}</dict></plist>\n"
         ))
     }
 }
@@ -298,6 +302,10 @@ fn xml_escape(value: &str) -> String {
 #[cfg(test)]
 #[path = "autostart/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "autostart/older_version_tests.rs"]
+mod older_version_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "autostart/linux_exec_tests.rs"]

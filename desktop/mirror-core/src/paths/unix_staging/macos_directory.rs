@@ -1,7 +1,7 @@
 //! Open private directories through pinned, no-follow parent descriptors.
 
 use std::{
-    ffi::{CStr, CString, OsStr},
+    ffi::{CString, OsStr},
     fs,
     os::{
         fd::{AsRawFd, FromRawFd},
@@ -12,7 +12,7 @@ use std::{
 
 use crate::{DesktopError, Result};
 
-use super::{macos_acl, validate_owner_private};
+use super::{disk_keeps_nothing_private, is_owner_private, macos_acl};
 
 const DIRECTORY_FLAGS: libc::c_int =
     libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW;
@@ -52,9 +52,7 @@ pub(super) fn open_directory(path: &Path) -> Result<fs::File> {
 }
 
 pub(in crate::paths) fn validate_private_directory(path: &Path) -> Result<()> {
-    let directory = open_directory(path)?;
-    validate_owner_private(&directory.metadata()?, path, true)?;
-    macos_acl::validate(&directory)
+    super::validate_open_directory(&open_directory(path)?, path)
 }
 
 pub(in crate::paths) fn create_private_directory(path: &Path) -> Result<()> {
@@ -83,7 +81,9 @@ pub(in crate::paths) fn create_private_directory(path: &Path) -> Result<()> {
     let directory =
         from_fd(unsafe { libc::openat(parent.as_raw_fd(), leaf.as_ptr(), DIRECTORY_FLAGS) })?;
     let before = directory.metadata()?;
-    validate_owner_private(&before, path, true)?;
+    if !is_owner_private(&before) {
+        return Err(disk_keeps_nothing_private(path));
+    }
     if before.dev() != created.st_dev as u64
         || before.ino() != created.st_ino
         || before.nlink() == 0
@@ -93,7 +93,8 @@ pub(in crate::paths) fn create_private_directory(path: &Path) -> Result<()> {
         ));
     }
     ensure_empty(&directory)?;
-    macos_acl::clear(&directory)?;
+    // A disk without these entries refuses this.
+    macos_acl::clear(&directory).map_err(|_| disk_keeps_nothing_private(path))?;
     let after = directory.metadata()?;
     if (
         before.dev(),
@@ -113,8 +114,7 @@ pub(in crate::paths) fn create_private_directory(path: &Path) -> Result<()> {
         ));
     }
     ensure_empty(&directory)?;
-    validate_owner_private(&after, path, true)?;
-    macos_acl::validate(&directory)?;
+    macos_acl::validate(&directory).map_err(|_| disk_keeps_nothing_private(path))?;
     let current = open_directory(path)?.metadata()?;
     if current.dev() != before.dev() || current.ino() != before.ino() {
         return Err(DesktopError::UnsafePath(
@@ -125,38 +125,10 @@ pub(in crate::paths) fn create_private_directory(path: &Path) -> Result<()> {
 }
 
 fn ensure_empty(directory: &fs::File) -> Result<()> {
-    // fdopendir owns this duplicate; the admitted directory FD stays retained.
-    let duplicate = unsafe { libc::dup(directory.as_raw_fd()) };
-    if duplicate < 0 {
-        return Err(DesktopError::Io(std::io::Error::last_os_error()));
+    if !super::names_in_folder(directory)?.is_empty() {
+        return Err(DesktopError::UnsafePath(
+            "new private staging directory is not empty".into(),
+        ));
     }
-    let stream = unsafe { libc::fdopendir(duplicate) };
-    if stream.is_null() {
-        let error = std::io::Error::last_os_error();
-        unsafe { libc::close(duplicate) };
-        return Err(DesktopError::Io(error));
-    }
-    let result = (|| {
-        unsafe { libc::rewinddir(stream) };
-        loop {
-            unsafe { *libc::__error() = 0 };
-            let entry = unsafe { libc::readdir(stream) };
-            if entry.is_null() {
-                let error = std::io::Error::last_os_error();
-                return if error.raw_os_error() == Some(0) {
-                    Ok(())
-                } else {
-                    Err(DesktopError::Io(error))
-                };
-            }
-            let entry_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-            if entry_name != b"." && entry_name != b".." {
-                return Err(DesktopError::UnsafePath(
-                    "new private staging directory is not empty".into(),
-                ));
-            }
-        }
-    })();
-    unsafe { libc::closedir(stream) };
-    result
+    Ok(())
 }

@@ -1,44 +1,26 @@
 //! Linux polling and reconciliation command admission.
 
 mod polling;
-mod recovery;
-mod restore;
-mod review_execution;
 pub(crate) mod reviews;
 
-use polling::effective_poll_interval;
 pub(crate) use polling::start_polling;
 pub(super) use polling::stop_polling;
-use recovery::*;
-use review_execution::*;
 
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
-
-use chrono::Utc;
-use shellx_drive_desktop_core::{
-    ensure_private_staging_directory, ensure_reviewed_item_is_restorable, ensure_tree_has_no_links,
-    inspect_local_tree, resolve_review_decision, review_confirmation_fingerprint,
-    reviewed_local_subtree_matches_baseline, reviewed_remote_subtree_matches_baseline,
-    sync_pair_id, trashed_remote_response_matches, ActivityEntry, DesktopError,
-    Result as CoreResult, ReviewDecision, ReviewItem, SyncPair,
-};
+use shellx_drive_desktop_core::{DesktopError, Result as CoreResult};
 use tauri::{AppHandle, Manager, State};
 
+pub(super) use crate::application::commands::present_error;
 use crate::application::{
     connections::ConnectionManager,
-    invalidate_pending_confirmation,
     sync_terminal::failure::{persist_terminal_failure, TerminalFailure},
+    unix_sync::reconcile_all_roots,
     DesktopView, Runtime,
 };
 
 use super::{
-    reconcile, roots,
+    roots,
     shell::{notify_actionable, update_tray},
 };
-use all_roots::reconcile_all_roots;
-
-mod all_roots;
 
 #[tauri::command]
 pub(super) async fn sync_now(
@@ -78,7 +60,7 @@ pub(super) async fn set_paused(
         .map_err(present_error)?;
     crate::application::lifecycle::persist_paused_state(&runtime, paused)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(present_error)?;
     super::shell::update_tray(&app, &runtime);
     Ok(runtime.view())
 }
@@ -124,7 +106,7 @@ async fn run_sync_or_recheck(
         .map_err(present_error)?;
     if scheduled
         && !runtime
-            .sync_check_delay(effective_poll_interval(&manager, runtime))
+            .sync_check_delay(manager.effective_interval(runtime))
             .is_zero()
     {
         return Ok(runtime.view());
@@ -134,6 +116,9 @@ async fn run_sync_or_recheck(
         .require_candidate_recovery_complete()
         .and_then(|()| runtime.ensure_disconnect_cleanup_complete())
         .map_err(present_error)?;
+    if !scheduled {
+        runtime.coordinator.forget_listings();
+    }
     if let Err(error) = roots::refresh_authorized_roots(runtime).await {
         if matches!(error, DesktopError::SyncAlreadyRunning) {
             return Err(present_error(error));
@@ -178,8 +163,4 @@ fn settle(
     update_tray(app, runtime);
     notify_actionable(app, runtime, true);
     Ok(runtime.view())
-}
-
-pub(super) fn present_error(error: DesktopError) -> String {
-    error.to_string()
 }

@@ -4,6 +4,10 @@ use shellx_drive_desktop_core::{ReviewItem, ReviewKind, SyncStatus};
 
 use super::*;
 use crate::application::sync_terminal::failure::{persist_terminal_failure, TerminalFailure};
+#[cfg(unix)]
+use crate::application::unix_sync::story_tests::system;
+#[cfg(windows)]
+use crate::application::windows::story_tests::system;
 
 #[test]
 fn a_missing_folder_turns_the_connection_to_error_and_names_the_folder() {
@@ -29,6 +33,25 @@ fn a_missing_folder_turns_the_connection_to_error_and_names_the_folder() {
 
     std::fs::rename(&moved, &folder).unwrap();
     check().unwrap();
+}
+
+/// It is there, so nobody has to look for it, and its own pass says what is wrong. The
+/// other locations of this server go on, and those of the other servers.
+#[test]
+fn a_folder_that_may_not_be_opened_is_not_missing() {
+    let harness = Harness::fresh();
+    harness.preferences();
+    let id = harness.add("Work", "work@example.test");
+    let folder = harness.pair(&id, "work@example.test", "work");
+    let other = harness.add("Home", "home@example.test");
+    harness.pair(&other, "home@example.test", "home");
+    system::close(&folder);
+    let checked = [&id, &other].map(|id| {
+        let runtime = harness.manager.resolve(Some(id)).unwrap();
+        tauri::async_runtime::block_on(harness.manager.validate_connection_folders(&runtime))
+    });
+    system::open(&folder);
+    assert!(checked.iter().all(Result::is_ok), "{checked:?}");
 }
 
 #[test]

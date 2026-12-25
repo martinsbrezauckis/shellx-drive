@@ -8,13 +8,32 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::{windows_paths_equal_ignore_case, LocalTreeInspection, SyncRun};
+use crate::{inspect_remote_paths, is_same_place, LocalTreeInspection, SyncRun};
+
+#[path = "known_files.rs"]
+mod known_files;
+#[path = "open_questions.rs"]
+mod open_questions;
 
 /// One version of a file, or a folder by its identity on the disk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Node {
     Folder(u8),
     File(u32),
+}
+
+impl Node {
+    fn body(&self) -> Option<u32> {
+        match self {
+            Self::File(body) => Some(*body),
+            Self::Folder(_) => None,
+        }
+    }
+}
+
+/// Files of different content can have one size.
+fn size_of(body: u32) -> u64 {
+    u64::from(body % 4)
 }
 
 #[derive(Clone, Debug)]
@@ -58,7 +77,25 @@ struct World {
     denies: bool,
     /// The next pass ends after this many steps, and this happens just then.
     ends_after: Option<(usize, End)>,
+    /// Every action of this item fails.
+    refused: Option<(&'static str, Refusal)>,
+    /// Files and folders that the scan cannot list, by body and by folder.
+    unread: BTreeMap<u32, LocalIssueKind>,
+    shut: BTreeMap<u8, LocalIssueKind>,
+    /// Folders that the app may not know any more: they could not be listed at some
+    /// time, or it was killed when it had just uploaded them as new ones.
+    unknown: BTreeSet<u8>,
+    /// Files that it had just downloaded then.
+    unnoted: BTreeSet<u32>,
+    /// How many bytes one pass may bring down, and up.
+    room: Option<u64>,
+    /// Items that were trashed in Drive at some time.
+    was_trashed: BTreeSet<String>,
     meanwhile: Vec<fn(&mut World)>,
+    /// What the app knows of the files here, when it does not read them in each pass.
+    remembered: Option<known_files::Remembered>,
+    /// The item that a body was written over here.
+    edited: BTreeMap<u32, String>,
     /// The item of each body and of each folder on the disk.
     bodies: BTreeMap<u32, String>,
     folders: BTreeMap<u8, String>,
@@ -66,7 +103,7 @@ struct World {
     /// renamed or moved here, and what they deleted here together with which
     /// others. Only then may something come back unasked.
     changed_there: BTreeSet<String>,
-    renamed_here: BTreeSet<String>,
+    renamed_here: BTreeMap<String, BTreeSet<String>>,
     deleted_here: BTreeMap<String, BTreeSet<String>>,
     trace: Vec<String>,
 }
@@ -82,6 +119,18 @@ enum End {
     Failed,
     /// A folder or file is not where it was when the pass began.
     Vanished,
+    /// The app is killed in the middle of a step: it is done, on the disk or in
+    /// Drive, and nobody has noted it.
+    Torn,
+    /// The app is killed after these steps. It saves only now and then, so all of them
+    /// are forgotten, apart from what had to be saved before a step could begin.
+    Unsaved,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Refusal {
+    Open,
+    Drive,
 }
 
 impl World {
@@ -125,11 +174,20 @@ impl World {
             asked: 0,
             denies: false,
             ends_after: None,
+            refused: None,
+            unread: BTreeMap::new(),
+            shut: BTreeMap::new(),
+            unknown: BTreeSet::new(),
+            unnoted: BTreeSet::new(),
+            room: None,
+            was_trashed: BTreeSet::new(),
             meanwhile: Vec::new(),
+            remembered: None,
+            edited: BTreeMap::new(),
             bodies: BTreeMap::new(),
             folders: BTreeMap::new(),
             changed_there: BTreeSet::new(),
-            renamed_here: BTreeSet::new(),
+            renamed_here: BTreeMap::new(),
             deleted_here: BTreeMap::new(),
             trace: Vec::new(),
         };
@@ -161,6 +219,13 @@ impl World {
             homes: self.homes.clone(),
             moved: self.moved.clone(),
             meanwhile: self.meanwhile.clone(),
+            remembered: self.remembered.as_ref().map(|files| files.after_a_start()),
+            unread: self.unread.clone(),
+            shut: self.shut.clone(),
+            unknown: self.unknown.clone(),
+            unnoted: self.unnoted.clone(),
+            was_trashed: self.was_trashed.clone(),
+            edited: self.edited.clone(),
             bodies: self.bodies.clone(),
             folders: self.folders.clone(),
             changed_there: self.changed_there.clone(),
@@ -238,7 +303,8 @@ impl World {
             .filter(|(other, row)| *other != id && row.live());
         parent.is_none_or(live)
             && !others.any(|(_, row)| {
-                row.parent.as_deref() == parent && row.name.eq_ignore_ascii_case(name)
+                row.parent.as_deref() == parent
+                    && is_same_place(Path::new(&row.name), Path::new(name))
             })
     }
 
@@ -259,10 +325,12 @@ impl World {
     }
 
     fn trash_row(&mut self, id: &str) {
+        self.changes(id);
         let ids = self.drive.keys().filter(|below| self.is_below(below, id));
         for below in ids.cloned().collect::<Vec<_>>() {
             let row = self.drive.get_mut(&below).unwrap();
             if row.live() {
+                self.was_trashed.insert(below.clone());
                 self.changed_there.insert(below);
                 (row.trash, row.revision) = (Some(id.to_string()), row.revision + 1);
             }
@@ -288,7 +356,15 @@ impl World {
     /// The item in Drive that this one came from.
     fn item(&self, node: Node) -> Option<String> {
         match node {
-            Node::Folder(folder) => self.folders.get(&folder).cloned(),
+            // Or the one that the app took it for.
+            Node::Folder(folder) => self.folders.get(&folder).cloned().or_else(|| {
+                let identity = Some(self.identity(folder));
+                let baseline = self.run.snapshot().baseline;
+                let mut known = baseline.into_iter();
+                known
+                    .find(|(_, saved)| saved.directory_identity == identity)
+                    .map(|(id, _)| id)
+            }),
             Node::File(body) => self.bodies.get(&body).cloned(),
         }
     }
@@ -300,8 +376,14 @@ impl World {
         let Some(id) = id.filter(|id| !self.drive[*id].live()) else {
             return true;
         };
+        if self.unnoted.contains(&body) {
+            return true;
+        }
         let mut renamed = self.renamed_here.iter();
-        renamed.any(|renamed| self.is_below(id, renamed) && !self.drive[renamed].live())
+        renamed.any(|(renamed, inside)| {
+            let trashed = !self.drive[renamed].live() || self.was_trashed.contains(renamed);
+            trashed && (inside.contains(id) || self.is_below(id, renamed))
+        })
     }
 
     /// A deleted item comes back unasked only when Drive changed it, or an item
@@ -320,7 +402,7 @@ impl World {
     fn has_room_here(&self, path: &Path) -> bool {
         let parent = path.parent().unwrap();
         let mut others = self.here.keys().filter(|other| *other != path);
-        !others.any(|other| windows_paths_equal_ignore_case(other, path))
+        !others.any(|other| is_same_place(other, path))
             && (parent.as_os_str().is_empty()
                 || matches!(self.here.get(parent), Some(Node::Folder(_))))
     }
@@ -328,13 +410,21 @@ impl World {
     /// A person finds an item by its name in any case.
     fn shown_here(&self, name: &str) -> Option<String> {
         let mut all = self.here.keys();
-        let shown = all.find(|path| windows_paths_equal_ignore_case(path, Path::new(name)))?;
+        let shown = all.find(|path| is_same_place(path, Path::new(name)))?;
         Some(shown.to_string_lossy().into_owned())
+    }
+
+    /// A person picks a name that nothing has.
+    fn put_aside(&mut self, path: &str, name: &str) {
+        let taken = |name: &String| self.shown_here(name).is_some();
+        let mut names = (1..).map(|count| format!("{name}{}", "+".repeat(count - 1)));
+        let free = names.find(|name| !taken(name)).unwrap();
+        self.rename_here(path, &free);
     }
 
     fn rename_here(&mut self, from: &str, to: &str) {
         let (from, to) = (Path::new(from), Path::new(to));
-        let only_case = windows_paths_equal_ignore_case(from, to);
+        let only_case = is_same_place(from, to);
         let room = only_case || self.has_room_here(to);
         if !self.here.contains_key(from) || self.here.contains_key(to) || !room {
             return;
@@ -343,7 +433,15 @@ impl World {
             if from.parent() != to.parent() {
                 self.moved.insert(id.clone());
             }
-            self.renamed_here.insert(id);
+            let inside = self.items_in(from);
+            self.renamed_here.entry(id).or_default().extend(inside);
+        }
+        // A folder that the app made or took over just before it was killed is a new
+        // one to it, and what is in it goes along into that new one.
+        let known = self.item(self.here[from]);
+        let known = known.is_some_and(|id| self.run.snapshot().baseline.contains_key(&id));
+        if self.changing && !known {
+            self.moved.extend(self.items_in(from));
         }
         for (path, node) in self.subtree(from) {
             self.here.remove(&path);
@@ -363,6 +461,8 @@ impl World {
             let body = self.body();
             if let Some(Node::File(before)) = self.here.insert(path.into(), Node::File(body)) {
                 self.put_away.insert(before);
+                let item = self.bodies.get(&before).or(self.edited.get(&before));
+                self.edited.extend(item.cloned().map(|item| (body, item)));
             }
         }
     }
@@ -395,13 +495,20 @@ impl World {
 
     fn delete_here(&mut self, path: &str) {
         let inside = self.subtree(Path::new(path)).into_iter();
-        let together = inside.filter_map(|(_, node)| self.item(node));
-        let mut together = together.collect::<BTreeSet<_>>();
+        let gone = inside.filter_map(|(_, node)| self.item(node));
+        let mut gone = gone.collect::<BTreeSet<_>>();
         let before = self.deleted_here.keys();
-        let before = before.filter(|id| together.iter().any(|folder| self.is_below(id, folder)));
-        together.extend(before.cloned().collect::<Vec<_>>());
-        for id in together.iter().filter(|_| self.changing) {
-            self.deleted_here.insert(id.clone(), together.clone());
+        let before = before.filter(|id| gone.iter().any(|folder| self.is_below(id, folder)));
+        gone.extend(before.cloned().collect::<Vec<_>>());
+        // What was deleted before and was just coming back still belongs to that
+        // deletion. So does what its folder in Drive was deleted with.
+        let around = gone.iter().flat_map(|id| self.around(id));
+        let around = around.collect::<BTreeSet<_>>();
+        let before = around.iter().filter_map(|id| self.deleted_here.get(id));
+        let mut together = before.flatten().cloned().collect::<BTreeSet<_>>();
+        together.extend(gone.iter().cloned());
+        for id in gone.into_iter().filter(|_| self.changing) {
+            self.deleted_here.insert(id, together.clone());
         }
         for (path, node) in self.subtree(Path::new(path)) {
             self.here.remove(&path);
@@ -414,6 +521,11 @@ impl World {
                 self.put_away.insert(body);
             }
         }
+    }
+
+    fn items_in(&self, root: &Path) -> Vec<String> {
+        let inside = self.subtree(root).into_iter();
+        inside.filter_map(|(_, node)| self.item(node)).collect()
     }
 
     fn subtree(&self, root: &Path) -> Vec<(PathBuf, Node)> {
@@ -434,27 +546,66 @@ impl World {
             },
             revision: row.revision,
             content_hash: row.file.map(|body| body.to_string()),
-            size_bytes: row.file.map(|_| 1),
+            size_bytes: row.file.map(size_of),
             trashed: false,
         })
         .collect()
     }
 
     fn scan(&self) -> LocalTreeInspection {
-        let entries = self.here.iter().map(|(path, node)| match node {
-            Node::Folder(folder) => LocalEntry::directory(path, self.identity(*folder)),
-            Node::File(body) => local_at(&path.to_string_lossy(), &body.to_string(), 1),
-        });
-        LocalTreeInspection {
-            entries: entries.collect(),
-            issues: Vec::new(),
+        let mut scan = LocalTreeInspection::default();
+        for (path, node) in &self.here {
+            let kind = match node {
+                Node::Folder(folder) => self.shut.get(folder).copied(),
+                Node::File(body) => self.unread.get(body).copied(),
+            };
+            let mut issues = scan.issues.iter();
+            if issues.any(|issue: &LocalPathIssue| path.starts_with(&issue.path)) {
+                continue;
+            }
+            match (kind, node) {
+                (Some(kind), _) => scan.issues.push(LocalPathIssue {
+                    path: path.clone(),
+                    reason: "it cannot be listed".to_string(),
+                    kind,
+                    is_file: matches!(node, Node::File(_)) && kind != LocalIssueKind::NotAFile,
+                    size_bytes: node.body().map(size_of),
+                    content_hash: node
+                        .body()
+                        .filter(|_| kind == LocalIssueKind::Name)
+                        .map(|body| body.to_string()),
+                }),
+                (None, Node::Folder(folder)) => {
+                    let entry = LocalEntry::directory(path, self.identity(*folder));
+                    scan.entries.push(entry);
+                }
+                (None, Node::File(body)) => scan.entries.push(local_at(
+                    &path.to_string_lossy(),
+                    &body.to_string(),
+                    size_of(*body),
+                )),
+            }
         }
+        scan
+    }
+
+    fn something_is_open(&self) -> bool {
+        let held = self.shut.values().any(|kind| *kind == LocalIssueKind::Open);
+        !self.unread.is_empty() || held
+    }
+
+    /// Whether the scan lists everything that is here.
+    fn is_listed(&self, root: &Path) -> bool {
+        let issues = self.scan().issues;
+        !issues.iter().any(|issue| issue.path.starts_with(root))
+    }
+
+    fn paths_there(&self) -> BTreeMap<String, PathBuf> {
+        inspect_remote_paths(&self.listing(), None).unwrap().paths
     }
 
     fn drive_id(&self, path: &Path) -> Option<String> {
-        let listing = self.listing();
-        let paths = map_remote_paths(&listing, None).unwrap();
-        paths
+        self.paths_there()
             .into_iter()
             .find(|(_, at)| at == path)
             .map(|(id, _)| id)
@@ -469,7 +620,19 @@ impl World {
         };
         let parent = action.item().parent().unwrap().to_path_buf();
         let top = parent.as_os_str().is_empty();
-        run.begin_item(action).unwrap();
+        if let SyncAction::EnsureLocalDirectory { .. }
+        | SyncAction::Download { .. }
+        | SyncAction::MoveLocal { .. }
+        | SyncAction::WriteRemoteConflictCopy { .. } = action
+        {
+            // The folder here is the one that the plan meant.
+            let target = run.target_folder(action.item()).unwrap();
+            let here = |folder: &Path| match self.here[folder] {
+                Node::Folder(folder) => Ok(self.identity(folder)),
+                Node::File(_) => panic!("a file is around {action:?}"),
+            };
+            target.require_here(action.item(), here).unwrap();
+        }
         match action {
             SyncAction::EnsureLocalDirectory {
                 remote_id,
@@ -508,6 +671,8 @@ impl World {
                     download_precondition_matches(precondition, current.as_ref()),
                     "{action:?}"
                 );
+                let there = self.here.contains_key(relative_path);
+                assert_eq!(there, current.is_some(), "unseen: {action:?}");
                 assert!(self.may_come_back_here(remote_id), "unasked: {action:?}");
                 self.deleted_here.remove(remote_id);
                 let row = row(remote_id);
@@ -530,11 +695,13 @@ impl World {
                     "{action:?}"
                 );
                 assert!(!self.here.contains_key(to), "occupied: {action:?}");
+                assert!(self.is_listed(from), "unseen: {action:?}");
                 assert!(
                     top || self.here.contains_key(&parent),
                     "no parent for {action:?}"
                 );
                 if let Some(folder) = folder_precondition {
+                    let scan = self.known_scan().entries;
                     assert!(
                         folder_subtree_matches_precondition(folder, from, &scan),
                         "{action:?}"
@@ -557,7 +724,7 @@ impl World {
                 assert_eq!(self.drive_id(from).as_ref(), Some(remote_id), "{action:?}");
                 assert_eq!(self.drive_id(to), None, "occupied: {action:?}");
                 if let Some(folder) = folder_precondition {
-                    let scan = self.scan().entries;
+                    let scan = self.known_scan().entries;
                     assert!(
                         folder_subtree_matches_precondition(folder, to, &scan),
                         "{action:?}"
@@ -587,8 +754,17 @@ impl World {
                 self.add_row(&id, parent.as_deref(), &name, false);
                 if !is_directory {
                     let body = self.body_at(relative_path);
+                    // The copy of a conflict is an ordinary file when the conflict
+                    // has ended.
+                    let copy = name.contains(" (Drive conflict ");
+                    let mut asked = run.state().reviews.iter();
+                    let named = |review: &ReviewItem| {
+                        review.kind == ReviewKind::ContentConflict
+                            && review.relative_path.file_name() == relative_path.file_name()
+                    };
+                    assert!(!asked.any(named), "the conflict is open: {action:?}");
                     assert!(
-                        self.may_come_back_there(body.unwrap()),
+                        copy || self.may_come_back_there(body.unwrap()),
                         "unasked: {action:?}"
                     );
                     self.drive.get_mut(&id).unwrap().file = body;
@@ -614,6 +790,8 @@ impl World {
                 assert_eq!(row.revision, *base_revision, "{action:?}");
                 (row.file, row.revision) = (body, row.revision + 1);
                 self.transfers += 1;
+                let id = remote_id.clone();
+                self.bodies.entry(body.unwrap()).or_insert(id);
                 let updated = self
                     .listing()
                     .into_iter()
@@ -633,7 +811,9 @@ impl World {
                     .parse()
                     .unwrap();
                 assert!(top || self.here.contains_key(conflict_path.parent().unwrap()));
-                self.here.insert(conflict_path.clone(), Node::File(body));
+                let before = self.here.insert(conflict_path.clone(), Node::File(body));
+                // The clock stands still, so a second copy would get the same name.
+                assert_eq!(before, None, "{action:?}");
             }
         }
     }
@@ -660,87 +840,239 @@ impl World {
             let same = saved.kind == "folder" && saved.directory_identity == here;
             assert_eq!(same, *id == there, "another folder for {action:?}: {id}");
         }
+        let target = run.target_folder(action.item()).unwrap();
+        let id = target.id_in_drive(action.item(), None, &self.listing());
+        assert_eq!(id.unwrap().as_ref(), Some(&there), "{action:?}");
         Some(there)
     }
 
-    /// One pass the way every desktop does it. Returns whether both sides were
-    /// found equal, or the reviews that hold the location.
-    fn pass(&mut self) -> std::result::Result<bool, Vec<ReviewItem>> {
+    /// One pass the way every desktop does it: every action of the plan runs
+    /// beside the open questions. Returns whether everything was found equal that
+    /// waits for nobody.
+    fn pass(&mut self) -> bool {
         let coordinator = self.run.clone();
         let mut run = coordinator.begin_run().unwrap();
-        let (listing, local) = (self.listing(), self.scan());
-        let recheck = run.has_active_reviews();
-        let plan = run.plan(&listing, &local, timestamp()).unwrap();
+        let (listing, local) = (self.listing(), self.first_look());
+        // A minute later than the last pass.
+        let now = timestamp() + chrono::Duration::minutes(self.trace.len() as i64);
+        let plan = run.plan(&listing, &local, now).unwrap();
         self.trace.push(format!("{plan:#?}"));
-        let mut complete = false;
-        if recheck {
-            if run.record_recheck_plan(plan, timestamp()) {
-                complete = run
-                    .finish_pass(&listing, &listing, &local, timestamp())
-                    .unwrap();
-            }
-        } else {
-            let held = !plan.reviews.is_empty();
-            let ends = self.ends_after.take();
-            let steps = ends.map_or(usize::MAX, |(steps, _)| steps);
-            for action in plan.actions.iter().take(steps) {
-                if !held || matches!(action, SyncAction::WriteRemoteConflictCopy { .. }) {
-                    run.begin_item(action).unwrap();
-                    self.step(&mut run, &listing, action);
+        run.begin_actions(&plan);
+        let mut limits = crate::SyncPassLimits::default();
+        if let Some(room) = self.room {
+            (limits.max_download_bytes, limits.max_upload_bytes) = (room, room);
+        }
+        let mut budget = crate::SyncCycleBudget::new(limits);
+        run.keep_to_budget(&plan, &listing, &mut budget).unwrap();
+        let ends = self.ends_after.take();
+        let steps = ends.map_or(usize::MAX, |(steps, _)| steps);
+        for action in plan.actions.iter().take(steps) {
+            self.act(&mut run, &listing, action);
+        }
+        let mut torn = None;
+        if let (Some((_, End::Torn)), Some(action)) = (ends, plan.actions.get(steps)) {
+            if run.begin_item(action).unwrap() && self.why_not(&run, action).is_none() {
+                torn = Some(run.state().clone());
+                let before = self.listing();
+                if let SyncAction::UploadExisting { remote_id, .. } = action {
+                    // The next plan cannot know whose edit this was. The version
+                    // before it may be only in the history of Drive then.
+                    self.put_away.extend(self.drive[remote_id].file);
                 }
-            }
-            if ends.is_some() {
-                self.changing = true;
-                for change in std::mem::take(&mut self.meanwhile) {
-                    change(self);
+                self.step(&mut run, &listing, action);
+                // What went up looks like a change of somebody else in Drive.
+                let after = self.listing().into_iter();
+                for row in after.filter(|row| !before.contains(row)) {
+                    self.changes(&row.id);
                 }
-                self.changing = false;
-            }
-            if let Some(action) = plan.actions.get(steps).filter(|_| !held) {
-                run.begin_item(action).unwrap();
-                if let Some((_, End::Vanished)) = ends {
-                    let error = std::io::Error::from(std::io::ErrorKind::NotFound);
-                    let error = DesktopError::Io(error);
-                    assert!(run.record_refused_item(&error, &listing, timestamp()));
-                }
-            }
-            if let Some((_, End::Killed | End::Failed)) = ends {
-                // What was recorded so far was saved, and nothing else.
-            } else if held {
-                run.record_reviews(plan.reviews);
-            } else {
-                let (current, local) = (self.listing(), self.scan());
-                complete = run
-                    .finish_pass(&listing, &current, &local, timestamp())
-                    .unwrap();
             }
         }
-        let state = run.state().clone();
-        let reviews = state.reviews.clone();
+        if let Some((_, End::Unsaved)) = ends {
+            let saved = run.saved_at_once.clone();
+            torn = Some(saved.unwrap_or_else(|| self.run.snapshot()));
+        }
+        if ends.is_some() {
+            self.note_unknown_folders(&plan, torn.as_ref().unwrap_or(run.state()));
+            self.changing = true;
+            for change in std::mem::take(&mut self.meanwhile) {
+                change(self);
+            }
+            self.changing = false;
+        }
+        let ends = ends.map(|(_, end)| end);
+        if let Some(End::Vanished) = ends {
+            let mut later = plan.actions.iter().skip(steps);
+            if later.any(|action| run.begin_item(action).unwrap()) {
+                let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+                let error = DesktopError::Io(error);
+                assert!(run.record_refused_item(&error, &listing, timestamp()));
+            }
+        }
+        // Otherwise what was recorded so far was saved, and nothing else.
+        let complete = !matches!(
+            ends,
+            Some(End::Killed | End::Failed | End::Torn | End::Unsaved)
+        ) && {
+            let (current, local) = (self.listing(), self.last_look());
+            run.finish_pass(&listing, &current, &local, timestamp())
+                .unwrap()
+        };
+        if matches!(ends, Some(End::Killed | End::Torn | End::Unsaved)) {
+            // The app starts again and knows nothing of the files.
+            self.remembered = self.remembered.take().map(|files| files.after_a_start());
+        }
+        let state = torn.unwrap_or_else(|| run.state().clone());
+        self.note_unknown_folders(&plan, &state);
+        self.check_deletions(&state);
+        // What the app moved or made in Drive and could not note, because it was killed
+        // or because the old name of another folder is in the way, looks like the work
+        // of somebody else to the next pass. What it did here never does.
+        for action in &plan.actions {
+            if let SyncAction::UploadExisting { remote_id, .. } = action {
+                // And for an edit that it uploaded.
+                let noted = state.baseline.get(remote_id);
+                if noted.is_none_or(|saved| saved.revision != self.drive[remote_id].revision) {
+                    self.changed_there.insert(remote_id.clone());
+                    self.unnoted.extend(self.body_at(action.item()));
+                }
+            }
+            let SyncAction::MoveRemote {
+                remote_id: id, to, ..
+            } = action
+            else {
+                continue;
+            };
+            let noted = state.baseline.get(id);
+            if noted.is_some_and(|saved| saved.relative_path == *to) {
+                continue;
+            }
+            // Only planned: the pass ended before, or it waited.
+            if self.drive_id(to).as_ref() == Some(id) {
+                let left = noted.and_then(|saved| saved.parent_id.clone());
+                let left = left.map(|folder| self.around(&folder));
+                self.changed_there.extend(left.unwrap_or_default());
+                self.changed_there.insert(id.clone());
+            }
+        }
         run.finish_state(state);
-        if reviews.is_empty() {
-            Ok(complete)
-        } else {
-            Err(reviews)
+        complete
+    }
+
+    /// New folders that the app could not note, because it was killed or because the old
+    /// name of another folder is in the way.
+    fn note_unknown_folders(&mut self, plan: &ReconcilePlan, state: &DesktopState) {
+        for action in &plan.actions {
+            let (SyncAction::UploadNew { .. } | SyncAction::EnsureLocalDirectory { .. }) = action
+            else {
+                continue;
+            };
+            let Some(Node::Folder(folder)) = self.here.get(action.item()).copied() else {
+                continue;
+            };
+            let identity = Some(self.identity(folder));
+            let mut noted = state.baseline.values();
+            if !noted.any(|saved| saved.directory_identity == identity) {
+                self.unknown.insert(folder);
+                // One that came from Drive is still empty, so it is any new folder.
+                if action.remote_id().is_some() {
+                    self.folders.remove(&folder);
+                }
+            }
+        }
+    }
+
+    /// One action, unless it waits or fails.
+    fn act(&mut self, run: &mut SyncRun, listing: &[RemoteEntry], action: &SyncAction) {
+        if !run.begin_item(action).unwrap() {
+            return;
+        }
+        let result = match self.why_not(run, action) {
+            Some(error) => Err(error),
+            None => {
+                self.step(run, listing, action);
+                Ok(None)
+            }
+        };
+        run.end_item(result, listing).unwrap();
+    }
+
+    /// Why this action is not done, if there is a reason.
+    fn why_not(&mut self, run: &SyncRun, action: &SyncAction) -> Option<DesktopError> {
+        let obstacle = self.obstacle(run, action);
+        obstacle.or_else(|| {
+            let is_as_planned = self.reads_what_it_needs(action);
+            (!is_as_planned).then_some(DesktopError::ChangedDuringSync)
+        })
+    }
+
+    /// Why Drive or another program refuses this action, if one does.
+    fn obstacle(&self, run: &SyncRun, action: &SyncAction) -> Option<DesktopError> {
+        let (id, why) = self.refused?;
+        let known = run.state().baseline.get(id);
+        let own = action.remote_id() == Some(id)
+            || known.is_some_and(|saved| saved.relative_path == action.item());
+        own.then(|| match why {
+            Refusal::Open => DesktopError::InUse(action.item().to_path_buf()),
+            Refusal::Drive => DesktopError::Server {
+                status: 403,
+                message: "refused".to_string(),
+            },
+        })
+    }
+
+    /// Nobody is asked whether a file was deleted that is here under another name and
+    /// cannot sync. One that took the name of another known one is taken for that one.
+    /// One that was edited as well cannot be told from a new one. What another program has
+    /// open cannot be read, but its size is known.
+    fn check_deletions(&self, state: &DesktopState) {
+        fn known<'a>(state: &'a DesktopState, path: &Path) -> Option<&'a String> {
+            let mut known = state.baseline.iter();
+            let found = known.find(|(_, saved)| saved.relative_path == path);
+            found.map(|(id, _)| id)
+        }
+        // Without those that were settled while the pass ran.
+        let asked = |state: &DesktopState| {
+            let reviews = state.reviews.iter();
+            let reviews = reviews.filter(|review| review.kind == ReviewKind::LocalDeletion);
+            let ids = reviews.filter_map(|review| known(state, &review.relative_path));
+            ids.cloned().collect::<BTreeSet<_>>()
+        };
+        for id in asked(state).difference(&asked(&self.run.snapshot())) {
+            let mut here = self.here.iter();
+            let hidden = here.find(|(path, node)| {
+                let Node::File(body) = node else {
+                    return false;
+                };
+                let item = self.edited.get(body).or(self.bodies.get(body));
+                let unread = self.unread.get(body).is_some_and(|kind| match kind {
+                    LocalIssueKind::NotAFile => false,
+                    LocalIssueKind::Open => {
+                        let saved = state.baseline[id].content_hash.as_ref();
+                        saved.is_some_and(|it| size_of(it.parse().unwrap()) == size_of(*body))
+                    }
+                    _ => state.baseline[id].content_hash == Some(body.to_string()),
+                });
+                (unread || self.is_left(*body)) && item == Some(id) && known(state, path).is_none()
+            });
+            assert_eq!(hidden, None, "asked about the deletion of {id}");
         }
     }
 
     /// Passes until both sides are equal. A person answers what is asked.
     fn settle(&mut self) -> usize {
-        for passes in 1..14 {
-            match self.pass() {
-                Ok(true) => return passes,
-                Ok(false) => {}
-                Err(reviews) => {
-                    self.asked += 1;
-                    // What a person does to answer is a change like any other.
-                    self.changing = true;
-                    self.answer(&reviews);
-                    self.changing = false;
-                }
+        for passes in 1..40 {
+            let complete = self.pass();
+            let state = self.run.snapshot();
+            assert_eq!(state.last_error, None, "a false alarm");
+            if !state.reviews.is_empty() {
+                self.asked += 1;
+                // What a person does to answer is a change like any other.
+                self.changing = true;
+                self.answer(&state.reviews);
+                self.changing = false;
+            } else if complete {
+                return passes;
             }
-            let error = self.run.snapshot().last_error;
-            assert_eq!(error, None, "a false alarm");
         }
         panic!("never settles");
     }
@@ -758,6 +1090,7 @@ impl World {
             ReviewKind::RemoteDeletion => {
                 let saved = saved.expect("a saved item for the buttons");
                 assert!(!self.drive[&saved.remote_id].live());
+                self.reads_all_in(&item.relative_path);
                 let intact = reviewed_local_subtree_matches_baseline(
                     item,
                     &state.baseline,
@@ -770,21 +1103,28 @@ impl World {
                     // a new one when Drive has another one there.
                     let id = saved.remote_id.clone();
                     if !self.restore_row(&id) {
-                        self.rename_here(&path, &format!("{path}-away"));
+                        self.put_aside(&path, &format!("{path}-away"));
                     }
                 }
             }
             ReviewKind::LocalDeletion => {
                 let saved = saved.expect("a saved item for the buttons").clone();
-                reviewed_remote_subtree_matches_baseline(
+                let checked = reviewed_remote_subtree_matches_baseline(
                     item,
                     &state.baseline,
                     None,
                     &self.listing(),
-                )
-                .unwrap();
+                );
+                // While a file that is open keeps a folder from moving, a question in
+                // the other one that takes its name still has the old place. Its
+                // answer is refused, and nothing is done. The same when this pass has
+                // just moved its folder: the next one asks again.
+                if checked.is_err() && (self.something_is_open() || state.work_left) {
+                    return;
+                }
+                checked.unwrap();
                 // Nothing is restored over an item that has the name now.
-                if item.is_directory && !self.here.contains_key(&item.relative_path) {
+                if item.is_directory && self.shown_here(&path).is_none() {
                     let below = state
                         .baseline
                         .values()
@@ -795,7 +1135,13 @@ impl World {
                             Some(body) => Node::File(body),
                             None => self.new_folder(),
                         };
-                        if let Node::Folder(folder) = node {
+                        // One that was moved out before is still the synced one, and
+                        // this is a copy of it.
+                        let is_here = self.here.values().any(|here| {
+                            matches!(here, Node::Folder(_))
+                                && self.item(*here).as_ref() == Some(&entry.remote_id)
+                        });
+                        if let (Node::Folder(folder), false) = (node, is_here) {
                             self.folders.insert(folder, entry.remote_id.clone());
                         }
                         self.deleted_here.remove(&entry.remote_id);
@@ -819,19 +1165,37 @@ impl World {
                     .strip_prefix("ContentConflict:")
                     .unwrap()
                     .to_string();
-                self.rename_here(&mine, &format!("{mine}-mine"));
+                self.put_aside(&mine, &format!("{mine}-mine"));
             }
             ReviewKind::PathConflict => {
                 let text = &item.summary;
                 assert!(
-                    ["ename", "out of there"]
+                    ["ename", "out of there", "account access"]
                         .iter()
                         .any(|word| text.contains(word))
                         && text.ends_with(['.'])
                         && !text.contains("NTFS"),
                     "{text}"
                 );
-                let named = text.split(['\u{201c}', '\u{201d}']).nth(1);
+                let mut names = text.split(['\u{201c}', '\u{201d}']).skip(1).step_by(2);
+                let (named, second) = (names.next(), names.next());
+                if text.contains("cannot be synced") || text.contains("cannot move with") {
+                    // Somebody makes it an ordinary item again.
+                    let item = if text.contains("cannot move with") {
+                        second
+                    } else {
+                        named
+                    };
+                    let known = match self.here.get(Path::new(item.unwrap())) {
+                        Some(Node::Folder(folder)) => self.shut.remove(folder).is_some(),
+                        Some(Node::File(body)) => self.unread.remove(body).is_some(),
+                        None => false,
+                    };
+                    // Or its folder has just moved. The next pass names the new
+                    // place.
+                    assert!(known || state.work_left, "{text}");
+                    return;
+                }
                 if text.contains("may be this folder") {
                     let named = named.unwrap();
                     let folder = self.here[Path::new(named)];
@@ -840,12 +1204,12 @@ impl World {
                     if same && !self.denies {
                         self.rename_here(named, "aside");
                         if let Some(other) = self.shown_here(&path) {
-                            self.rename_here(&other, &format!("{path}-old"));
+                            self.put_aside(&other, &format!("{path}-old"));
                         }
                         let above = item.relative_path.parent().unwrap();
                         if !self.has_room_here(&item.relative_path) {
                             let above = above.to_string_lossy();
-                            self.rename_here(&above, &format!("{above}-old"));
+                            self.put_aside(&above, &format!("{above}-old"));
                             self.make_here(&above);
                         }
                         self.rename_here("aside", &path);
@@ -866,13 +1230,43 @@ impl World {
                     return;
                 }
                 if text.contains("out of there") {
-                    self.rename_here(named.unwrap(), "moved out");
+                    self.put_aside(named.unwrap(), "moved out");
                     return;
                 }
-                let by_name = text.contains("Rename that item") || text.contains("one of the two");
-                let rename = named.filter(|_| by_name).unwrap_or(&path).to_string();
-                let shown = self.shown_here(&rename).expect(text);
-                self.rename_here(&shown, &format!("{rename}-away"));
+                let by_name = [
+                    "Rename that item",
+                    "one of the two",
+                    "deleted in Drive, and here",
+                ];
+                let by_name = by_name.iter().any(|words| text.contains(words));
+                let told = text.split("Rename \u{201c}").nth(1);
+                let told = told.and_then(|text| text.split('\u{201d}').next());
+                let rename = told.or(named.filter(|_| by_name)).unwrap_or(&path);
+                let rename = rename.to_string();
+                match self.shown_here(&rename) {
+                    Some(shown) => self.put_aside(&shown, &format!("{rename}-away")),
+                    // An open file keeps its folder from moving in Drive, and the
+                    // question in it still has the old place.
+                    None => assert!(state.work_left || self.something_is_open(), "{text}"),
+                }
+            }
+            ReviewKind::UnsafePath => {
+                let mut parts = item.id.splitn(3, ':');
+                if parts.next() == Some("remote-path") {
+                    let id = parts.next().unwrap().to_string();
+                    let parent = self.drive[&id].parent.clone();
+                    let mut name = format!("usable {id}");
+                    while !self.has_room(&id, parent.as_deref(), &name) {
+                        name.push('+');
+                    }
+                    self.move_row(&id, parent.as_deref(), &name);
+                    return;
+                }
+                // Somebody makes it an ordinary item again.
+                match self.here[&item.relative_path] {
+                    Node::Folder(folder) => self.shut.remove(&folder).is_some(),
+                    Node::File(body) => self.unread.remove(&body).is_some(),
+                };
             }
             _ => panic!("unexpected review {item:?}"),
         }
@@ -883,11 +1277,33 @@ impl World {
         let mut state = self.run.snapshot();
         state.reviews.retain(|review| review.id != item.id);
         operation.finish_state(state);
+        drop(operation);
+        // Every desktop looks at once at what the answer brought, so that a
+        // restored folder is known before anybody renames it.
+        let mut run = self.run.begin_run().unwrap();
+        let (listing, local) = (self.listing(), self.scan());
+        let plan = run.plan(&listing, &local, timestamp()).unwrap();
+        run.record_recheck_plan(plan, timestamp());
+        let state = run.state().clone();
+        run.finish_state(state);
+    }
+
+    /// Every body is here or in Drive, unless somebody put it away.
+    fn check_bodies(&self) {
+        let there = self.drive.values().filter_map(|row| row.file);
+        let here = self.here.values().filter_map(|node| match node {
+            Node::File(body) => Some(*body),
+            Node::Folder(_) => None,
+        });
+        let kept = there.chain(here).collect::<BTreeSet<_>>();
+        for body in self.written.difference(&kept) {
+            assert!(self.put_away.contains(body), "body {body} is lost");
+        }
     }
 
     /// Both sides are equal, and no body is lost that nobody put away.
     fn check(&self) {
-        let paths = map_remote_paths(&self.listing(), None).unwrap();
+        let paths = self.paths_there();
         let there = paths
             .iter()
             .map(|(id, path)| (path.clone(), self.drive[id].file));
@@ -905,23 +1321,35 @@ impl World {
             there.collect::<BTreeMap<_, _>>(),
             here.collect::<BTreeMap<_, _>>()
         );
-        let kept = self
-            .drive
-            .values()
-            .filter_map(|row| row.file)
-            .collect::<BTreeSet<_>>();
-        for body in self.written.difference(&kept) {
-            assert!(self.put_away.contains(body), "body {body} is lost");
-        }
+        self.check_bodies();
         let homes = self.homes.iter();
         for (id, home) in homes.filter(|(id, _)| !self.moved.contains(*id)) {
+            // A folder that was trashed and then moved here is a new one, and may
+            // have what is in it already when somebody restores the old one.
+            let again = |home: &String| {
+                let moved = self.moved.contains(home) || self.renamed_here.contains_key(home);
+                self.was_trashed.contains(home) && moved
+            };
+            if home.as_ref().is_some_and(again) {
+                continue;
+            }
             assert_eq!(&self.drive[id].parent, home, "{id} is in another folder");
         }
         for (path, node) in &self.here {
             if let Some(id) = self.item(*node).filter(|_| matches!(node, Node::Folder(_))) {
                 let now = self.drive_id(path).expect("a folder on both sides");
                 let known = self.homes.contains_key(&now) && !now.starts_with("new");
-                assert!(now == id || !known, "{id} became {now}");
+                // One that was trashed in Drive meanwhile is a new one then.
+                let Node::Folder(folder) = node else { continue };
+                let trashed = self.was_trashed.contains(&id) || !self.drive[&id].live();
+                // And when the folder with this name was deleted here, another one is
+                // taken for it.
+                let own = |node: &Node| {
+                    matches!(node, Node::Folder(_)) && self.item(*node).as_ref() == Some(&now)
+                };
+                let replaced = !self.here.values().any(own);
+                let forgotten = trashed && (self.unknown.contains(folder) || replaced);
+                assert!(now == id || !known || forgotten, "{id} became {now}");
             }
         }
     }
@@ -1170,7 +1598,13 @@ fn a_change_after_a_pass_settles_like_any_other() {
 #[test]
 fn a_pass_that_ends_anywhere_loses_nothing() {
     let start = World::synced();
-    for end in [End::Killed, End::Failed, End::Vanished] {
+    for end in [
+        End::Killed,
+        End::Failed,
+        End::Vanished,
+        End::Torn,
+        End::Unsaved,
+    ] {
         for steps in 0..5 {
             for (one, two) in [(IN_DRIVE, HERE), (HERE, IN_DRIVE), (IN_DRIVE, IN_DRIVE)] {
                 for first in one {
@@ -1188,7 +1622,13 @@ fn a_pass_that_ends_anywhere_loses_nothing() {
 fn a_first_sync_that_ends_anywhere_loses_nothing() {
     let start = World::listed();
     let nothing = &IN_DRIVE[0];
-    for end in [End::Killed, End::Failed, End::Vanished] {
+    for end in [
+        End::Killed,
+        End::Failed,
+        End::Vanished,
+        End::Torn,
+        End::Unsaved,
+    ] {
         // After its eight steps there is nothing left that could vanish.
         let steps = if matches!(end, End::Vanished) { 8 } else { 9 };
         for steps in 0..steps {
@@ -1199,6 +1639,49 @@ fn a_first_sync_that_ends_anywhere_loses_nothing() {
             }
         }
     }
+}
+
+/// Whatever the app did before it was killed, it did itself. When nobody touches
+/// anything here, every change in Drive is followed as if there had been no kill:
+/// nothing is asked that would not be asked anyway, and nothing changes in Drive.
+#[test]
+fn what_the_app_did_before_a_kill_is_nobodys_work() {
+    let revisions = |world: &World| {
+        let rows = world.drive.iter();
+        let rows = rows.map(|(id, row)| (id.clone(), row.revision));
+        rows.collect::<BTreeMap<_, _>>()
+    };
+    let nothing = &IN_DRIVE[..1];
+    let passes = [
+        (World::listed(), nothing, 9),
+        (World::synced(), IN_DRIVE, 4),
+    ];
+    let mut wrong = Vec::new();
+    for (start, before, most) in passes {
+        for first in before {
+            for second in IN_DRIVE {
+                let names = (first.0, second.0);
+                let mut people = start.copy();
+                people.changing = true;
+                (first.1)(&mut people);
+                (second.1)(&mut people);
+                // Without a kill: with a whole pass between the two changes, and without.
+                let calm = [None, Some(None)].map(|pass| check(&start, &[first, second], pass));
+                let asks = calm.iter().map(|world| world.asked).max().unwrap();
+                let writes = |world: &World| revisions(world) != revisions(&people);
+                let may_write = calm.iter().any(writes);
+                for end in [End::Torn, End::Unsaved] {
+                    for steps in 0..most {
+                        let world = check(&start, &[first, second], Some(Some((steps, end))));
+                        if world.asked > asks || writes(&world) && !may_write {
+                            wrong.push(format!("{names:?} {end:?} {steps} {}", world.asked));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The first pass after the update from 0.1.15, whose Linux folders were saved

@@ -9,14 +9,29 @@ mod all_roots;
 #[path = "coordinator_tests/disconnect.rs"]
 mod disconnect;
 
+#[path = "coordinator_tests/known_files.rs"]
+mod known_files;
+
 #[path = "coordinator_tests/notifications.rs"]
 mod notifications;
 
 #[path = "coordinator_tests/recheck.rs"]
 mod recheck;
 
+#[path = "coordinator_tests/exchange.rs"]
+mod exchange;
+
+#[path = "coordinator_tests/arrivals.rs"]
+mod arrivals;
+
+#[path = "coordinator_tests/share.rs"]
+mod share;
+
 #[path = "coordinator_tests/finish_pass.rs"]
 mod finish_pass;
+
+#[path = "coordinator_tests/items.rs"]
+mod items;
 
 #[test]
 fn durable_intermediate_state_does_not_release_the_reservation() {

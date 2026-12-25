@@ -191,3 +191,22 @@ fn a_new_location_never_uses_a_folder_that_others_can_write_in() {
         add(&base, location).unwrap();
     }
 }
+
+/// An empty folder with the name of a location is a leftover of the app only when
+/// nobody else could have prepared it.
+#[test]
+fn a_folder_that_others_can_change_is_no_leftover() {
+    let fixture = tempfile::tempdir().unwrap();
+    for folder in [FIRST, "Shared with me"] {
+        let base = fixture.path().join(folder);
+        prepared(&base, folder, folder, |_| {});
+        remove_leftovers(&base).unwrap();
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+        prepared(&base, folder, folder, |theirs| {
+            grant(theirs, USERS, "(OI)(CI)M");
+        });
+        let refused = remove_leftovers(&base).unwrap_err().to_string();
+        assert!(refused.contains("other users can change"), "{refused}");
+        assert!(base.join(folder).is_dir());
+    }
+}

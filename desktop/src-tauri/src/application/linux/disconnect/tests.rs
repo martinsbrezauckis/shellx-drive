@@ -60,6 +60,9 @@ fn finish_removal_after(
     change_folder(&root);
     let store = StateStore::new(directory.path().join("state.json"));
     fs::write(store.path(), stuck_state_file(&marker, &root)).unwrap();
+    // It names files of the person.
+    let uploads = directory.path().join("uploads.json");
+    fs::write(&uploads, "{}").unwrap();
 
     let mut state = store.load().unwrap();
     assert!(state.has_pending_disconnect_cleanup());
@@ -75,6 +78,7 @@ fn finish_removal_after(
     )
     .unwrap();
     assert_eq!(credentials_removed, 1);
+    assert!(!uploads.exists());
     assert!(store.load().unwrap().uninstall_cleanup_ready());
     (state, root.join(".shellx-drive-pair.json").exists())
 }

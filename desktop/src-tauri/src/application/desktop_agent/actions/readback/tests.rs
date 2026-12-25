@@ -1,12 +1,11 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::path::PathBuf;
 
 use shellx_drive_desktop_core::{
-    apply_local_path_compatibility_reviews, desktop_agent_enrollment_fingerprint,
-    plan_reconciliation, validate_local_relative, validate_page_result, CredentialStore,
-    DesktopAgentDesktopViewPage, DesktopAgentDesktopViewPageRequest,
+    desktop_agent_enrollment_fingerprint, validate_local_relative, validate_page_result,
+    CredentialStore, DesktopAgentDesktopViewPage, DesktopAgentDesktopViewPageRequest,
     DesktopAgentDesktopViewSection, DesktopAgentResultPayload, DesktopState, FakeCredentialStore,
-    LocalPathIssue, Result as CoreResult, ReviewItem, ReviewKind, StateStore, SyncPair,
-    MAX_DESKTOP_AGENT_PAGE_BYTES,
+    LocalIssueKind, LocalPathIssue, LocalTreeInspection, MirrorCoordinator, Result as CoreResult,
+    ReviewItem, ReviewKind, StateStore, SyncPair, MAX_DESKTOP_AGENT_PAGE_BYTES,
 };
 
 use super::{agent_view_result, pair_row, review_cursor, DesktopAgentPairStatus, Runtime};
@@ -98,11 +97,27 @@ fn long_planner_reviews(escaped: bool) -> Vec<ReviewItem> {
             LocalPathIssue {
                 path,
                 reason: issue.reason,
+                kind: LocalIssueKind::Name,
+                is_file: true,
+                size_bytes: None,
+                content_hash: None,
             }
         })
         .collect::<Vec<_>>();
-    let plan = plan_reconciliation(&BTreeMap::new(), None, &[], &[], chrono::Utc::now()).unwrap();
-    let reviews = apply_local_path_compatibility_reviews(plan, &issues).reviews;
+    let local = LocalTreeInspection {
+        entries: Vec::new(),
+        issues,
+    };
+    let coordinator = MirrorCoordinator::new(DesktopState {
+        pair: Some(SyncPair {
+            remote_root_id: None,
+            remote_root_name: None,
+            ..pair()
+        }),
+        ..DesktopState::default()
+    });
+    let mut run = coordinator.begin_run().unwrap();
+    let reviews = run.plan(&[], &local, chrono::Utc::now()).unwrap().reviews;
     assert_eq!(reviews.len(), 40);
     assert!(reviews
         .iter()

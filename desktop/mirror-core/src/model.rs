@@ -34,7 +34,7 @@ impl SyncStatus {
     pub fn label(self) -> &'static str {
         match self {
             Self::NeedsSetup => "Needs setup",
-            Self::NeedsReconnect => "Needs reconnect",
+            Self::NeedsReconnect => "Needs sign-in",
             Self::Synced => "Synced",
             Self::Syncing => "Syncing",
             Self::Paused => "Paused",
@@ -94,6 +94,8 @@ pub struct BaselineEntry {
     pub relative_path: PathBuf,
     pub kind: String,
     pub content_hash: Option<String>,
+    /// Drive counts from 1. With 0 the body is none of this file: another one that
+    /// had this place before has left it there. See `coordinator/exchange.rs`.
     pub revision: i64,
     /// A non-secret native directory identity captured after link checks.
     /// It is present only for folders observed after the v2 state migration.
@@ -333,6 +335,54 @@ pub struct ActivityEntry {
     pub result: String,
 }
 
+/// Something that the app puts here, saved before it begins. See
+/// `coordinator/exchange.rs`. A version that does not know this record does not open a
+/// state with one of two items, see `StateStore::save`. The others it may leave out: it
+/// then takes the work of the app for a person's, as it always did. That loses nothing.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UnfinishedExchange {
+    /// The ID of the location.
+    pub location: String,
+    /// What is known of the item when its file has arrived.
+    pub arriving: BaselineEntry,
+    pub size_bytes: u64,
+    /// The folder that it goes into. The top has none.
+    pub folder: Option<DirectoryIdentity>,
+    /// The body that was there before, and the item that it belonged to.
+    pub replaced_hash: Option<String>,
+    pub replaced_id: Option<String>,
+    /// The place here that it leaves, when it is only moved. Its body is
+    /// `replaced_hash` then, also when somebody has edited it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<PathBuf>,
+}
+
+impl UnfinishedExchange {
+    /// Otherwise it comes to a free place, or to its own one.
+    pub(crate) fn is_of_two_items(&self) -> bool {
+        self.replaced_id.as_ref() != Some(&self.arriving.remote_id)
+    }
+
+    /// A folder that the app makes here. Which one that is on the disk, nobody knows yet.
+    pub(crate) fn makes_a_folder(&self) -> bool {
+        self.from.is_none() && self.arriving.kind == "folder"
+    }
+}
+
+impl DesktopState {
+    /// In any location: a file is on its way to the place of another one, or it is noted
+    /// at such a place and has yet to come.
+    pub(crate) fn has_unfinished_exchange(&self) -> bool {
+        let mut exchanges = self.unfinished_exchanges.iter();
+        let others = self.inactive_pairs.iter().map(|other| &other.baseline);
+        let known = std::iter::once(&self.baseline).chain(others);
+        exchanges.any(UnfinishedExchange::is_of_two_items)
+            || known
+                .flat_map(BTreeMap::values)
+                .any(|known| known.revision == 0)
+    }
+}
+
 /// Durable non-secret application state. It intentionally contains no token,
 /// password, recovery code, cookie, authorization header, or file contents.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -366,7 +416,8 @@ pub struct DesktopState {
     /// The last pass did not end with both sides compared equal.
     #[serde(default)]
     pub work_left: bool,
-    /// The end of the last pass that did.
+    /// The end of the last pass that went through everything. Items that wait for their
+    /// own reason may be left.
     pub last_successful_sync: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     /// The currently published credential's non-secret server session locator.
@@ -402,6 +453,9 @@ pub struct DesktopState {
     #[serde(default)]
     pub unconfirmed_desktop_agent_disconnect:
         Option<crate::DesktopAgentDisconnectUnconfirmedTerminal>,
+    /// Of every location, not only of the active one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unfinished_exchanges: Vec<UnfinishedExchange>,
 }
 
 /// The sole startup-recovery error that convergence may remove. Other errors
@@ -436,6 +490,7 @@ impl Default for DesktopState {
             desktop_agent_control: crate::DesktopAgentControlState::default(),
             pending_desktop_agent_disconnect: None,
             unconfirmed_desktop_agent_disconnect: None,
+            unfinished_exchanges: Vec::new(),
         }
     }
 }
@@ -808,12 +863,15 @@ impl DesktopState {
 
     pub fn begin_disconnect_cleanup(
         &mut self,
-        intent: crate::DisconnectCleanupIntent,
+        mut intent: crate::DisconnectCleanupIntent,
     ) -> crate::Result<()> {
         if self.pending_disconnect_cleanup.is_some() {
             return Err(crate::DesktopError::InvalidState(
                 "disconnect cleanup is already pending".to_string(),
             ));
+        }
+        if let Some(base) = &self.sync_root_base {
+            intent.set_base(base);
         }
         self.pending_disconnect_cleanup = Some(intent);
         Ok(())
@@ -844,8 +902,18 @@ impl DesktopState {
         Ok(())
     }
 
+    /// A line for the history. What repeats itself, such as "Offline" every minute, is one
+    /// line, with the time when it began. A sync that did something is always a new one.
     pub fn append_activity(&mut self, entry: ActivityEntry) {
         const MAX_ACTIVITY: usize = 200;
+        let what = |entry: &ActivityEntry| {
+            let place = entry.relative_path.clone();
+            (entry.direction.clone(), place, entry.result.clone())
+        };
+        let last = self.activity.last().map(what);
+        if entry.direction != "Sync" && last == Some(what(&entry)) {
+            return;
+        }
         self.activity.push(entry);
         let excess = self.activity.len().saturating_sub(MAX_ACTIVITY);
         if excess > 0 {

@@ -371,6 +371,51 @@ fn missing_referenced_state_is_not_defaulted_or_recreated_and_retains_ownership(
 }
 
 #[test]
+fn a_server_with_unreadable_settings_says_so_in_plain_words() {
+    for saved in [None, Some("no settings")] {
+        let harness = Harness::fresh();
+        harness.preferences();
+        let id = harness.add("Work", "work@example.test");
+        harness.pair(&id, "work@example.test", "work");
+        let runtime = harness.manager.resolve(Some(&id)).unwrap();
+        let path = runtime.store.path().to_path_buf();
+        match saved {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        let view = harness.restart().view();
+        let shown = view.connections[0].view.error.clone().unwrap();
+        assert!(
+            shown.starts_with("The saved settings of this server"),
+            "{shown}"
+        );
+        for word in ["identity", "reserved", "state", "Restore"] {
+            assert!(!shown.contains(word), "{shown}");
+        }
+    }
+}
+
+#[test]
+fn a_server_whose_settings_can_be_read_again_says_how_to_go_on() {
+    let harness = Harness::fresh();
+    harness.preferences();
+    let id = harness.add("Work", "work@example.test");
+    harness.pair(&id, "work@example.test", "work");
+    let runtime = harness.manager.resolve(Some(&id)).unwrap();
+    let path = runtime.store.path().to_path_buf();
+    let settings = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "no settings").unwrap();
+    harness.restart();
+    std::fs::write(&path, settings).unwrap();
+    let restarted = harness.restart();
+    let shown = restarted.view().connections[0].view.error.clone().unwrap();
+    assert!(shown.contains("Resume setup"), "{shown}");
+    let view = restarted.complete_connection(&id).unwrap();
+    assert_eq!(view.connections[0].lifecycle, ConnectionLifecycle::Active);
+    assert_eq!(view.connections[0].view.error, None);
+}
+
+#[test]
 fn global_preferences_remain_editable_without_overwriting_corrupt_legacy_state() {
     let directory = tempfile::tempdir().unwrap();
     let legacy_root = directory.path().join("legacy");

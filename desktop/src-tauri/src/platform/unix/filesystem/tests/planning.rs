@@ -1,11 +1,15 @@
 //! Planning must observe the same native directory identities as its baseline.
 
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use chrono::Utc;
 use shellx_drive_desktop_core::{
     folder_subtree_matches_precondition, inspect_local_tree_with_cancellation, plan_reconciliation,
-    BaselineEntry, RemoteEntry, RemoteEntryKind, SyncAction,
+    BaselineEntry, DesktopError, RemoteEntry, RemoteEntryKind, SyncAction,
 };
 
 use super::{test_fixture_directory, UnixRootGuard};
@@ -265,7 +269,8 @@ fn a_unix_name_that_changes_only_in_case_is_applied_both_ways() {
         else {
             panic!("{action:?}");
         };
-        assert!(guard.move_destination_is_free(&from, &to).unwrap());
+        // macOS finds the item under its new name as well. It is not in its own way.
+        assert_eq!(guard.name_in_the_way(&to, Some(&from)).unwrap(), None);
         guard
             .move_entry_noreplace(&from, &to, folder_precondition.is_some(), || Ok(()))
             .expect("planned native move");
@@ -299,7 +304,7 @@ fn a_unix_name_that_changes_only_in_case_is_applied_both_ways() {
         std::path::Path::new("h/REPORT"),
         std::path::Path::new("h/Empty"),
     );
-    assert!(!guard.move_destination_is_free(from, to).unwrap());
+    assert!(guard.name_in_the_way(to, Some(from)).unwrap().is_some());
     assert!(guard
         .move_entry_noreplace(from, to, true, || Ok(()))
         .is_err());
@@ -366,6 +371,21 @@ pub(super) fn synced_rows(
         });
     }
     (baseline, remote)
+}
+
+/// The folders are looked at once more after the scan, and a person does not wait for
+/// that.
+#[test]
+fn a_folder_that_goes_after_the_scan_is_named() {
+    let folder = test_fixture_directory();
+    let root = folder.path().join("Drive");
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::create_dir(root.join("b")).unwrap();
+    let guard = UnixRootGuard::acquire(&root, None).unwrap();
+    let mut local = inspect_local_tree_with_cancellation(&root, || Ok(())).unwrap();
+    fs::rename(root.join("b"), root.join("c")).unwrap();
+    let error = guard.observe_directory_identities(&mut local, || Ok(()));
+    assert!(matches!(error, Err(DesktopError::WentAway(item)) if item == Path::new("b")));
 }
 
 pub(super) fn planning_tree(

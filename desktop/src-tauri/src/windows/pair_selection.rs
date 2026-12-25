@@ -1,6 +1,7 @@
 //! Durable selection of the one sync location served by the active engine.
 
 use super::*;
+use crate::application::{begin_stopped, stop_sync};
 
 #[tauri::command]
 pub(super) async fn select_pair(
@@ -30,11 +31,9 @@ pub(crate) async fn select_pair_impl(
     runtime
         .ensure_disconnect_cleanup_complete()
         .map_err(user_error)?;
+    let mut stopped = stop_sync(runtime).await.map_err(user_error)?;
     let _auth_publication = runtime.auth_publication.lock().await;
-    let mut operation = runtime
-        .coordinator
-        .begin_lifecycle_operation()
-        .map_err(user_error)?;
+    let mut operation = begin_stopped(&mut stopped).map_err(user_error)?;
     let mut candidate = runtime.coordinator.snapshot();
     let selected_root = candidate
         .pairs()

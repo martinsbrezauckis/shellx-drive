@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -11,9 +11,20 @@ use crate::{
     DesktopError, DesktopState, PairMarker, Result, SyncPair,
 };
 
+/// The number in a saved state with an unfinished exchange of two files, or with one that
+/// is half done. A version that does not know these would leave the first out when it
+/// saves, and take the body that is still at a place for one of the file that belongs
+/// there. So it is told that the state is too new for it, only for as long.
+const WITH_EXCHANGE: u32 = 8;
+
 mod review_kind;
+mod saved_file;
 #[cfg(unix)]
 mod unix_app_data;
+
+#[cfg(all(test, windows))]
+pub(crate) use saved_file::tests as saved_file_tests;
+pub(crate) use saved_file::{replace_file, while_held};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PairMarkerDisposition {
@@ -38,7 +49,7 @@ impl StateStore {
         self.read().map_err(|error| match error {
             DesktopError::Io(_) => error,
             detail => DesktopError::InvalidState(format!(
-                "the saved state file is damaged or from a newer version ({}): {detail}",
+                "the saved state file is damaged or from a newer version: {}, {detail}",
                 self.path.display()
             )),
         })
@@ -66,7 +77,7 @@ impl StateStore {
             // Deserialization keeps them readable through defaults; a missing
             // physical pair-root identity stays `None` so native operations
             // require an explicit re-pair instead of silently adopting a path.
-            1..=6 => state.schema_version = 7,
+            1..=6 | WITH_EXCHANGE => state.schema_version = 7,
             7 => {}
             version => {
                 return Err(DesktopError::InvalidState(format!(
@@ -85,7 +96,8 @@ impl StateStore {
         {
             baseline.retain(|_, entry| synced(&entry.relative_path));
             reviews.retain(|review| synced(&review.relative_path));
-            review_kind::correct_folder_reviews(baseline, reviews);
+            review_kind::correct_folder_reviews(baseline, reviews.iter_mut());
+            review_kind::explain_old_folder_moves(reviews);
         }
         // Expiry ends remote authorization, not ownership of an exact native
         // credential slot. Retain these locators until scoped cleanup confirms
@@ -96,25 +108,21 @@ impl StateStore {
     /// Atomic replacement prevents a stopped process from leaving a half JSON
     /// baseline that could misclassify the next reconciliation.
     pub fn save(&self, state: &DesktopState) -> Result<()> {
-        let parent = self.path.parent().ok_or_else(|| {
-            DesktopError::InvalidState("state path has no parent directory".to_string())
-        })?;
-        fs::create_dir_all(parent)?;
         validate_desktop_state(state)?;
-        let bytes = serde_json::to_vec_pretty(state)?;
+        let bytes = if state.has_unfinished_exchange() {
+            serde_json::to_vec_pretty(&DesktopState {
+                schema_version: WITH_EXCHANGE,
+                ..state.clone()
+            })?
+        } else {
+            serde_json::to_vec_pretty(state)?
+        };
         if bytes.len() as u64 > MAX_DESKTOP_STATE_BYTES {
             return Err(DesktopError::InvalidState(format!(
                 "state serialization exceeds the {MAX_DESKTOP_STATE_BYTES}-byte limit"
             )));
         }
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".shellx-drive-state-")
-            .suffix(".next")
-            .tempfile_in(parent)?;
-        temporary.write_all(&bytes)?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(&self.path).map_err(|error| error.error)?;
-        Ok(())
+        replace_file(&self.path, &bytes, true)
     }
 }
 

@@ -30,7 +30,9 @@ workspace_checkpoint() {
   done < "$manifest"
 }
 workspace_checkpoint validate
-git -C "$source_root" archive --format=tar "$revision" | tar -xf - -C "$workspace"
+# Without -m the files have the time of the commit. When the cache is newer, cargo takes them for
+# unchanged and gives back the program of another commit.
+git -C "$source_root" archive --format=tar "$revision" | tar -xmf - -C "$workspace"
 workspace_checkpoint
 desktop="$workspace/desktop"
 cd -- "$desktop"

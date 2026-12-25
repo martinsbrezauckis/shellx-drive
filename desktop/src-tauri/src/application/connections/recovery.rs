@@ -25,7 +25,10 @@ impl ConnectionManager {
                 interval_seconds: None,
                 lifecycle: ConnectionLifecycle::Recovery,
                 reserved_folders: Vec::new(),
-                recovery_error: Some("An interrupted connection setup needs recovery.".to_string()),
+                recovery_error: Some(
+                    "Adding this server was not finished. Remove it, then add it again."
+                        .to_string(),
+                ),
             });
         }
         let mut runtimes = self.runtimes.write().expect("connection runtimes lock");
@@ -44,11 +47,12 @@ impl ConnectionManager {
             let state = match loaded {
                 Ok(state) => state,
                 Err(error) => {
+                    eprintln!("ShellX Drive: {error}");
                     profile.lifecycle = ConnectionLifecycle::Recovery;
                     profile.recovery_error = Some(match error {
                         shellx_drive_desktop_core::DesktopError::Io(error) if error.kind() == std::io::ErrorKind::NotFound =>
-                            "The saved connection state is missing. Restore it and reopen Drive; its identity and folders remain reserved.".to_string(),
-                        _ => "The saved connection state cannot be safely read. Restore it and reopen Drive; its identity and folders remain reserved.".to_string(),
+                            "The saved settings of this server are missing. Close ShellX Drive and open it again.".to_string(),
+                        error => error.for_person(),
                     });
                     unavailable.insert(profile.id.clone());
                     runtimes.insert(
@@ -71,7 +75,7 @@ impl ConnectionManager {
                 })
             {
                 profile.lifecycle = ConnectionLifecycle::Recovery;
-                profile.recovery_error = Some("Saved connection identity does not match its catalog. Restore its retained state before continuing.".to_string());
+                profile.recovery_error = Some("The saved settings of this server belong to another account, so it does not sync.".to_string());
                 unavailable.insert(profile.id.clone());
                 runtimes.insert(
                     profile.id.clone(),
@@ -88,10 +92,10 @@ impl ConnectionManager {
             merge_folders(&mut profile.reserved_folders, state_folders(&state));
             if profile.lifecycle == ConnectionLifecycle::Preparing {
                 profile.lifecycle = ConnectionLifecycle::Recovery;
-                profile.recovery_error = Some(
-                    "Connection setup was interrupted. Finish setup or remove this connection."
-                        .to_string(),
-                );
+            }
+            if profile.lifecycle == ConnectionLifecycle::Recovery {
+                // The settings can be read. An error saved at an earlier start may be over.
+                profile.recovery_error = Some(what_is_missing(&state));
             }
             if state.has_pending_disconnect_cleanup() {
                 profile.lifecycle = ConnectionLifecycle::Removing;
@@ -99,7 +103,7 @@ impl ConnectionManager {
                 && state.pairs().next().is_none()
             {
                 profile.lifecycle = ConnectionLifecycle::Recovery;
-                profile.recovery_error = Some("This saved connection has no admitted local folder. Finish setup or remove it.".to_string());
+                profile.recovery_error = Some(what_is_missing(&state));
             }
             let runtime = if profile.storage == ConnectionStorage::Legacy {
                 Arc::clone(&self.primary)
@@ -108,7 +112,7 @@ impl ConnectionManager {
                     Ok(runtime) => Arc::new(runtime),
                     Err(_) => {
                         profile.lifecycle = ConnectionLifecycle::Recovery;
-                        profile.recovery_error = Some("Native recovery could not safely load this connection. Reopen Drive after restoring its state.".to_string());
+                        profile.recovery_error = Some("This server could not be opened. Close ShellX Drive and open it again.".to_string());
                         unavailable.insert(profile.id.clone());
                         let store = self.state_store(&profile.id, &profile.storage)?;
                         blocked_runtime(
@@ -129,6 +133,15 @@ impl ConnectionManager {
         *catalog = candidate;
         Ok(())
     }
+}
+
+fn what_is_missing(state: &DesktopState) -> String {
+    if state.pairs().next().is_some() {
+        "This server does not sync yet. Choose \u{201c}Resume setup\u{201d} to go on."
+    } else {
+        "This server has no local folder yet. Remove it, then add it again and choose a folder."
+    }
+    .to_string()
 }
 
 /// Projection-only placeholders must never execute native recovery or expose a

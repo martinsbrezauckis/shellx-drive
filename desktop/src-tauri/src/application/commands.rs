@@ -6,7 +6,7 @@
 
 use serde::Serialize;
 use shellx_drive_desktop_core::{DesktopError, DriveHttpClient, Result as CoreResult};
-use tauri::State;
+use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use super::{ConnectionManager, DesktopView, Runtime};
@@ -64,9 +64,13 @@ pub(crate) async fn validate_server(
 }
 
 #[tauri::command]
-pub(crate) async fn pick_local_root(app: tauri::AppHandle) -> Option<String> {
+pub(crate) async fn pick_local_root(window: tauri::WebviewWindow) -> Option<String> {
+    let _question = super::background::OpenQuestion::new(window.app_handle());
     await_folder_choice(|complete| {
-        app.dialog().file().pick_folder(move |folder| {
+        // Without an owner the picker can lie behind the app, which then looks frozen.
+        // The library ignores it on Linux, where the desktop keeps the picker in front.
+        let picker = window.dialog().file().set_parent(&window);
+        picker.pick_folder(move |folder| {
             complete(
                 folder
                     .and_then(|folder| folder.into_path().ok())
@@ -126,7 +130,7 @@ pub(crate) fn open_local_folder(
         .coordinator
         .snapshot()
         .pair
-        .ok_or_else(|| "Set up a Drive pair first.".to_string())?;
+        .ok_or_else(|| "Add a server and choose a location first.".to_string())?;
     runtime
         .platform
         .open_local_root(&pair.local_root)
@@ -146,7 +150,7 @@ pub(crate) fn open_drive(
         .coordinator
         .snapshot()
         .pair
-        .ok_or_else(|| "Set up a Drive pair first.".to_string())?;
+        .ok_or_else(|| "Add a server and choose a location first.".to_string())?;
     runtime
         .platform
         .open_drive_url(&pair.server_url)
@@ -154,40 +158,68 @@ pub(crate) fn open_drive(
     Ok(runtime.view())
 }
 
-/// Persist a platform-autostart transition as one lifecycle operation. The
-/// rollback is intentionally platform-neutral so a future Unix shell cannot
-/// silently retain a registration after durable state rejected the change.
-pub(crate) async fn persist_launch_at_login_state(
-    runtime: &Runtime,
-    enabled: bool,
-) -> CoreResult<()> {
-    // Startup registration is durable desktop lifecycle state. Keep the
-    // pending Disconnect cleanup journal as the only mutation authority until
-    // its retained-tree cleanup is complete.
-    runtime.ensure_disconnect_cleanup_complete()?;
-    let _auth_publication = runtime.auth_publication.lock().await;
-    let mut operation = runtime.coordinator.begin_lifecycle_operation()?;
-    let previous = runtime.coordinator.snapshot();
-    runtime.platform.set_launch_at_login(enabled)?;
-    let mut candidate = previous.clone();
-    candidate.launch_at_login = enabled;
-    if let Err(error) = runtime.store.save(&candidate) {
-        if let Err(rollback_error) = runtime
-            .platform
-            .set_launch_at_login(previous.launch_at_login)
-        {
-            return Err(DesktopError::InvalidState(format!(
-                "The startup preference was not saved and platform startup rollback also failed: {error}; {rollback_error}"
-            )));
-        }
-        return Err(error);
+/// Repair the login entry at every start, for example after the app was moved.
+/// On the first start the person has not chosen anything yet.
+pub(crate) fn restore_launch_at_login(manager: &ConnectionManager) {
+    let preferences = manager.preferences();
+    if !preferences.initialized {
+        return;
     }
-    operation.finish_state(candidate);
-    Ok(())
+    let runtime = manager.app_service_runtime();
+    if let Err(error) = set_login_entry(&runtime, preferences.launch_at_login) {
+        runtime.coordinator.record_error(present_error(error));
+        let _ = runtime.save();
+    }
 }
 
+pub(crate) fn set_login_entry(runtime: &Runtime, enabled: bool) -> CoreResult<()> {
+    let result = runtime.platform.set_launch_at_login(enabled);
+    result.map_err(|error| match error {
+        DesktopError::InvalidState(_) | DesktopError::UnsafePath(_) => error,
+        error => DesktopError::InvalidState(format!("launch at login failed: {error}")),
+    })
+}
+
+/// Every error that a person sees in the window comes through here. The window
+/// gets the text for people, and the technical one goes to the log.
 pub(crate) fn present_error(error: DesktopError) -> String {
-    error.to_string()
+    let text = error.for_person();
+    let technical = error.to_string();
+    if technical != text {
+        eprintln!("ShellX Drive: {technical}");
+    }
+    text
+}
+
+/// Why a sign-in did not work. When another server here has this account already,
+/// the window offers to open that one, by its ID.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SignInError {
+    message: String,
+    existing_connection_id: Option<String>,
+}
+
+impl From<DesktopError> for SignInError {
+    fn from(error: DesktopError) -> Self {
+        let existing_connection_id = match &error {
+            DesktopError::AccountAlreadyHere { connection_id, .. } => Some(connection_id.clone()),
+            _ => None,
+        };
+        Self {
+            message: present_error(error),
+            existing_connection_id,
+        }
+    }
+}
+
+impl From<String> for SignInError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            existing_connection_id: None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -202,6 +234,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::application::connection_commands::persist_launch_preference;
 
     struct TestPlatform {
         credentials: FakeCredentialStore,
@@ -236,6 +269,21 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_sign_in_carries_the_server_that_has_the_account_beside_its_text() {
+        let error = DesktopError::AccountAlreadyHere {
+            connection_id: "id-of-work".to_string(),
+            name: "Work (connection other)".to_string(),
+        };
+        let sent = serde_json::to_value(SignInError::from(error)).unwrap();
+        assert_eq!(sent["existingConnectionId"], "id-of-work");
+        let text = sent["message"].as_str().unwrap();
+        assert!(text.contains("Work (connection other)"), "{text}");
+        assert!(!text.contains("id-of-work"), "{text}");
+        let other = serde_json::to_value(SignInError::from(DesktopError::SyncPaused)).unwrap();
+        assert!(other["existingConnectionId"].is_null());
+    }
+
+    #[test]
     fn launch_preference_uses_the_platform_boundary_and_persists() {
         let directory = tempfile::tempdir().expect("temporary state directory");
         let autostart = Arc::new(Mutex::new(Vec::new()));
@@ -247,12 +295,46 @@ mod tests {
             StateStore::new(directory.path().join("state.json")),
             DesktopState::default(),
         );
+        let manager = ConnectionManager::load(Arc::new(runtime), |_, _| {
+            unreachable!("no saved connection")
+        })
+        .expect("fresh catalog");
 
-        tauri::async_runtime::block_on(persist_launch_at_login_state(&runtime, false))
-            .expect("persist launch preference");
+        persist_launch_preference(&manager, false).expect("persist launch preference");
 
         assert_eq!(*autostart.lock().expect("autostart lock"), vec![false]);
-        assert!(!runtime.coordinator.snapshot().launch_at_login);
+        assert!(!manager.preferences().launch_at_login);
+    }
+
+    /// The person has not chosen anything yet: "Launch at login" is only ticked
+    /// in the form, and the entry would stay when the app is removed again.
+    #[test]
+    fn the_first_start_makes_no_login_entry_before_the_preferences_are_saved() {
+        let directory = tempfile::tempdir().expect("temporary state directory");
+        let autostart = Arc::new(Mutex::new(Vec::new()));
+        let runtime = Runtime::from_loaded_state(
+            Box::new(TestPlatform {
+                credentials: FakeCredentialStore::default(),
+                autostart: Arc::clone(&autostart),
+            }),
+            StateStore::new(directory.path().join("state.json")),
+            DesktopState::default(),
+        );
+        let manager = ConnectionManager::load(Arc::new(runtime), |_, _| {
+            unreachable!("no saved connection")
+        })
+        .expect("fresh catalog");
+        let made = || autostart.lock().expect("autostart lock").clone();
+
+        restore_launch_at_login(&manager);
+        assert!(manager.preferences().launch_at_login);
+        assert_eq!(made(), Vec::<bool>::new());
+
+        manager
+            .save_preferences("system".to_string(), true, 20)
+            .expect("save preferences");
+        restore_launch_at_login(&manager);
+        assert_eq!(made(), vec![true]);
     }
 
     #[test]

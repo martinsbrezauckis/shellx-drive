@@ -1,11 +1,16 @@
 //! Files that change while a pass runs.
 
-use std::{collections::BTreeMap, path::PathBuf, time::Instant};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use super::*;
 use crate::{
-    BaselineEntry, DirectoryIdentity, LocalEntry, LocalPathIssue, LocalTreeInspection,
-    ReconcilePlan, RemoteEntry, RemoteEntryKind, ReviewKind, SyncAction, SyncPair, SyncStatus,
+    BaselineEntry, DirectoryIdentity, LocalEntry, LocalIssueKind, LocalPathIssue,
+    LocalTreeInspection, ReconcilePlan, RemoteEntry, RemoteEntryKind, ReviewKind, SyncAction,
+    SyncPair, SyncStatus,
 };
 
 fn remote(id: &str, name: &str, hash: &str, revision: i64) -> RemoteEntry {
@@ -209,7 +214,11 @@ fn a_name_that_cannot_sync_waits_for_the_next_plan() {
     let mut here = local(&[("a.txt", "1")]);
     here.issues.push(LocalPathIssue {
         path: "link".into(),
-        reason: "it is a symbolic link or Windows reparse point".to_string(),
+        reason: "it is a link".to_string(),
+        kind: LocalIssueKind::NotAFile,
+        is_file: false,
+        size_bytes: None,
+        content_hash: None,
     });
     assert!(!pass(&coordinator, &listing, &listing, &here).0);
     assert_quiet(&coordinator);
@@ -829,4 +838,84 @@ fn only_what_is_missing_inside_the_location_is_a_change() {
         );
         assert_eq!(run.state().last_error, None);
     }
+}
+
+/// Another program holds a file of the app for a moment. Only when that lasts,
+/// somebody has to do something.
+#[test]
+fn a_list_of_uploads_that_cannot_be_read_is_told_only_when_that_lasts() {
+    let coordinator = location(&[]);
+    for told in [false, true] {
+        let locked = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let error = DesktopError::AppDataNotSaved(locked);
+        let mut run = coordinator.begin_run().unwrap();
+        assert!(run.record_refused_item(&error, &[], Utc::now()));
+        let state = run.state().clone();
+        assert!(state.work_left);
+        assert_eq!(state.activity.is_empty(), !told);
+        let text = state.last_error.clone().unwrap_or_default();
+        assert_eq!(
+            text.ends_with("Until then this location does not sync."),
+            told
+        );
+        assert!(told || text.is_empty());
+        run.finish_state(state);
+    }
+}
+
+/// Somebody works in the location while it is read. The next pass reads it again, and
+/// nobody has to do anything. Only when that does not end the person hears of it, once.
+#[test]
+fn a_disturbed_reading_is_told_only_when_it_lasts() {
+    let row = remote("a", "a", "same", 1);
+    let here = local(&[("a", "same")]);
+    let coordinator = location(&[]);
+    let root = tempfile::tempdir().unwrap();
+    let mut state = coordinator.snapshot();
+    state.pair.as_mut().unwrap().local_root = root.path().to_path_buf();
+    let coordinator = MirrorCoordinator::new(state);
+    let pass = |disturbed: Option<usize>| {
+        let mut run = coordinator.begin_run().unwrap();
+        let listing = std::slice::from_ref(&row);
+        if let Some(number) = disturbed {
+            let error = went_away(&format!("build/{number}.tmp"));
+            assert!(run.record_refused_item(&error, &[], Utc::now()));
+        } else {
+            run.plan(listing, &here, Utc::now()).unwrap();
+            assert!(run
+                .finish_pass(listing, listing, &here, Utc::now())
+                .unwrap());
+        }
+        let shown = run.selected_pair_id().unwrap();
+        let state = run.finalize_all_roots_state(&shown).unwrap();
+        run.finish_state(state);
+    };
+    for _ in 0..2 {
+        for number in 1..=4 {
+            pass(Some(number));
+            let state = coordinator.snapshot();
+            assert_eq!(state.last_error, None, "{number}");
+            assert_eq!(state.activity.len(), 0, "{number}");
+            assert_eq!(coordinator.status(true), SyncStatus::Syncing);
+            assert!(!coordinator.should_notify(true));
+        }
+        // It is quiet for once, and what was before does not count any more.
+        pass(None);
+        assert_eq!(coordinator.status(true), SyncStatus::Synced);
+    }
+    let told = coordinator.snapshot().activity.len();
+    for number in 1..=7 {
+        pass(Some(number));
+    }
+    let state = coordinator.snapshot();
+    let error = state.last_error.expect("it lasts");
+    assert!(error.contains("\u{201c}build/7.tmp\u{201d}"), "{error}");
+    assert_eq!(state.activity.len(), told + 1, "history tells it once");
+    pass(None);
+    assert_eq!(coordinator.snapshot().last_error, None);
+}
+
+fn went_away(item: &str) -> DesktopError {
+    let not_found = std::io::Error::from(std::io::ErrorKind::NotFound);
+    DesktopError::Io(not_found).while_reading(Path::new(item))
 }

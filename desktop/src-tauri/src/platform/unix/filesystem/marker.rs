@@ -9,8 +9,8 @@ use std::{
 };
 
 use shellx_drive_desktop_core::{
-    ensure_single_linked_regular_file, DesktopError, DirectoryIdentity, PairMarker,
-    PairMarkerDisposition, Result as CoreResult,
+    ensure_single_linked_regular_file, folder_of_another_connection, folder_without_marker,
+    DesktopError, DirectoryIdentity, PairMarker, PairMarkerDisposition, Result as CoreResult,
 };
 
 use super::{
@@ -30,9 +30,7 @@ pub(super) fn write_or_recognize(
         return if existing == *marker {
             Ok(PairMarkerDisposition::ExistingIdentical)
         } else {
-            Err(DesktopError::UnsafePath(
-                "pair marker belongs to another Drive location".to_string(),
-            ))
+            Err(folder_of_another_connection(&guard.path))
         };
     }
     let bytes = serde_json::to_vec(marker)?;
@@ -67,21 +65,20 @@ pub(super) fn write_or_recognize(
 pub(super) fn require_exact(guard: &UnixRootGuard, marker: &PairMarker) -> CoreResult<()> {
     match read_marker(&guard.root)? {
         Some(existing) if existing == *marker => Ok(()),
-        _ => Err(DesktopError::InvalidState(
-            "the configured Drive folder marker is missing; pair the folder again".to_string(),
-        )),
+        Some(_) => Err(folder_of_another_connection(&guard.path)),
+        None => Err(folder_without_marker(&guard.path)),
     }
 }
 
-pub(super) fn remove_exact(guard: &UnixRootGuard, marker: &PairMarker) -> CoreResult<bool> {
-    match read_marker(&guard.root)? {
+pub(super) fn remove_exact(folder: &fs::File, marker: &PairMarker) -> CoreResult<bool> {
+    match read_marker(folder)? {
         None => Ok(false),
         Some(existing) if existing == *marker => {
-            unlink_at(&guard.root, OsStr::new(PAIR_MARKER_FILE))?;
+            unlink_at(folder, OsStr::new(PAIR_MARKER_FILE))?;
             Ok(true)
         }
         Some(_) => Err(DesktopError::UnsafePath(
-            "refusing to remove a pair marker owned by another Drive location".to_string(),
+            "the pair marker belongs to another Drive location, so it was not removed".to_string(),
         )),
     }
 }

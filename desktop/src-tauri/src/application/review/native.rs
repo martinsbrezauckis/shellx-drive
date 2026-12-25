@@ -5,10 +5,10 @@ use std::future::Future;
 use shellx_drive_desktop_core::{
     resolve_review_decision, sync_pair_id, ReviewAction, ReviewDecision,
 };
-use tauri::WebviewWindow;
+use tauri::{Manager, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
-use super::{ensure_review_confirmation_pair, Runtime};
+use super::{ensure_review_confirmation_pair, present_error, Runtime};
 
 pub(super) fn native_review_prompt(
     runtime: &Runtime,
@@ -18,7 +18,7 @@ pub(super) fn native_review_prompt(
 ) -> Result<String, String> {
     runtime
         .require_candidate_recovery_complete()
-        .map_err(|error| error.to_string())?;
+        .map_err(present_error)?;
     let (pair_id, fingerprint) = {
         let pending = runtime
             .pending_review_confirmation
@@ -26,7 +26,7 @@ pub(super) fn native_review_prompt(
             .expect("review confirmation lock");
         let pending = pending
             .as_ref()
-            .ok_or_else(|| "That review action is no longer pending confirmation.".to_string())?;
+            .ok_or_else(|| super::NOT_OPEN.to_string())?;
         (pending.pair_id.clone(), pending.fingerprint.clone())
     };
     ensure_review_confirmation_pair(
@@ -37,41 +37,57 @@ pub(super) fn native_review_prompt(
         confirmation_id,
         &fingerprint,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(present_error)?;
     let state = runtime.coordinator.snapshot();
     let pair = state
         .pair
         .as_ref()
-        .ok_or_else(|| "The selected Drive location changed. Recheck this review.".to_string())?;
+        .ok_or_else(|| super::OTHER_LOCATION_OPEN.to_string())?;
     if sync_pair_id(pair) != pair_id {
-        return Err("The selected Drive location changed. Recheck this review.".to_string());
+        return Err(super::OTHER_LOCATION_OPEN.to_string());
     }
     let item = state
         .reviews
         .iter()
         .find(|item| item.id == review_id)
-        .ok_or_else(|| "That review item is no longer pending.".to_string())?;
+        .ok_or_else(|| super::NOT_OPEN.to_string())?;
     let thing = if item.is_directory { "folder" } else { "file" };
-    let action_copy = match resolve_review_decision(item, action)
-        .map_err(|error| error.to_string())?
-    {
+    let decision = resolve_review_decision(item, action).map_err(present_error)?;
+    let action_copy = match decision {
         ReviewDecision::TrashRemote => format!("Move this {thing} to Drive trash"),
         ReviewDecision::RestoreLocal => format!("Restore this {thing} to the local Drive folder"),
-        ReviewDecision::RecoverLocal => "Move this local copy to recovery".to_string(),
+        ReviewDecision::RecoverLocal => {
+            format!("Move the local copy of this {thing} to recovery")
+        }
         ReviewDecision::RestoreRemote => format!("Restore this {thing} to Drive"),
         ReviewDecision::RemoveRetainedRoot => {
-            "Move this retained local Drive root to recovery and remove its pairing".to_string()
+            "Move the local folder of this location to recovery and remove the location from this app"
+                .to_string()
         }
     };
     let root_name = pair
         .remote_root_name
         .as_deref()
         .unwrap_or(&pair.workspace_name);
+    if decision == ReviewDecision::RemoveRetainedRoot {
+        return Ok(format!(
+            "{action_copy}?\n\nLocation: {}\nFolder: {}\n\nThis affects the folder and everything in it.",
+            shown_name(root_name),
+            shown_name(&pair.local_root.to_string_lossy()),
+        ));
+    }
+    // The page asks the same in ui-state.mjs, with the same words.
+    let affected = match (item.is_directory, item.descendant_count) {
+        (false, _) => "this file".to_string(),
+        (true, 0) => "this empty folder".to_string(),
+        (true, 1) => "this folder and 1 item in it".to_string(),
+        (true, items) => format!("this folder and {items} items in it"),
+    };
+    let label = if item.is_directory { "Folder" } else { "File" };
     Ok(format!(
-        "{action_copy}?\n\nDrive location: {}\nItem: {}\nAffected descendants: {}\n\nThis requires confirmation in the native desktop dialog.",
+        "{action_copy}?\n\nLocation: {}\n{label}: {}\n\nThis affects {affected}.",
         shown_name(root_name),
         shown_name(&item.relative_path.to_string_lossy()),
-        item.descendant_count
     ))
 }
 
@@ -94,16 +110,17 @@ fn shown_name(name: &str) -> String {
 }
 
 pub(super) async fn show_native_review_dialog(window: &WebviewWindow, prompt: String) -> bool {
+    let _question = crate::application::background::OpenQuestion::new(window.app_handle());
     let (sender, receiver) = tokio::sync::oneshot::channel();
     // Without an owner the dialog can lie behind the app, which then looks frozen.
     window
         .dialog()
         .message(prompt)
         .parent(window)
-        .title("Confirm ShellX Drive review action")
+        .title("ShellX Drive: confirm your answer")
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
-            "Confirm action".to_string(),
+            "Yes".to_string(),
             "Cancel".to_string(),
         ))
         .show(move |confirmed| {
@@ -112,16 +129,17 @@ pub(super) async fn show_native_review_dialog(window: &WebviewWindow, prompt: St
     receiver.await.unwrap_or(false)
 }
 
+/// Nothing after Cancel, which is an answer and no error.
 pub(super) async fn execute_after_native_choice<T, F, Fut>(
     confirmed: bool,
     execute: F,
-) -> Result<T, String>
+) -> Result<Option<T>, String>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T, String>>,
 {
     if !confirmed {
-        return Err("Native confirmation was cancelled; no review action was applied.".to_string());
+        return Ok(None);
     }
-    execute().await
+    execute().await.map(Some)
 }

@@ -4,8 +4,8 @@ use chrono::Utc;
 
 use crate::{
     sync_pair_id, ActivityEntry, BaselineEntry, DesktopError, DesktopState, MirrorCoordinator,
-    ReviewAction, ReviewItem, ReviewKind, SyncPair, SyncRoot, SyncRootAccessRemovalReason,
-    SyncRootKind, SyncRootRole, SyncStatus,
+    ReviewAction, ReviewItem, ReviewKind, StateStore, SyncAction, SyncPair, SyncRoot,
+    SyncRootAccessRemovalReason, SyncRootKind, SyncRootRole, SyncStatus,
 };
 
 fn pair(workspace: &str, remote_root_id: Option<&str>, local_root: &str) -> SyncPair {
@@ -84,6 +84,13 @@ fn two_root_state() -> (DesktopState, String, String) {
     (state, sync_pair_id(&owned), sync_pair_id(&shared))
 }
 
+fn a_step() -> SyncAction {
+    SyncAction::EnsureLocalDirectory {
+        remote_id: "folder".into(),
+        relative_path: "Folder".into(),
+    }
+}
+
 fn finish_cycle(coordinator: &MirrorCoordinator, run: &mut crate::SyncRun, selected_pair_id: &str) {
     let state = run.finalize_all_roots_state(selected_pair_id).unwrap();
     run.finish_state(state);
@@ -117,6 +124,86 @@ fn one_serialized_cycle_visits_every_root_and_restores_display_selection() {
     assert_eq!(owned.baseline, baseline("workspace:owned"));
     assert_eq!(owned.activity.len(), 1);
     assert!(owned.last_error.is_none());
+}
+
+/// Its folder is gone, so a pass could only fail there. The question stays until it is
+/// answered, or until the access comes back.
+#[test]
+fn a_location_without_access_and_folder_is_left_out_of_the_cycle() {
+    let (state, owned_id, shared_id) = two_root_state();
+    let coordinator = MirrorCoordinator::new(state);
+    let mut run = coordinator.begin_run().unwrap();
+    let ids = |run: &crate::SyncRun| run.cycle_pair_ids().unwrap();
+    let revoked = SyncRootAccessRemovalReason::RevokedOrRemoved;
+    run.mark_active_root_removed(revoked, Utc::now()).unwrap();
+    assert_eq!(ids(&run).len(), 2, "nobody has been asked");
+    let question = ReviewItem {
+        id: "access-removed".to_string(),
+        kind: ReviewKind::AccessRemoved,
+        relative_path: PathBuf::new(),
+        descendant_count: 0,
+        is_directory: true,
+        summary: String::new(),
+        actions: vec![ReviewAction::RemoveLocalCopy],
+    };
+    run.record_reviews(vec![question]);
+    assert_eq!(ids(&run), [owned_id.as_str()]);
+    // Also while another one is the active one.
+    run.activate_configured_pair(&owned_id).unwrap();
+    assert_eq!(ids(&run), [owned_id.as_str()]);
+    run.activate_configured_pair(&shared_id).unwrap();
+    let pair = run.state().pair.clone().unwrap();
+    let again = root(&pair, "grant:shared", SyncRootRole::Viewer);
+    run.refresh_active_sync_root(again, Utc::now()).unwrap();
+    assert_eq!(ids(&run).len(), 2);
+}
+
+/// The second one has a large upload, and somebody stops the cycle to answer a question.
+#[test]
+fn a_stopped_cycle_says_which_location_has_work_left() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = StateStore::new(directory.path().join("state.json"));
+    let (mut state, first, busy) = two_root_state();
+    state.last_successful_sync = Some(Utc::now());
+    for work_was_left in [false, true] {
+        state.work_left = work_was_left;
+        let coordinator = MirrorCoordinator::new(state.clone());
+        let mut run = coordinator.begin_run().unwrap();
+        run.save_progress_in(&store);
+        run.activate_configured_pair(&first).unwrap();
+        run.record_success(baseline("first"), Utc::now());
+        run.activate_configured_pair(&busy).unwrap();
+        assert!(run.begin_item(&a_step()).unwrap());
+        for now in [coordinator.snapshot(), store.load().unwrap()] {
+            assert_eq!(sync_pair_id(now.pair.as_ref().unwrap()), busy);
+            assert!(now.work_left);
+            let first = &now.inactive_pairs[0];
+            assert!(!first.work_left && first.last_successful_sync.is_some());
+            assert_eq!(first.baseline, baseline("first"));
+        }
+        drop(run);
+        assert_eq!(coordinator.status(true), SyncStatus::Syncing);
+    }
+}
+
+/// Somebody has just added it. The other one could have an upload of hours.
+#[test]
+fn a_new_location_comes_first_until_its_first_step() {
+    let (state, owned_id, shared_id) = two_root_state();
+    for (new, other) in [(&owned_id, &shared_id), (&shared_id, &owned_id)] {
+        let mut state = state.clone();
+        state.activate_pair(other).unwrap();
+        state.last_successful_sync = Some(Utc::now());
+        state.work_left = true;
+        // Also when it was the turn of the other one.
+        state.sync_cycle_resume_pair_id = Some(other.clone());
+        let coordinator = MirrorCoordinator::new(state);
+        let mut run = coordinator.begin_run().unwrap();
+        assert_eq!(run.cycle_pair_ids().unwrap(), [new.clone(), other.clone()]);
+        run.activate_configured_pair(new).unwrap();
+        assert!(run.begin_item(&a_step()).unwrap());
+        assert_eq!(run.cycle_pair_ids().unwrap(), [other.clone(), new.clone()]);
+    }
 }
 
 #[test]
@@ -272,7 +359,7 @@ fn inactive_root_error_remains_on_its_profile_and_is_notified_aggregately() {
     assert!(final_state
         .aggregate_error()
         .as_deref()
-        .is_some_and(|error| error.contains("other Drive locations")));
+        .is_some_and(|error| error.contains("Another location")));
     run.finish_state(final_state);
     let state = coordinator.snapshot();
     assert!(state.last_error.is_none());

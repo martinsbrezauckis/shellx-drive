@@ -61,7 +61,7 @@ fn folder_materialization_retains_saved_startup_and_pause_choices() {
         role: SyncRootRole::Owner,
         access_generation: 1,
         expires_at: None,
-        label: "Files".to_string(),
+        label: "My files".to_string(),
     };
     for launch_at_login in [false, true] {
         let directory = tempfile::tempdir().expect("temporary Drive folder");
@@ -127,6 +127,66 @@ fn pairing_repair_stops_an_existing_poller_before_lifecycle_release() {
         Err(DesktopError::SyncAlreadyRunning)
     ));
     drop(operation);
+}
+
+/// Remove server, and the same folder again. The person looked into it with Finder.
+#[test]
+fn the_folder_of_a_removed_server_can_be_chosen_again() {
+    use shellx_drive_desktop_core::{
+        download_staging_root, initialize_owned_staging_root, remove_leftovers,
+        DisconnectCleanupIntent, SyncRoot, SyncRootKind, SyncRootRole,
+    };
+    let root = SyncRoot {
+        id: "workspace:one".to_string(),
+        kind: SyncRootKind::Workspace,
+        workspace_id: "one".to_string(),
+        root_file_id: None,
+        grant_id: None,
+        owner_label: "Owner".to_string(),
+        role: SyncRootRole::Owner,
+        access_generation: 1,
+        expires_at: None,
+        label: "My files".to_string(),
+    };
+    let server = "https://drive.example.test";
+    let session = crate::session_identity::SessionIdentity::new(server, "owner@example.test");
+    for with_finder in [false, true] {
+        let directory = tempfile::tempdir().expect("temporary Drive folder");
+        let base = directory.path().canonicalize().unwrap().join("Drive");
+        std::fs::create_dir(&base).unwrap();
+        let connect = || {
+            remove_leftovers(&base).unwrap();
+            let mut state = DesktopState {
+                sync_root_base: Some(base.clone()),
+                ..DesktopState::default()
+            };
+            let roots = std::slice::from_ref(&root);
+            super::pairing::materialize_roots(&mut state, roots, &session, server, &base).unwrap();
+            state
+        };
+        let mut state = connect();
+        let location = base.join("My files");
+        let area = download_staging_root(&location).unwrap();
+        initialize_owned_staging_root(&location, &area, "download").unwrap();
+        if with_finder {
+            for folder in [&base, &location] {
+                std::fs::write(folder.join(".DS_Store"), b"Finder").unwrap();
+            }
+        }
+        let pairs = state.pairs().cloned().collect();
+        let mut intent = DisconnectCleanupIntent::for_disconnect_pairs(pairs, vec![]).unwrap();
+        intent.confirm_remote_retirement();
+        state.begin_disconnect_cleanup(intent).unwrap();
+        let mut state = state.into_disconnected(chrono::Utc::now());
+        let store = StateStore::new(directory.path().join("state.json"));
+        let uploads = directory.path().join("uploads.json");
+        std::fs::write(&uploads, b"{}").unwrap();
+        super::offboarding::complete_local_cleanup(&store, &mut state).unwrap();
+        assert!(!uploads.exists());
+        let left = std::fs::read_dir(&base).unwrap().count();
+        assert_eq!(left, if with_finder { 2 } else { 0 });
+        connect();
+    }
 }
 
 /// A second location under the same folder, and a refresh of the first one, when

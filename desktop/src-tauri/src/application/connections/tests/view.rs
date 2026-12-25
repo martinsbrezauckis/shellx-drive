@@ -42,19 +42,45 @@ fn connection_history_labels_each_root_without_changing_runtime_or_durable_activ
 
     let (view, _) = project_connection_snapshot(&runtime, runtime.coordinator.view_snapshot());
     assert_eq!(view.activity.len(), 2);
-    assert!(view.activity[0].result.contains("Reports"));
-    assert!(view.activity[0]
-        .result
-        .contains(&second.local_root.display().to_string()));
+    // Both locations are called Reports, so the name of the folder tells them apart.
+    assert!(
+        view.activity[0]
+            .result
+            .ends_with("Reports (second) · completed second"),
+        "{}",
+        view.activity[0].result
+    );
     assert!(view.activity[1]
         .result
-        .contains(&first.local_root.display().to_string()));
+        .ends_with("Reports (first) · completed first"));
     assert_eq!(
         view.activity[0].relative_path,
         std::path::PathBuf::from("report.txt")
     );
     assert_eq!(runtime.view().activity, state.activity);
     assert_eq!(runtime.coordinator.snapshot(), state);
+}
+
+#[test]
+fn the_history_of_a_server_is_plain_and_names_a_location_only_when_there_are_several() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut home = pair(directory.path().join("My files"), "work@example.test");
+    home.workspace_name = "Home".to_string();
+    let mut state = DesktopState {
+        pair: Some(home),
+        ..DesktopState::default()
+    };
+    state.append_activity(activity(Utc::now(), "Mirror completed safely."));
+    let shown = |state: DesktopState| {
+        let runtime = factory(StateStore::new(directory.path().join("state.json")), state).unwrap();
+        let (view, _) = project_connection_snapshot(&runtime, runtime.coordinator.view_snapshot());
+        view.activity[0].result.clone()
+    };
+    assert_eq!(shown(state.clone()), "Sync finished.");
+    state
+        .configure_pair(root_pair(directory.path().join("Reports"), "reports"))
+        .unwrap();
+    assert_eq!(shown(state), "Home · Sync finished.");
 }
 
 #[test]
@@ -67,12 +93,17 @@ fn connection_history_keeps_the_newest_two_hundred_across_selection_changes() {
         pair: Some(first.clone()),
         ..DesktopState::default()
     };
+    // Each about a file of its own: what repeats itself is one line.
+    let line = |index: i64, second: i64, result: &str| ActivityEntry {
+        relative_path: format!("{index}.txt").into(),
+        ..activity(now + Duration::seconds(second), result)
+    };
     for index in 0..200 {
-        state.append_activity(activity(now + Duration::seconds(index * 2), "first"));
+        state.append_activity(line(index, index * 2, "first"));
     }
     state.configure_pair(second).unwrap();
     for index in 0..200 {
-        state.append_activity(activity(now + Duration::seconds(index * 2 + 1), "second"));
+        state.append_activity(line(index, index * 2 + 1, "second"));
     }
     let runtime = factory(
         StateStore::new(directory.path().join("state.json")),
@@ -143,6 +174,6 @@ fn captured_connection_view_keeps_folder_history_and_status_from_one_coordinator
     assert_eq!(folder.as_deref(), Some(old_base.to_str().unwrap()));
     assert_eq!(view.local_root, old_root.local_root.display().to_string());
     assert_eq!(view.active_pair_id, Some(sync_pair_id(&old_root)));
-    assert!(view.activity[0].result.ends_with("· old image"));
+    assert_eq!(view.activity[0].result, "old image");
     assert!(!runtime.view().activity[0].result.contains("old image"));
 }

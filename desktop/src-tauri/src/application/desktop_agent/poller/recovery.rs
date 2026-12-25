@@ -40,6 +40,7 @@ fn complete_restarted_update_if_proven(runtime: &Runtime) -> CoreResult<()> {
         version,
         candidate_id: Some(candidate_id),
         agent_command_id: Some(command_id),
+        ..
     } = state.read_desktop_update_restart(env!("CARGO_PKG_VERSION"))?
     else {
         return Ok(());

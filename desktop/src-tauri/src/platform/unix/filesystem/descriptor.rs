@@ -17,9 +17,9 @@ use std::{
 };
 
 use shellx_drive_desktop_core::{
-    ensure_single_linked_regular_file, ensure_tree_has_no_links, validate_local_relative,
-    validate_private_staging_file, DesktopError, DirectoryIdentity, DirectoryIdentityPlatform,
-    LocalEntry, LocalScanLimits, Result as CoreResult,
+    ensure_single_linked_regular_file, validate_local_relative, validate_private_staging_file,
+    DesktopError, DirectoryIdentity, DirectoryIdentityPlatform, LocalEntry, LocalScanLimits,
+    Result as CoreResult,
 };
 
 use super::UnixRootGuard;
@@ -28,7 +28,6 @@ pub(super) fn acquire(
     root: &Path,
     expected: Option<&DirectoryIdentity>,
 ) -> CoreResult<UnixRootGuard> {
-    ensure_tree_has_no_links(root)?;
     let root_file = open_absolute_directory(root)?;
     let mut identity = directory_identity(&root_file)?;
     let disk = identity.volume_serial;
@@ -51,6 +50,7 @@ pub(super) fn acquire(
         identity,
         disk,
         path: root.to_path_buf(),
+        known_files: Default::default(),
     })
 }
 
@@ -83,22 +83,21 @@ pub(super) fn saved_identity(
     Ok(identity)
 }
 
-/// Whether this path still names the exact folder. A deleted, moved or replaced
-/// folder is an answer here, not an error.
-pub(super) fn is_exact_folder(
+/// The exact folder, if this path still names it. A deleted, moved or replaced folder
+/// is an answer here, not an error. What is in the folder is not looked at.
+pub(super) fn open_exact_folder(
     root: &Path,
     expected: Option<&DirectoryIdentity>,
-) -> CoreResult<bool> {
+) -> CoreResult<Option<fs::File>> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
-    match open_absolute_directory(root) {
+    let folder = match open_absolute_directory(root) {
         Err(DesktopError::Io(error)) if matches!(error.kind(), NotFound | NotADirectory) => {
-            Ok(false)
+            return Ok(None);
         }
-        directory => {
-            let current = directory?;
-            expected.map_or(Ok(true), |expected| is_saved_folder(&current, expected))
-        }
-    }
+        folder => folder?,
+    };
+    let is_exact = expected.map_or(Ok(true), |expected| is_saved_folder(&folder, expected))?;
+    Ok(is_exact.then_some(folder))
 }
 
 pub(super) fn local_regular_entry(
@@ -114,11 +113,9 @@ pub(super) fn local_regular_entry(
             relative.display()
         )));
     }
-    let (content_hash, bytes) = shellx_drive_desktop_core::hash_reader_bounded(&mut file, maximum)?;
+    let (content_hash, bytes) = guard.known_files.read(&mut file, maximum)?;
     if bytes != before.size || file_identity(&file)? != before {
-        return Err(DesktopError::UnsafePath(
-            "local source changed while its descriptor-bound row was inspected".to_string(),
-        ));
+        return Err(DesktopError::ChangedDuringSync);
     }
     Ok(LocalEntry {
         relative_path: relative.to_path_buf(),
@@ -161,7 +158,7 @@ pub(super) fn local_directory_identity(
     if relative.as_os_str().is_empty() {
         return saved_identity(guard, &guard.root);
     }
-    validate_local_relative(relative).map_err(|issue| DesktopError::UnsafePath(issue.reason))?;
+    validate_local_relative(relative)?;
     let mut directory = guard.root.try_clone()?;
     for component in relative.components() {
         let Component::Normal(component) = component else {
@@ -169,7 +166,7 @@ pub(super) fn local_directory_identity(
                 "Drive folder has an unsafe path component".to_string(),
             ));
         };
-        directory = open_directory_at(&directory, component)?;
+        directory = open_directory_at(&directory, component).map_err(not_there)?;
     }
     let identity = saved_identity(guard, &directory)?;
     // Only for the folders in the root. The root itself was saved without a birth
@@ -204,7 +201,7 @@ pub(super) fn create_private_staging_file(
 pub(super) fn open_regular_file(guard: &UnixRootGuard, relative: &Path) -> CoreResult<fs::File> {
     ensure_identity(guard, "local source opening")?;
     let (parent, leaf) = destination_parent(guard, relative)?;
-    let file = open_regular_file_at(&parent, &leaf)?;
+    let file = open_regular_file_at(&parent, &leaf).map_err(not_there)?;
     ensure_single_linked_regular_file(&file, relative)?;
     Ok(file)
 }
@@ -229,7 +226,7 @@ pub(super) fn destination_parent(
     guard: &UnixRootGuard,
     relative: &Path,
 ) -> CoreResult<(fs::File, OsString)> {
-    validate_local_relative(relative).map_err(|issue| DesktopError::UnsafePath(issue.reason))?;
+    validate_local_relative(relative)?;
     let mut components = relative.components().collect::<Vec<_>>();
     let leaf = match components.pop() {
         Some(Component::Normal(leaf)) => leaf.to_os_string(),
@@ -246,9 +243,41 @@ pub(super) fn destination_parent(
                 "publication destination has an unsafe component".to_string(),
             ));
         };
-        parent = open_directory_at(&parent, component)?;
+        parent = open_directory_at(&parent, component).map_err(not_there)?;
     }
     Ok((parent, leaf))
+}
+
+/// The open `parent` still has the place of the folder around `relative`. Right
+/// before a rename: until then somebody can have moved it out of the location, and
+/// an open folder goes along. What happens between this and the rename itself cannot
+/// be excluded.
+pub(super) fn ensure_same_parent(
+    guard: &UnixRootGuard,
+    relative: &Path,
+    parent: &fs::File,
+) -> CoreResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    let (now, _) = destination_parent(guard, relative)?;
+    let (now, before) = (now.metadata()?, parent.metadata()?);
+    if (now.dev(), now.ino()) == (before.dev(), before.ino()) {
+        return Ok(());
+    }
+    Err(DesktopError::ChangedDuringSync)
+}
+
+/// A link or something else has the place of an item: the item is not there.
+pub(super) fn not_there(error: DesktopError) -> DesktopError {
+    let code = match &error {
+        DesktopError::Io(error) => error.raw_os_error(),
+        _ => None,
+    };
+    match code {
+        Some(libc::ELOOP | libc::ENOTDIR) => {
+            DesktopError::Io(std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+        _ => error,
+    }
 }
 
 pub(super) fn open_absolute_parent(path: &Path) -> CoreResult<(fs::File, OsString)> {

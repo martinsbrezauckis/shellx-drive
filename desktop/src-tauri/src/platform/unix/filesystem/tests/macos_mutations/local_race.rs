@@ -44,6 +44,6 @@ fn late_local_edit_discards_batch_before_exchange() {
     assert_eq!(fs::read(&staged).unwrap(), b"remote");
     assert_eq!(fs::read(batch.join("local-recovery")).unwrap(), b"baseline");
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-    crate::platform::unix::download_space::finish_failed_download(&owned, &batch, false).unwrap();
+    owned.remove_batch(&batch).unwrap();
     assert!(!batch.exists());
 }

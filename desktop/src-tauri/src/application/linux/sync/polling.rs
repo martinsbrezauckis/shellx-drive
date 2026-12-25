@@ -1,16 +1,12 @@
 //! Captured-runtime automatic checks and conservative offline scheduling.
 
-use std::{sync::atomic::Ordering, time::Duration};
+use std::sync::atomic::Ordering;
 
-use shellx_drive_desktop_core::SyncStatus;
 use tauri::{AppHandle, Manager};
 
 use crate::application::{connections::ConnectionManager, Runtime};
 
 use super::sync_with_schedule;
-
-const OFFLINE_BACKOFF: Duration = Duration::from_secs(60);
-const SCHEDULE_RECHECK: Duration = Duration::from_secs(20);
 
 pub(crate) fn start_polling(app: &AppHandle, runtime: &Runtime) {
     let manager = app.state::<ConnectionManager>();
@@ -32,21 +28,13 @@ pub(crate) fn start_polling(app: &AppHandle, runtime: &Runtime) {
         return;
     }
     let generation = runtime.poll_generation.fetch_add(1, Ordering::AcqRel) + 1;
-    // Seed a newly armed schedule; immediate startup/manual checks below
-    // replace this timestamp with their actual completion time.
-    runtime.mark_sync_check_finished();
+    runtime.begin_schedule();
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             let manager = app.state::<ConnectionManager>();
-            let interval = effective_poll_interval(&manager, &runtime);
-            let remaining = runtime.sync_check_delay(interval);
-            let delay = if remaining.is_zero() {
-                interval.min(SCHEDULE_RECHECK)
-            } else {
-                remaining.min(SCHEDULE_RECHECK)
-            };
-            tokio::time::sleep(delay).await;
+            let interval = manager.effective_interval(&runtime);
+            tokio::time::sleep(runtime.schedule_sleep(interval)).await;
             if !runtime.polling_enabled.load(Ordering::Acquire)
                 || runtime.poll_generation.load(Ordering::Acquire) != generation
             {
@@ -59,7 +47,7 @@ pub(crate) fn start_polling(app: &AppHandle, runtime: &Runtime) {
             // this task sleeps. Recheck the current completion time before
             // requesting its fair permit; missed checks never queue a burst.
             if !runtime
-                .sync_check_delay(effective_poll_interval(&manager, &runtime))
+                .sync_check_delay(manager.effective_interval(&runtime))
                 .is_zero()
             {
                 continue;
@@ -72,15 +60,6 @@ pub(crate) fn start_polling(app: &AppHandle, runtime: &Runtime) {
             }
         }
     });
-}
-
-pub(super) fn effective_poll_interval(manager: &ConnectionManager, runtime: &Runtime) -> Duration {
-    let interval = manager.effective_interval(runtime);
-    if runtime.status() == SyncStatus::Offline {
-        interval.max(OFFLINE_BACKOFF)
-    } else {
-        interval
-    }
 }
 
 pub(in crate::application::linux) fn stop_polling(runtime: &Runtime) {

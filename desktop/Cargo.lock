@@ -4060,11 +4060,14 @@ dependencies = [
 
 [[package]]
 name = "shellx-drive-desktop"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "chrono",
  "directories",
+ "gdkx11",
+ "gtk",
  "libc",
+ "objc2-foundation",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -4084,12 +4087,14 @@ dependencies = [
 
 [[package]]
 name = "shellx-drive-desktop-core"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "base64 0.23.1",
  "chrono",
  "directories",
  "glib",
+ "icu_normalizer",
+ "icu_properties",
  "keyring",
  "libc",
  "reqwest",
@@ -4106,7 +4111,7 @@ dependencies = [
 
 [[package]]
 name = "shellx-drive-updater-verifier"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "base64 0.23.1",
  "minisign-verify",

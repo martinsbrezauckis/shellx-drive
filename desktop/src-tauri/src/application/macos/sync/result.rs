@@ -16,7 +16,7 @@ pub(super) fn settle_root_refresh_failure(
     settle_result(app, runtime, Err(error))
 }
 
-pub(super) fn settle_result(
+pub(in crate::application::macos) fn settle_result(
     app: &tauri::AppHandle,
     runtime: &Runtime,
     result: CoreResult<()>,
@@ -66,7 +66,8 @@ mod tests {
 
     #[test]
     fn refused_loopback_transport_is_offline() {
-        let client = DriveHttpClient::new("https://127.0.0.1:0").expect("valid test origin");
+        let client = shellx_drive_desktop_core::DriveHttpClient::new("https://127.0.0.1:0")
+            .expect("valid test origin");
         let error = tauri::async_runtime::block_on(client.validate_server())
             .expect_err("closed loopback port must refuse the request");
         assert!(is_transient_server_unavailable(&error));

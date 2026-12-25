@@ -6,6 +6,10 @@
 
 use super::*;
 use crate::application::sync_terminal::session::admit_user_session_response_during_publication;
+use crate::application::{begin_stopped, stop_sync};
+use shellx_drive_desktop_core::{
+    remove_empty_folders, DisconnectMarkerCleanup, LifecycleOperation,
+};
 use tauri::AppHandle;
 
 /// Refresh configured authority before any manual, periodic, or startup sync.
@@ -17,6 +21,9 @@ pub(crate) async fn refresh_authorized_roots(runtime: &Runtime) -> CoreResult<()
     runtime.ensure_disconnect_cleanup_complete()?;
     let mut operation = runtime.coordinator.begin_lifecycle_operation()?;
     let current = runtime.coordinator.snapshot();
+    // Every pass and every answer begins here, also while the server cannot be
+    // reached.
+    replacement::put_back(&current);
     let refresh = async {
         let session = runtime.current_session()?;
         let token = runtime.current_token(&session)?;
@@ -37,7 +44,7 @@ pub(crate) async fn refresh_authorized_roots(runtime: &Runtime) -> CoreResult<()
             false,
         )?;
         if let Err(error) = runtime.store.save(&candidate) {
-            rollback_created_markers(&materialized.created_markers);
+            materialized.take_back(candidate.sync_root_base.as_deref());
             return Err(error);
         }
         operation.finish_state(candidate);
@@ -98,11 +105,9 @@ pub(crate) async fn start_pair_impl(
         .ensure_disconnect_cleanup_complete()
         .map_err(user_error)?;
     let pairing_generation = runtime.auth_offboarding.admit_login().map_err(user_error)?;
+    let mut stopped = stop_sync(runtime).await.map_err(user_error)?;
     let _auth_publication = runtime.auth_publication.lock().await;
-    let mut operation = runtime
-        .coordinator
-        .begin_lifecycle_operation()
-        .map_err(user_error)?;
+    let mut operation = begin_stopped(&mut stopped).map_err(user_error)?;
     let current = runtime.coordinator.snapshot();
     let base = PathBuf::from(local_root.trim());
     if !base.exists() {
@@ -112,7 +117,7 @@ pub(crate) async fn start_pair_impl(
     let token = runtime.current_token(&session).map_err(user_error)?;
     let client = DriveHttpClient::new(&session.server_url).map_err(user_error)?;
     let selected = admit_user_session_response_during_publication(
-        &runtime,
+        runtime,
         &session,
         &token,
         client
@@ -128,7 +133,7 @@ pub(crate) async fn start_pair_impl(
     // Pairing validates the exact opaque subject up front. An item grant can
     // never fall back to its workspace manifest or reveal a sibling locally.
     let selected_manifest = admit_user_session_response_during_publication(
-        &runtime,
+        runtime,
         &session,
         &token,
         client.sync_root_manifest(&token, &selected).await,
@@ -141,15 +146,17 @@ pub(crate) async fn start_pair_impl(
     let roots = vec![selected.clone()];
 
     if !runtime.auth_offboarding.may_publish(pairing_generation) {
-        return Err("Pairing was canceled by a newer sign-in or Disconnect.".to_string());
+        return Err(
+            "This stopped, because you signed in again or are removing this server.".to_string(),
+        );
     }
     runtime
         .require_captured_setup_session_during_publication(&session, &token)
         .map_err(user_error)?;
 
-    let id = manager
-        .id_for_runtime(runtime)
-        .ok_or_else(|| "That server connection is no longer available.".to_string())?;
+    let id = manager.id_for_runtime(runtime).ok_or_else(|| {
+        "This server is not in the app any more. Open Servers and try again.".to_string()
+    })?;
     let admission = manager.admission.lock().await;
     if current.pair_count() == 0 {
         manager
@@ -186,24 +193,28 @@ pub(crate) async fn start_pair_impl(
         .activate_pair(&selected_pair_id)
         .map_err(user_error)?;
     if let Err(error) = runtime.store.save(&candidate) {
-        rollback_created_markers(&materialized.created_markers);
+        materialized.take_back(candidate.sync_root_base.as_deref());
         return Err(user_error(error));
     }
     operation
         .publish_persisted_state(candidate.clone())
         .map_err(user_error)?;
     drop(materialized);
-    invalidate_pending_confirmation(&runtime);
+    invalidate_pending_confirmation(runtime);
     operation.finish_state(candidate);
     drop(admission);
     drop(_auth_publication);
-    update_tray(&app, &runtime);
-    start_polling(&app, &runtime);
-    if manager.may_sync(runtime) {
-        sync_now_impl(&app, &runtime).await
-    } else {
-        Ok(runtime.view())
+    update_tray(app, runtime);
+    start_polling(app, runtime);
+    if !manager.may_sync(runtime) {
+        return Ok(runtime.view());
     }
+    // The page waits for this answer, and the sync can take hours.
+    let (app, added) = (app.clone(), Arc::clone(runtime));
+    tauri::async_runtime::spawn(async move {
+        let _ = sync_now_impl(&app, &added).await;
+    });
+    Ok(runtime.view())
 }
 
 #[tauri::command]
@@ -223,7 +234,7 @@ pub(super) async fn add_root(
         .coordinator
         .snapshot()
         .sync_root_base
-        .ok_or_else(|| "Connect a first Drive root before adding another.".to_string())?;
+        .ok_or_else(|| "Finish adding this server first. Then add more locations.".to_string())?;
     start_pair_impl(
         &app,
         &runtime,
@@ -270,7 +281,7 @@ async fn replace_folder_transaction(
     )
     .await
     .map_err(|_| {
-        "This server's sync is still stopping. Retry the folder change when it has stopped."
+        "This server is still finishing its sync, so the folder was not changed. Try again in a moment."
             .to_string()
     })?
     .map_err(user_error)?;
@@ -279,7 +290,7 @@ async fn replace_folder_transaction(
     let mut operation = stop_request
         .try_begin()
         .map_err(user_error)?
-        .ok_or_else(|| "This server started syncing again. Retry the folder change.".to_string())?;
+        .ok_or_else(|| "This server started to sync again, so the folder was not changed. Try again in a moment.".to_string())?;
     manager
         .ensure_folder_may_change(runtime)
         .await
@@ -356,10 +367,10 @@ async fn replace_folder_transaction(
         .require_captured_setup_session_during_publication(&session, &bearer)
         .map_err(user_error)?;
     let base = PathBuf::from(local_root.trim());
-    ensure_empty_local_root(&base).map_err(user_error)?;
-    let id = manager
-        .id_for_runtime(runtime)
-        .ok_or_else(|| "That server connection is no longer available.".to_string())?;
+    ensure_only_leftovers(&base).map_err(user_error)?;
+    let id = manager.id_for_runtime(runtime).ok_or_else(|| {
+        "This server is not in the app any more. Open Servers and try again.".to_string()
+    })?;
     let _admission = manager.admission.lock().await;
     manager
         .validate_local_folder(&id, &base)
@@ -398,12 +409,12 @@ async fn replace_folder_transaction(
     let selected_id = match selected_id {
         Ok(id) => id,
         Err(error) => {
-            rollback_created_markers(&materialized.created_markers);
+            materialized.take_back(candidate.sync_root_base.as_deref());
             return Err(error);
         }
     };
     if let Err(error) = candidate.activate_pair(&selected_id) {
-        rollback_created_markers(&materialized.created_markers);
+        materialized.take_back(candidate.sync_root_base.as_deref());
         return Err(user_error(error));
     }
     if let Some(pair) = candidate.pair.as_ref() {
@@ -419,15 +430,41 @@ async fn replace_folder_transaction(
             ))
             .unwrap_or_default();
     }
-    if let Err(error) = runtime.store.save(&candidate) {
-        rollback_created_markers(&materialized.created_markers);
-        return Err(user_error(error));
-    }
-    operation.finish_state(candidate);
+    // Its handles would keep the folders from being removed again.
+    let created = materialized.into_created();
+    use_new_folder(
+        &runtime.store,
+        &mut operation,
+        &current,
+        candidate,
+        &created,
+    )
+    .map_err(user_error)?;
     runtime.local_usage_cache.invalidate();
     invalidate_pending_confirmation(runtime);
     update_tray(app, runtime);
     Ok(runtime.view())
+}
+
+/// The lifecycle reservation keeps the in-memory old binding intact until the complete
+/// candidate has reached the protected state store. Only then the old folder loses what
+/// the app made in it. The files of the person stay there.
+pub(super) fn use_new_folder(
+    store: &StateStore,
+    operation: &mut LifecycleOperation,
+    old: &DesktopState,
+    candidate: DesktopState,
+    created: &[SyncPair],
+) -> CoreResult<()> {
+    if let Err(error) = store.save(&candidate) {
+        rollback_created_markers(created, candidate.sync_root_base.as_deref());
+        return Err(error);
+    }
+    operation.finish_state(candidate);
+    for location in DisconnectMarkerCleanup::for_locations(old) {
+        disconnect_cleanup::clean_disconnected_folder(&location);
+    }
+    Ok(())
 }
 
 /// Mutate a detached candidate state only. Callers save it atomically before
@@ -438,6 +475,61 @@ struct MaterializedRoots {
     created_markers: Vec<SyncPair>,
     _directory_pins: Vec<Vec<fs::File>>,
     _root_guards: Vec<pair_root_identity::PairRootGuard>,
+}
+
+impl MaterializedRoots {
+    /// Without the handles, which keep the folders from being removed.
+    fn into_created(self) -> Vec<SyncPair> {
+        self.created_markers
+    }
+
+    fn take_back(self, base: Option<&Path>) {
+        rollback_created_markers(&self.into_created(), base);
+    }
+}
+
+/// One new location, with what holds its folder.
+struct NewLocation {
+    state: DesktopState,
+    pair: SyncPair,
+    disposition: PairMarkerDisposition,
+    directory_pins: Vec<fs::File>,
+    root_guard: pair_root_identity::PairRootGuard,
+}
+
+fn make_location(
+    state: &DesktopState,
+    root: &SyncRoot,
+    base: &Path,
+    relative_path: &Path,
+    session: &SessionIdentity,
+    normalized_server_url: &str,
+) -> CoreResult<NewLocation> {
+    let directory_pins = ensure_local_directory_pinned(base, relative_path)?;
+    let local_root = base.join(relative_path);
+    let root_guard = guard_configured_pair_roots(state, &local_root)?;
+    let pair = SyncPair {
+        server_url: normalized_server_url.to_string(),
+        account_email: session.email.clone(),
+        workspace_id: root.workspace_id.clone(),
+        workspace_name: root.label.clone(),
+        remote_root_id: root.root_file_id.clone(),
+        remote_root_name: root.root_file_id.as_ref().map(|_| root.label.clone()),
+        local_root: local_root.clone(),
+        local_root_identity: Some(root_guard.required_identity.clone()),
+    };
+    let mut state = state.clone();
+    state.configure_pair(pair.clone())?;
+    state.record_sync_root(&pair, root.clone())?;
+    let marker = PairMarker::from(&pair);
+    let disposition = root_guard.write_or_recognize_marker(&local_root, &marker)?;
+    Ok(NewLocation {
+        state,
+        pair,
+        disposition,
+        directory_pins,
+        root_guard,
+    })
 }
 
 fn materialize_discovered_roots(
@@ -464,7 +556,12 @@ fn materialize_discovered_roots(
             base.as_deref().ok_or_else(|| DesktopError::NeedsSetup)?,
         )?]
     } else {
-        plan_local_root_locations(&roots)?
+        // A pre-role-aware retained pair has no authoritative local container.
+        // Discovery can still mark or repair old roots, but it cannot invent a path
+        // for a new server authority.
+        let base = base.as_deref();
+        let planned = base.map(|base| plan_local_root_locations(&working, &roots, base));
+        planned.transpose()?.unwrap_or_default()
     };
     let mut materialized = MaterializedRoots {
         created_markers: Vec::new(),
@@ -483,55 +580,24 @@ fn materialize_discovered_roots(
             continue;
         }
         let Some(base) = base.as_deref() else {
-            // A pre-role-aware retained pair has no authoritative local
-            // container. Discovery can still mark/remediate old roots, but
-            // cannot invent a path for a new server authority.
             continue;
         };
-        let directory_pins = match ensure_local_directory_pinned(base, &location.relative_path) {
-            Ok(pins) => pins,
+        let path = &location.relative_path;
+        let made = make_location(&working, &root, base, path, session, normalized_server_url);
+        let made = match made {
+            Ok(made) => made,
             Err(error) => {
-                rollback_created_markers(&materialized.created_markers);
+                remove_empty_folders(&base.join(path), base);
+                materialized.take_back(Some(base));
                 return Err(error);
             }
         };
-        let local_root = base.join(&location.relative_path);
-        let root_guard = match guard_configured_pair_roots(&working, &local_root) {
-            Ok(guard) => guard,
-            Err(error) => {
-                rollback_created_markers(&materialized.created_markers);
-                return Err(error);
-            }
-        };
-        let pair = SyncPair {
-            server_url: normalized_server_url.to_string(),
-            account_email: session.email.clone(),
-            workspace_id: root.workspace_id.clone(),
-            workspace_name: root.label.clone(),
-            remote_root_id: root.root_file_id.clone(),
-            remote_root_name: root.root_file_id.as_ref().map(|_| root.label.clone()),
-            local_root: local_root.clone(),
-            local_root_identity: Some(root_guard.required_identity.clone()),
-        };
-        let mut next = working.clone();
-        if let Err(error) = next
-            .configure_pair(pair.clone())
-            .and_then(|()| next.record_sync_root(&pair, root.clone()))
-        {
-            rollback_created_markers(&materialized.created_markers);
-            return Err(error);
+        if made.disposition == PairMarkerDisposition::Created {
+            materialized.created_markers.push(made.pair);
         }
-        match root_guard.write_or_recognize_marker(&local_root, &PairMarker::from(&pair)) {
-            Ok(PairMarkerDisposition::Created) => materialized.created_markers.push(pair.clone()),
-            Ok(PairMarkerDisposition::ExistingIdentical) => {}
-            Err(error) => {
-                rollback_created_markers(&materialized.created_markers);
-                return Err(error);
-            }
-        }
-        materialized._directory_pins.push(directory_pins);
-        materialized._root_guards.push(root_guard);
-        working = next;
+        materialized._directory_pins.push(made.directory_pins);
+        materialized._root_guards.push(made.root_guard);
+        working = made.state;
     }
     *state = working;
     Ok(materialized)
@@ -554,7 +620,8 @@ fn choose_root_base(
                         .to_string(),
                 ));
             }
-            ensure_empty_local_root(&requested)?;
+            // The caller holds the folder admission, and no other server uses it.
+            remove_leftovers(&requested)?;
             state.sync_root_base = Some(requested.clone());
             Ok(Some(requested))
         }
@@ -577,8 +644,13 @@ fn adopt_legacy_pairs(state: &mut DesktopState, roots: &[SyncRoot]) -> CoreResul
     Ok(())
 }
 
-fn rollback_created_markers(created: &[SyncPair]) {
+/// These locations could not be saved, so everything that was made for them goes again.
+/// Otherwise the folder that the person chose would not be empty at the next try.
+fn rollback_created_markers(created: &[SyncPair], base: Option<&Path>) {
     for pair in created.iter().rev() {
         let _ = pair_marker::remove(&pair.local_root, &PairMarker::from(pair));
+        if let Some(base) = base {
+            remove_empty_folders(&pair.local_root, base);
+        }
     }
 }

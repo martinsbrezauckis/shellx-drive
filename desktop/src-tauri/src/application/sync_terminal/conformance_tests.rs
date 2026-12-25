@@ -300,8 +300,7 @@ fn corpus_executes_collision_conflict_and_restore_plans_through_core() {
 #[test]
 fn every_platform_adapter_delegates_terminal_projection_to_the_shared_policy() {
     for (platform, source) in [
-        ("Linux", include_str!("../linux/sync/all_roots.rs")),
-        ("macOS", include_str!("../macos/sync/all_roots.rs")),
+        ("Linux and macOS", include_str!("../unix_sync/all_roots.rs")),
         ("Windows", include_str!("../../windows/sync_runtime.rs")),
     ] {
         for fragment in [

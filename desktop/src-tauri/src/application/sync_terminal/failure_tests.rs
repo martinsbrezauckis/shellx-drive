@@ -7,7 +7,7 @@ use std::{
 use shellx_drive_desktop_core::DriveHttpClient;
 use shellx_drive_desktop_core::{
     CredentialStore, DesktopError, DesktopState, FakeCredentialStore, Result as CoreResult,
-    StateStore, SyncPair, SyncStatus,
+    StateStore, SyncPair, SyncRun, SyncStatus,
 };
 
 #[cfg(target_os = "linux")]
@@ -227,4 +227,48 @@ fn scheduled_checks_go_on_while_work_is_left() {
     let mut operation = runtime.coordinator.begin_lifecycle_operation().unwrap();
     operation.finish_state(state);
     assert!(!runtime.may_start_scheduled_check(), "paused");
+}
+
+/// Somebody who lets the app look once an hour still wants a new server to finish, and a
+/// notebook that is back on the network to go on.
+#[test]
+fn unfinished_work_and_a_lost_line_do_not_wait_for_a_long_interval() {
+    use std::time::Duration;
+    let [short, minute, hour] = [20, 60, 3600].map(Duration::from_secs);
+    let directory = tempfile::tempdir().unwrap();
+    let credentials = Arc::new(FakeCredentialStore::default());
+    let state_path = directory.path().join("state.json");
+    let (runtime, pair) = runtime(state_path, Arc::clone(&credentials), &pair().server_url);
+    let key = Runtime::credential_key(&pair.server_url, &pair.account_email);
+    credentials.set(&key, "test-bearer").unwrap();
+    let after = |end: fn(&mut SyncRun), offline: bool| {
+        let mut run = runtime.coordinator.begin_run().unwrap();
+        end(&mut run);
+        let state = run.state().clone();
+        run.finish_state(state);
+        runtime.coordinator.set_offline(offline);
+        runtime.mark_sync_check_finished();
+        for interval in [short, hour] {
+            assert!(runtime.schedule_sleep(interval) <= short);
+        }
+        // Rounded, because the test takes a moment too.
+        [short, hour].map(|interval| {
+            let wait = runtime.sync_check_delay(interval) + Duration::from_secs(5);
+            Duration::from_secs(wait.as_secs() / 10 * 10)
+        })
+    };
+    let done = |run: &mut SyncRun| run.record_success(Default::default(), chrono::Utc::now());
+    // A new server has its first sync at once, whatever the person chose, and so has one
+    // whose app was closed in the middle of the work. The others wait.
+    let first = || {
+        runtime.begin_schedule();
+        let (wait, sleep) = (runtime.sync_check_delay(hour), runtime.schedule_sleep(hour));
+        (wait.is_zero(), sleep <= Duration::from_secs(1))
+    };
+    assert_eq!(after(done, false), [short, hour]);
+    assert_eq!(first(), (false, false));
+    let work_left = |run: &mut SyncRun| run.record_reviews(Vec::new());
+    assert_eq!(after(work_left, false), [short, minute]);
+    assert_eq!(first(), (true, true));
+    assert_eq!(after(done, true), [minute, minute]);
 }

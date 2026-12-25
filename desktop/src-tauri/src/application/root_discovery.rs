@@ -4,10 +4,12 @@
 //! materialize a root. Native adapters own that later publication step.
 
 use serde::Serialize;
-use shellx_drive_desktop_core::{Result as CoreResult, SyncRoot, SyncRootKind, SyncRootRole};
+use shellx_drive_desktop_core::{
+    DesktopState, Result as CoreResult, SyncRoot, SyncRootKind, SyncRootRole,
+};
 use tauri::State;
 
-use super::{ConnectionManager, Runtime};
+use super::{commands::present_error, ConnectionManager, Runtime};
 pub(crate) mod page;
 mod refresh;
 pub(crate) use refresh::discover_for_sync_refresh;
@@ -39,21 +41,26 @@ pub(crate) struct FolderChoice {
     pub(crate) owner_label: String,
     pub(crate) role: SyncRootRole,
     pub(crate) label: String,
+    /// It syncs with this computer already.
+    pub(crate) connected: bool,
 }
 
 /// Root selectors retain only the opaque server subject. Presentation data is
 /// bounded metadata from root discovery, never a workspace-manifest path.
-fn root_choice(root: &SyncRoot) -> FolderChoice {
+fn root_choice(root: &SyncRoot, state: &DesktopState) -> FolderChoice {
     FolderChoice {
         remote_root_id: root.root_file_id.clone(),
         sync_root_id: root.id.clone(),
         owner_label: root.owner_label.clone(),
         role: root.role,
         label: root.label.clone(),
+        connected: state.pairs().any(|pair| {
+            pair.workspace_id == root.workspace_id && pair.remote_root_id == root.root_file_id
+        }),
     }
 }
 
-pub(crate) fn workspace_choices(roots: &[SyncRoot]) -> Vec<WorkspaceChoice> {
+pub(crate) fn workspace_choices(roots: &[SyncRoot], state: &DesktopState) -> Vec<WorkspaceChoice> {
     roots
         .iter()
         .map(|root| WorkspaceChoice {
@@ -63,7 +70,7 @@ pub(crate) fn workspace_choices(roots: &[SyncRoot]) -> Vec<WorkspaceChoice> {
             } else {
                 format!("Shared with me / {}", root.owner_label)
             },
-            locations: vec![root_choice(root)],
+            locations: vec![root_choice(root, state)],
         })
         .collect()
 }
@@ -82,10 +89,10 @@ pub(crate) async fn list_workspaces(
 ) -> Result<Vec<WorkspaceChoice>, String> {
     let runtime = manager
         .resolve(connection_id.as_deref())
-        .map_err(|error| error.to_string())?;
+        .map_err(present_error)?;
     discover_workspace_choices(&runtime)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(present_error)
 }
 
 #[tauri::command]
@@ -96,21 +103,21 @@ pub(crate) async fn list_workspace_page(
 ) -> Result<page::WorkspaceChoicePage, String> {
     let runtime = manager
         .resolve(connection_id.as_deref())
-        .map_err(|error| error.to_string())?;
+        .map_err(present_error)?;
     page::discover_workspace_choice_page(&runtime, cursor.as_deref(), 50)
         .await
-        .map_err(|error| error.to_string())
+        .map_err(present_error)
 }
 
 #[cfg(test)]
 mod tests {
-    use shellx_drive_desktop_core::{SyncRoot, SyncRootKind, SyncRootRole};
+    use shellx_drive_desktop_core::{SyncPair, SyncRoot, SyncRootKind, SyncRootRole};
 
     use super::*;
 
     #[test]
     fn root_picker_names_each_owned_workspace_without_changing_opaque_subjects() {
-        let choices = workspace_choices(&[
+        let roots = [
             SyncRoot {
                 id: "workspace:personal".to_string(),
                 kind: SyncRootKind::Workspace,
@@ -147,7 +154,8 @@ mod tests {
                 expires_at: None,
                 label: "Reports".to_string(),
             },
-        ]);
+        ];
+        let choices = workspace_choices(&roots, &DesktopState::default());
 
         assert_eq!(choices[0].name, "My files");
         assert_eq!(choices[0].id, "personal");
@@ -164,5 +172,26 @@ mod tests {
             choices[2].locations[0].remote_root_id.as_deref(),
             Some("folder")
         );
+
+        // The same workspace with another folder of it is another location.
+        for (folder, connected) in [("folder", [false, false, true]), ("other", [false; 3])] {
+            let pair = SyncPair {
+                server_url: "https://drive.example.test".to_string(),
+                account_email: "me@example.test".to_string(),
+                workspace_id: "shared".to_string(),
+                workspace_name: "Shared".to_string(),
+                remote_root_id: Some(folder.to_string()),
+                remote_root_name: None,
+                local_root: "/drive".into(),
+                local_root_identity: None,
+            };
+            let state = DesktopState {
+                pair: Some(pair),
+                ..DesktopState::default()
+            };
+            let choices = workspace_choices(&roots, &state);
+            let found = choices.iter().map(|choice| choice.locations[0].connected);
+            assert_eq!(found.collect::<Vec<_>>(), connected, "{folder}");
+        }
     }
 }

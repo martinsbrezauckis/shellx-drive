@@ -1,73 +1,11 @@
 //! Windows startup, tray, notification, and Tauri application shell.
 
 use super::app_updates::PendingDesktopUpdate;
-use super::tray_policy::status_label;
 use super::*;
-use tauri::Emitter;
-
-fn tray_tooltip(manager: &ConnectionManager) -> String {
-    let view = manager.view();
-    let attention = view
-        .connections
-        .iter()
-        .filter(|connection| {
-            matches!(
-                connection.view.status,
-                "needs_review" | "needs_reconnect" | "offline" | "error"
-            )
-        })
-        .count();
-    let syncing = view
-        .connections
-        .iter()
-        .filter(|connection| connection.view.status == "syncing")
-        .count();
-    format!(
-        "ShellX Drive — {} servers · {} syncing · {} need attention",
-        view.connections.len(),
-        syncing,
-        attention
-    )
-}
-
-fn build_tray_menu<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    manager: &ConnectionManager,
-) -> tauri::Result<Menu<R>> {
-    let menu = Menu::new(app)?;
-    let status = MenuItem::with_id(app, "status", tray_tooltip(manager), false, None::<&str>)?;
-    menu.append(&status)?;
-    let show = MenuItem::with_id(app, "show", "Open ShellX Drive", true, None::<&str>)?;
-    menu.append(&show)?;
-    for connection in manager.view().connections {
-        let item = MenuItem::with_id(
-            app,
-            format!("connection:{}", connection.id),
-            format!(
-                "{} — {}",
-                connection.name,
-                status_label(connection.view.status)
-            ),
-            true,
-            None::<&str>,
-        )?;
-        menu.append(&item)?;
-    }
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let separator = PredefinedMenuItem::separator(app)?;
-    menu.append(&separator)?;
-    menu.append(&quit)?;
-    Ok(menu)
-}
+use crate::application::{background, tray_menu, tray_text};
 
 pub(crate) fn update_tray(app: &tauri::AppHandle, _runtime: &Runtime) {
-    let manager = app.state::<ConnectionManager>();
-    if let Some(tray) = app.tray_by_id("drive-tray") {
-        let _ = tray.set_tooltip(Some(tray_tooltip(&manager)));
-        if let Ok(menu) = build_tray_menu(app, &manager) {
-            let _ = tray.set_menu(Some(menu));
-        }
-    }
+    tray_menu::update(app);
 }
 
 pub(super) fn notify_actionable(
@@ -79,11 +17,7 @@ pub(super) fn notify_actionable(
         return;
     }
     let view = runtime.view();
-    let body = if view.status == "needs_review" {
-        format!("{} Drive item(s) need your decision.", view.review_count)
-    } else {
-        "Drive needs your attention. Open ShellX Drive for the next safe step.".to_string()
-    };
+    let body = tray_text::notification(view.status, view.review_count, view.error.is_some());
     let _ = app
         .notification()
         .builder()
@@ -93,7 +27,7 @@ pub(super) fn notify_actionable(
 }
 
 pub(super) fn user_error(error: DesktopError) -> String {
-    error.to_string()
+    crate::application::commands::present_error(error)
 }
 
 pub(super) fn run_from_args() -> i32 {
@@ -106,20 +40,28 @@ pub(super) fn run_from_args() -> i32 {
         eprintln!("ShellX Drive Desktop uninstall cleanup accepts no additional arguments.");
         return 2;
     }
-    if !uninstall_cleanup && first_arg.is_some() {
+    let at_login = background::is_login_start(std::env::args_os().skip(1));
+    if !uninstall_cleanup && first_arg.is_some() && !at_login {
         eprintln!("ShellX Drive Desktop does not accept command-line arguments on Windows.");
         return 2;
     }
-    let instance_lease = match instance_lock::DesktopInstanceLease::acquire() {
+    let mut answered = false;
+    let lease = if uninstall_cleanup {
+        instance_lock::DesktopInstanceLease::acquire()
+    } else {
+        instance_lock::DesktopInstanceLease::acquire_at_start(|| {
+            answered = !at_login && second_start::show_running_app();
+            answered
+        })
+    };
+    let instance_lease = match lease {
         Ok(Some(lease)) => lease,
         Ok(None) if uninstall_cleanup => {
             eprintln!("ShellX Drive Desktop must be closed before uninstall cleanup.");
             return 1;
         }
+        Ok(None) if answered || at_login => return 0,
         Ok(None) => {
-            if instance_lock::focus_existing_main_window() {
-                return 0;
-            }
             eprintln!(
                 "ShellX Drive Desktop is already running in another Windows session. Close it there before continuing."
             );
@@ -141,10 +83,10 @@ pub(super) fn run_from_args() -> i32 {
         };
     }
 
-    run(instance_lease)
+    run(instance_lease, at_login)
 }
 
-fn run(_instance_lease: instance_lock::DesktopInstanceLease) -> i32 {
+fn run(_instance_lease: instance_lock::DesktopInstanceLease, at_login: bool) -> i32 {
     let runtime = match Runtime::new() {
         Ok(runtime) => Arc::new(runtime),
         Err(error) => {
@@ -159,23 +101,18 @@ fn run(_instance_lease: instance_lock::DesktopInstanceLease) -> i32 {
             return 1;
         }
     };
-    if let Err(error) = runtime
-        .platform
-        .set_launch_at_login(manager.preferences().launch_at_login)
-    {
-        runtime.coordinator.record_error(format!(
-            "Drive could not restore its launch-at-sign-in registration: {error}"
-        ));
-        let _ = runtime.save();
-    }
+    crate::application::commands::restore_launch_at_login(&manager);
     // A pending-candidate slot can represent a write that completed just
     // before a provider error or process crash. Reconcile it before allowing
     // automatic sync to use any canonical credential.
+    let mut start = background::Start {
+        at_login,
+        ..Default::default()
+    };
     for runtime in manager.all_runtimes() {
-        if let Err(error) =
-            crate::application::update_service::reconcile_desktop_update_restart(&runtime)
-        {
-            eprintln!("ShellX Drive Desktop could not reconcile a connection's pending update restart: {error}");
+        match crate::application::update_service::reconcile_desktop_update_restart(&runtime) {
+            Ok(readback) => start.note_update(&readback),
+            Err(error) => eprintln!("ShellX Drive Desktop could not reconcile a connection's pending update restart: {error}"),
         }
         runtime.set_candidate_recovery_pending(true);
         // An interrupted Disconnect owns the exact candidate and canonical slots
@@ -226,6 +163,7 @@ fn run(_instance_lease: instance_lock::DesktopInstanceLease) -> i32 {
             sync_runtime::recheck_reviews,
             set_paused,
             super::super::commands::set_launch_at_login,
+            crate::application::sign_in_watch::sign_in_notice_shown,
             super::super::commands::open_local_folder,
             super::super::commands::open_drive,
             disconnect,
@@ -236,19 +174,11 @@ fn run(_instance_lease: instance_lock::DesktopInstanceLease) -> i32 {
         ])
         .setup(move |app| {
             let handle = app.handle();
+            background::create_window(handle, start)?;
+            let running = handle.clone();
+            second_start::on_second_start(move || background::show_window(&running));
             let manager = handle.state::<ConnectionManager>();
-            let menu = build_tray_menu(handle, &manager)?;
-            TrayIconBuilder::with_id("drive-tray")
-                .menu(&menu)
-                .icon(
-                    handle
-                        .default_window_icon()
-                        .cloned()
-                        .expect("ShellX Drive tray icon is bundled"),
-                )
-                .tooltip(tray_tooltip(&manager))
-                .show_menu_on_left_click(false)
-                .build(app)?;
+            tray_menu::create(handle)?;
             for connection_runtime in manager.all_runtimes() {
                 if connection_runtime.coordinator.snapshot().pair.is_some()
                     && manager.may_sync(&connection_runtime)
@@ -281,45 +211,21 @@ fn run(_instance_lease: instance_lock::DesktopInstanceLease) -> i32 {
                 }
             }
             super::super::desktop_agent::resume_agent_disconnect_completion(handle);
+            if start.updated_by_person {
+                crate::application::update_service::show_after_update(handle);
+            }
             Ok(())
         })
-        .on_menu_event(|app, event| {
-            let id = event.id().as_ref();
-            match id {
-                "quit" => app.exit(0),
-                "show" => show_main_window(app),
-                _ => {
-                    if let Some(connection_id) = id.strip_prefix("connection:") {
-                        show_main_window(app);
-                        let _ = app.emit_to(
-                            "main",
-                            "shellx-drive-open-connection",
-                            connection_id.to_string(),
-                        );
-                    }
-                }
+        .on_window_event(background::on_window_event)
+        .on_menu_event(tray_menu::on_menu_event)
+        .on_tray_icon_event(tray_menu::on_icon_event)
+        .build(tauri::generate_context!())
+        .expect("Tauri desktop shell failed")
+        .run(|_, event| {
+            use tauri::RunEvent::{Exit, ExitRequested};
+            if matches!(event, ExitRequested { .. } | Exit) {
+                second_start::stop_listening();
             }
-        })
-        .on_tray_icon_event(|app, event| {
-            if matches!(
-                event,
-                TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                }
-            ) {
-                show_main_window(app);
-            }
-        })
-        .run(tauri::generate_context!())
-        .expect("Tauri desktop shell failed");
+        });
     0
-}
-
-fn show_main_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
 }

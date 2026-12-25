@@ -23,17 +23,19 @@ export function normalizeSyncLocations(rawLocations, activePairId, fallback = nu
   }] : [];
 }
 
-function rootStatusCopy(location) {
+// The words, and the class that gives them the colour of the state above.
+function rootStatus(location, serverStatus = "", isOnly = false) {
   const explicit = location.syncStatus.trim();
-  if (explicit === "needs_review") return "Needs review";
-  if (location.error) return "Error";
-  if (explicit === "error") return "Error";
-  if (explicit === "paused") return "Paused";
-  if (explicit === "syncing") return "Syncing";
-  if (explicit === "current") return "Current status details";
-  if (explicit === "managed") return "Managed automatically";
-  if (explicit) return explicit;
-  return location.active ? "Current status details" : "Managed automatically";
+  if (explicit === "needs_review") return ["Needs review", "needs-review"];
+  if (location.error || explicit === "error") return ["Error", "error"];
+  if (explicit === "paused") return ["Paused", "paused"];
+  // Without its server nothing syncs, and nobody knows whether a location is in step.
+  if (["offline", "needs_reconnect"].includes(serverStatus)) return ["", ""];
+  const inStep = ["current", "managed", "synced"].includes(explicit);
+  // The state of a location is from its last sync. With several, the running one may be
+  // about another; the only one says what its server says.
+  if (explicit === "syncing" || (inStep && isOnly && serverStatus === "syncing")) return ["Syncing", "syncing"];
+  return inStep ? ["Synced", "synced"] : ["", ""];
 }
 
 export function filterSyncLocations(locations, query = "") {
@@ -42,7 +44,7 @@ export function filterSyncLocations(locations, query = "") {
   return locations.filter((location) => [
     location.driveLocation,
     location.localRoot,
-    rootStatusCopy(location),
+    rootStatus(location)[0],
     location.error,
   ].some((value) => String(value ?? "").toLocaleLowerCase().includes(needle)));
 }
@@ -50,41 +52,44 @@ export function filterSyncLocations(locations, query = "") {
 export function renderSyncLocations(view, escapeHtml, filter = "") {
   if (!view.syncLocations.length) return "";
   const matching = filterSyncLocations(view.syncLocations, filter);
-  const totalCopy = view.syncLocations.length === 1 ? "1 Drive root" : `${view.syncLocations.length} Drive roots`;
-  const matchingCopy = matching.length === view.syncLocations.length
-    ? `Showing all ${totalCopy}`
-    : `Showing ${matching.length} of ${totalCopy}`;
+  const total = view.syncLocations.length;
+  const matchingCopy = matching.length === total ? `${total} locations` : `${matching.length} of ${total} locations`;
   const rows = matching.map((location) => {
-    const reviewDetailsBlocked = view.status === "syncing";
+    const [status, statusClass] = rootStatus(location, view.status, total === 1);
     const reviewDetails = !location.active && location.syncStatus === "needs_review"
-      ? `<button class="button sync-location-review" type="button" data-action="review-location" data-pair-id="${escapeHtml(location.id)}" aria-label="Review issues for ${escapeHtml(location.driveLocation)}" ${reviewDetailsBlocked ? "disabled title=\"A sync pass is active. Review details will be available when it finishes.\"" : ""}>Review issues</button>`
+      ? `<button class="button sync-location-review" type="button" data-action="review-location" data-pair-id="${escapeHtml(location.id)}" aria-label="Show questions for ${escapeHtml(location.driveLocation)}">Show questions</button>`
       : "";
-    return `<li class="sync-location${location.active ? " current-details" : ""}${location.error ? " has-error" : ""}" data-root-id="${escapeHtml(location.id)}">
+    return `<li class="sync-location${location.active ? " current-details" : ""}${location.error ? " has-error" : statusClass === "needs-review" ? " has-question" : ""}" data-root-id="${escapeHtml(location.id)}">
     <div class="sync-location-copy">
       <strong>${escapeHtml(location.driveLocation)}</strong>
       <span>${escapeHtml(location.localRoot)}</span>
       ${location.error ? `<small class="sync-location-error">${escapeHtml(location.error)}</small>` : ""}
     </div>
     <div class="sync-location-state">
-      <span class="root-status${location.error ? " root-status-error" : ""}">${escapeHtml(rootStatusCopy(location))}</span>
+      <span class="root-status ${statusClass}">${escapeHtml(status)}</span>
       ${reviewDetails}
     </div>
   </li>`;
   }).join("");
   return `<section class="settings-section" aria-labelledby="sync-locations-heading">
-    <h3 id="sync-locations-heading" tabindex="-1">Managed Drive roots</h3><p class="when">Each server and account connection uses its own local Drive folder. Every configured owned or shared root syncs automatically in one serialized pass. “Current status details” summarizes the selected root.</p>
-    <div class="sync-location-tools"><label>Find a Drive root<input type="search" data-sync-locations-filter autocomplete="off" placeholder="Name, local folder, status, or error" value="${escapeHtml(filter)}" /></label><output data-sync-locations-count role="status" aria-live="polite">${escapeHtml(matchingCopy)}</output></div>
-    ${rows ? `<ul class="sync-location-list">${rows}</ul>` : `<p class="empty sync-location-empty">No configured Drive roots match “${escapeHtml(filter)}”.</p>`}
+    <h3 id="sync-locations-heading" tabindex="-1">Locations</h3>${total > 1 ? `
+    <div class="sync-location-tools"><label>Find a location<input type="search" data-sync-locations-filter autocomplete="off" placeholder="Name, folder or status" value="${escapeHtml(filter)}" /></label><output data-sync-locations-count role="status" aria-live="polite">${escapeHtml(matchingCopy)}</output></div>` : ""}
+    ${rows ? `<ul class="sync-location-list">${rows}</ul>` : `<p class="empty sync-location-empty">No location matches “${escapeHtml(filter)}”.</p>`}
   </section>`;
 }
 
-export function renderDiscoveredRoots(locations, escapeHtml, selectedSyncRootId = "", inputName = "syncRootId") {
-  const rows = locations.map((location) => `<li><label><input type="radio" name="${inputName}" value="${escapeHtml(location.syncRootId)}" ${location.syncRootId === selectedSyncRootId ? "checked" : ""} />${escapeHtml(location.label)}</label></li>`).join("");
+/** With `showConnected`, what is connected already cannot be chosen again. */
+export function renderDiscoveredRoots(locations, escapeHtml, selectedSyncRootId = "", inputName = "syncRootId", showConnected = false) {
+  const rows = locations.map((location) => {
+    const connected = showConnected && location.connected;
+    const state = connected ? "disabled" : location.syncRootId === selectedSyncRootId ? "checked" : "";
+    return `<li><label><input type="radio" name="${inputName}" value="${escapeHtml(location.syncRootId)}" ${state} />${escapeHtml(location.label)}${connected ? ` <span class="root-status synced">Connected</span>` : ""}</label></li>`;
+  }).join("");
   return `<ul class="discovered-root-list">${rows}</ul>`;
 }
 
 export function formatByteSize(bytes) {
-  if (bytes === null || bytes === undefined || !Number.isFinite(Number(bytes)) || Number(bytes) < 0) return "Unavailable";
+  if (bytes === null || bytes === undefined || !Number.isFinite(Number(bytes)) || Number(bytes) < 0) return "Not known yet";
   const value = Number(bytes);
   if (value < 1024) return `${value} B`;
   const units = ["KB", "MB", "GB", "TB"];

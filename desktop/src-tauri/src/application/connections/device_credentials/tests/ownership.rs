@@ -80,7 +80,8 @@ fn device_credentials_legacy_ambiguous_owners_never_read_write_or_delete_the_bar
         .view()
         .connections
         .iter()
-        .all(|connection| connection.view.error.as_deref() == Some(RECOVERY)));
+        .all(|connection| connection.view.error
+            == Some(shellx_drive_desktop_core::saved_error_for_person(RECOVERY))));
     assert_eq!(
         harness
             .credentials

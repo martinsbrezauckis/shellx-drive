@@ -8,6 +8,7 @@ use tauri::State;
 use super::*;
 use crate::application::auth_publication::publish_second_factor;
 use crate::application::candidate_admission::ensure_candidate_admission;
+use crate::application::commands::SignInError;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,7 +25,7 @@ pub(super) async fn login_password(
     server_url: String,
     email: String,
     password: String,
-) -> Result<LoginReply, String> {
+) -> Result<LoginReply, SignInError> {
     manager.ensure_mutation_allowed().map_err(macos_error)?;
     let runtime = manager
         .resolve(connection_id.as_deref())
@@ -49,7 +50,9 @@ pub(super) async fn login_password(
         .await
         .map_err(macos_error)?;
     if !runtime.auth_offboarding.may_publish(generation) {
-        return Err("Sign-in was canceled; start sign-in again.".to_string());
+        return Err("Sign-in was canceled; start sign-in again."
+            .to_string()
+            .into());
     }
     ensure_candidate_admission(&runtime.coordinator.snapshot()).map_err(macos_error)?;
     let outcome = async {
@@ -82,7 +85,7 @@ pub(super) async fn continue_login(
     password: String,
     totp_code: Option<String>,
     recovery_code: Option<String>,
-) -> Result<LoginReply, String> {
+) -> Result<LoginReply, SignInError> {
     manager.ensure_mutation_allowed().map_err(macos_error)?;
     let runtime = manager
         .resolve(connection_id.as_deref())
@@ -99,10 +102,14 @@ pub(super) async fn continue_login(
             "Start with password sign-in before entering a second factor.".to_string()
         })?;
     if pending.email != email || pending.password != password {
-        return Err("Password sign-in changed; start sign-in again.".to_string());
+        return Err("Password sign-in changed; start sign-in again."
+            .to_string()
+            .into());
     }
     if !runtime.auth_offboarding.may_publish(pending.generation) {
-        return Err("Sign-in was canceled; start sign-in again.".to_string());
+        return Err("Sign-in was canceled; start sign-in again."
+            .to_string()
+            .into());
     }
     let client = DriveHttpClient::new(&pending.server_url).map_err(macos_error)?;
     candidate_recovery::require_login_identity(&runtime, client.normalized_url(), &email)
@@ -114,7 +121,9 @@ pub(super) async fn continue_login(
         .await
         .map_err(macos_error)?;
     if !runtime.auth_offboarding.may_publish(pending.generation) {
-        return Err("Sign-in was canceled; start sign-in again.".to_string());
+        return Err("Sign-in was canceled; start sign-in again."
+            .to_string()
+            .into());
     }
     ensure_candidate_admission(&runtime.coordinator.snapshot()).map_err(macos_error)?;
     let outcome = async {
@@ -145,6 +154,8 @@ pub(super) async fn continue_login(
     .await
 }
 
+// Keep the transaction's runtime, cancellation and authenticated response inputs explicit.
+#[allow(clippy::too_many_arguments)]
 async fn finish_login(
     app: &tauri::AppHandle,
     runtime: &Runtime,
@@ -154,7 +165,7 @@ async fn finish_login(
     outcome: LoginOutcome,
     password_for_second_factor: Option<String>,
     generation: u64,
-) -> Result<LoginReply, String> {
+) -> Result<LoginReply, SignInError> {
     match outcome {
         LoginOutcome::Authenticated {
             bearer_token,
@@ -174,8 +185,7 @@ async fn finish_login(
                 expires_at,
                 generation,
             )
-            .await
-            .map_err(macos_error)?;
+            .await?;
             shell::update_tray(app, runtime);
             Ok(LoginReply {
                 kind: "authenticated",

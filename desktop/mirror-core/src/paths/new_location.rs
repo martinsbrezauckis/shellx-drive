@@ -4,8 +4,9 @@
 //! prepared by another user of the computer: they would keep their rights in it,
 //! and what they put there goes to Drive in the name of the person.
 
-use std::{ffi::OsStr, fs};
+use std::{ffi::OsStr, fs, path::Path};
 
+use super::{ensure_not_link, PAIR_MARKER_FILE};
 use crate::{DesktopError, Result};
 
 /// What one entry of a list allows or denies somebody else to change, in one
@@ -136,6 +137,44 @@ fn covered(given: &[Entry], passed_on: &[Entry]) -> bool {
                 own.includes(denial) && allows_no_more(&given[..own_before], &passed_on[..before])
             })
         })
+}
+
+/// Requires the setup target to be a real, empty directory. The non-secret
+/// marker is permitted only when recovering a previously-created pair.
+pub fn ensure_empty_local_root(root: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(root)?;
+    if !metadata.is_dir() {
+        return Err(DesktopError::UnsafePath(format!(
+            "local root is not a directory: {}",
+            root.display()
+        )));
+    }
+    ensure_not_link(root)?;
+    let entries = fs::read_dir(root)?;
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name() != OsStr::new(PAIR_MARKER_FILE) {
+            return Err(DesktopError::LocalFolderNotEmpty(root.to_path_buf()));
+        }
+    }
+    Ok(())
+}
+
+/// The marker in this folder is that of another connection, here or on another
+/// computer or account that uses the same disk.
+pub fn folder_of_another_connection(folder: &Path) -> DesktopError {
+    DesktopError::UnsafePath(format!(
+        "pair marker belongs to another Drive location: {}",
+        folder.display()
+    ))
+}
+
+/// The folder itself is the right one.
+pub fn folder_without_marker(folder: &Path) -> DesktopError {
+    DesktopError::InvalidState(format!(
+        "the configured Drive folder marker is missing: {}",
+        folder.display()
+    ))
 }
 
 #[cfg(test)]

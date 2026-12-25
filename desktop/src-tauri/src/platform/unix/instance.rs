@@ -29,19 +29,27 @@ impl UnixDesktopInstanceLease {
     }
 
     /// For the start of the app. After an update the new app starts while the
-    /// old one is still closing, and is not a second copy because of that.
-    pub(crate) fn acquire_at_start() -> CoreResult<Option<Self>> {
+    /// old one is still closing, and is not a second copy because of that. A
+    /// running app that answers is no closing one, so nobody waits for it.
+    pub(crate) fn acquire_at_start(
+        running_app_answers: impl FnMut() -> bool,
+    ) -> CoreResult<Option<Self>> {
         Self::acquire_within(
             &lease_file_path(&private_state_directory()?),
             CLOSING_APP_WAIT,
+            running_app_answers,
         )
     }
 
-    fn acquire_within(path: &Path, wait: Duration) -> CoreResult<Option<Self>> {
+    fn acquire_within(
+        path: &Path,
+        wait: Duration,
+        mut running_app_answers: impl FnMut() -> bool,
+    ) -> CoreResult<Option<Self>> {
         let end = Instant::now() + wait;
         loop {
             let lease = Self::acquire_at(path)?;
-            if lease.is_some() || Instant::now() >= end {
+            if lease.is_some() || running_app_answers() || Instant::now() >= end {
                 return Ok(lease);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -114,19 +122,44 @@ mod tests {
             .unwrap()
             .unwrap();
         let short = Duration::from_millis(120);
-        assert!(UnixDesktopInstanceLease::acquire_within(&path, short)
-            .unwrap()
-            .is_none());
+        assert!(
+            UnixDesktopInstanceLease::acquire_within(&path, short, || false)
+                .unwrap()
+                .is_none()
+        );
         let closed = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
             drop(closing);
         });
         assert!(
-            UnixDesktopInstanceLease::acquire_within(&path, CLOSING_APP_WAIT)
+            UnixDesktopInstanceLease::acquire_within(&path, CLOSING_APP_WAIT, || false)
                 .unwrap()
                 .is_some()
         );
         closed.join().unwrap();
+    }
+
+    #[test]
+    fn a_second_start_ends_as_soon_as_the_running_app_answers() {
+        let directory = tempfile::tempdir().unwrap();
+        let private = directory.path().join("private");
+        shellx_drive_desktop_core::ensure_private_staging_directory(&private).unwrap();
+        let path = lease_file_path(&private);
+        let acquire = |answers: &mut dyn FnMut() -> bool| {
+            UnixDesktopInstanceLease::acquire_within(&path, CLOSING_APP_WAIT, answers).unwrap()
+        };
+        let running = acquire(&mut || panic!("the lease is free, nobody is asked")).unwrap();
+        let begin = Instant::now();
+        // While the running app is still starting, it is not on the bus yet.
+        let mut asked = 0;
+        assert!(acquire(&mut || {
+            asked += 1;
+            asked == 3
+        })
+        .is_none());
+        assert_eq!(asked, 3);
+        assert!(begin.elapsed() < CLOSING_APP_WAIT / 2);
+        drop(running);
     }
 
     #[test]

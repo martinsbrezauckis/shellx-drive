@@ -10,38 +10,41 @@ export const STATUS = Object.freeze([
 ]);
 
 const STATUS_COPY = Object.freeze({
-  needs_setup: { label: "Needs setup", action: "Set up Drive", detail: "Connect one Drive account to one local Drive folder." },
-  needs_reconnect: { label: "Needs reconnect", action: "Sign in again", detail: "Your pair and local files are retained. Sign in to resume it without choosing folders again." },
-  synced: { label: "Synced", action: "Open folder", detail: "Last sync completed successfully." },
-  syncing: { label: "Syncing", action: "Show activity", detail: "Drive is still working on your configured locations. Exact file progress is not estimated." },
-  paused: { label: "Paused", action: "Resume", detail: "Changes are retained until you resume." },
-  offline: { label: "Offline", action: "Retry now", detail: "Local changes are safe and will be retried." },
-  needs_review: { label: "Needs review", action: "Review", detail: "Drive needs your decision before any deletion, overwrite, or incompatible path." },
-  error: { label: "Error", action: "View error", detail: "The next safe step is shown below." },
+  needs_setup: { label: "Needs setup", action: "Set up Drive", detail: "Adding this server is not finished." },
+  needs_reconnect: { label: "Needs sign-in", action: "Sign in again", detail: "Sign in again to go on syncing. Your files stay where they are." },
+  synced: { label: "Synced", action: "Open folder", detail: "Your files are up to date." },
+  syncing: { label: "Syncing", action: "Show activity", detail: "Files are being compared and copied." },
+  paused: { label: "Paused", action: "Resume", detail: "Nothing is synced until you choose Resume sync." },
+  offline: { label: "Offline", action: "Try again", detail: "The server cannot be reached. ShellX Drive tries again by itself. You can go on working in your folder." },
+  needs_review: { label: "Needs review", action: "Review", detail: "ShellX Drive has a question about your files. The files it is about wait for your answer. Everything else keeps syncing." },
+  error: { label: "Error", action: "View error", detail: "Something needs your attention." },
 });
 
 export function statusCopy(status) {
   return STATUS_COPY[status] ?? STATUS_COPY.error;
 }
 
-export function trayTooltip(view) {
-  const copy = statusCopy(view.status);
-  if (view.status === "syncing") return "ShellX Drive — Syncing configured locations";
-  if (view.status === "needs_review") return `ShellX Drive — Needs review (${view.reviewCount})`;
-  return `ShellX Drive — ${copy.label}`;
-}
-
 // Between two passes the status stays "syncing" while work is left, and then
 // Sync now starts the next pass at once.
 export function mayRunSync(status, running = status === "syncing") {
-  return !running && !["needs_setup", "needs_reconnect", "paused", "needs_review"].includes(status);
+  return !running && !["needs_setup", "needs_reconnect", "paused"].includes(status);
 }
 
-// A pending deletion review may be safely replanned after reconnecting, but
-// ordinary Sync now stays blocked until that review has converged.
-export function mayRecheckReviews(view) {
-  const count = Number(view?.reviewCount ?? view?.review_count ?? 0);
-  return count > 0 && !["needs_setup", "needs_reconnect", "syncing", "paused"].includes(view?.status);
+/** Files that another program has open. That is ordinary work, so it is only said. */
+export function openFilesCopy(files) {
+  const names = files.map((name) => `“${name}”`);
+  if (!names.length) return "";
+  if (names.length === 1) return `${names[0]} is open in another program. It will sync when it is closed.`;
+  const more = names.length - 3;
+  const list = more > 0
+    ? `${names.slice(0, 3).join(", ")} and ${more} more ${more === 1 ? "item" : "items"}`
+    : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+  return `${list} are open in another program. They will sync when they are closed.`;
+}
+
+/** No later sync can find these bytes again, so only the person can end the question. */
+export function endsWhenPersonHasLooked(item) {
+  return String(item.id ?? "").includes("inbound-replacement");
 }
 
 const DELETION_ACTIONS = Object.freeze({
@@ -70,21 +73,20 @@ export function deletionReviewChoices(item) {
     : choices;
 }
 
-/** What to do in the folder for a review that has no button. */
-export function reviewGuidance(item) {
-  const path = String(item.relativePath ?? item.relative_path ?? "");
-  return item.kind === "content_conflict" && path.includes(" (Drive conflict ")
-    ? "This is the version from Drive; the file with the original name is yours. To keep both, rename yours, give this one the original name, and choose Recheck review. To keep only the Drive version, move yours out of the Drive folder instead of renaming it."
-    : "Use Open folder to inspect or safely rename the item, then choose Recheck review. Drive will not guess a destructive resolution.";
-}
-
 export function reviewActionLabel(action) {
   return DELETION_ACTIONS[normalizedReviewAction(action)] ?? "Unavailable action";
 }
 
 export function reviewConfirmationCopy(item, action) {
+  // The whole location, which has no path in it and is not counted.
+  if (String(item.kind ?? item.review_kind ?? "").toLowerCase() === "access_removed") {
+    return `${reviewActionLabel(action)}? This affects the folder of this location on this computer, with everything in it.`;
+  }
   const path = item.relativePath ?? item.relative_path ?? "this item";
   const descendants = Number(item.descendantCount ?? item.descendant_count ?? 0);
-  const impact = descendants === 0 ? "This affects one item." : `This affects this folder and ${descendants} descendant${descendants === 1 ? "" : "s"}.`;
-  return `Confirm ${reviewActionLabel(action)} for ${path}. ${impact}`;
+  const folder = Boolean(item.isDirectory ?? item.is_directory) || descendants > 0;
+  const impact = !folder ? "This affects this file."
+    : descendants === 0 ? "This affects this empty folder."
+    : `This affects this folder and ${descendants} ${descendants === 1 ? "item" : "items"} in it.`;
+  return `${reviewActionLabel(action)}: “${path}”? ${impact}`;
 }

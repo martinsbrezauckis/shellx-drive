@@ -7,8 +7,8 @@
 use std::{fs, path::Path};
 
 use shellx_drive_desktop_core::{
-    windows_paths_equal_ignore_case, DirectoryIdentity, DisconnectMarkerCleanup, PairMarker,
-    PairMarkerDisposition, Result as CoreResult,
+    name_in_the_way, remove_location, DirectoryIdentity, DisconnectMarkerCleanup, KnownFiles,
+    PairMarker, PairMarkerDisposition, ReadBudget, Result as CoreResult,
 };
 
 mod descriptor;
@@ -16,11 +16,7 @@ mod marker;
 mod mutation;
 mod publication;
 
-#[cfg(target_os = "linux")]
-pub(crate) use mutation::LinuxPreparedReplacement;
-
-#[cfg(target_os = "macos")]
-pub(crate) use mutation::MacOsPreparedReplacement;
+pub(crate) use mutation::PreparedReplacement;
 
 #[cfg(test)]
 pub(crate) struct TestFixtureDirectory {
@@ -60,6 +56,8 @@ pub(crate) struct UnixRootGuard {
     /// The number that the disk of the root has now.
     pub(super) disk: u64,
     pub(super) path: std::path::PathBuf,
+    /// Of a location that is synced. Every file that is read in it is noted there.
+    pub(super) known_files: KnownFiles,
 }
 
 /// A local replacement either completed with the previous bytes removed only
@@ -76,12 +74,19 @@ impl UnixRootGuard {
         descriptor::acquire(root, expected)
     }
 
-    pub(crate) fn identity(&self) -> &DirectoryIdentity {
-        &self.identity
+    pub(crate) fn with_known_files(self, known_files: KnownFiles) -> Self {
+        Self {
+            known_files,
+            ..self
+        }
     }
 
-    pub(crate) fn root_descriptor(&self) -> &fs::File {
-        &self.root
+    pub(crate) fn known_files(&self) -> &KnownFiles {
+        &self.known_files
+    }
+
+    pub(crate) fn identity(&self) -> &DirectoryIdentity {
+        &self.identity
     }
 
     pub(crate) fn ensure_identity(&self, operation: &str) -> CoreResult<()> {
@@ -104,13 +109,12 @@ impl UnixRootGuard {
     /// scanner-visible name or hard link to the paired root. The caller may
     /// await one final remote witness before exchanging the staged and local
     /// inodes.
-    #[cfg(target_os = "linux")]
     pub(crate) fn prepare_staged_file_replacement(
         &self,
         staged: &Path,
         relative_destination: &Path,
         expected_local: &shellx_drive_desktop_core::LocalEntry,
-    ) -> CoreResult<Option<LinuxPreparedReplacement>> {
+    ) -> CoreResult<Option<PreparedReplacement>> {
         mutation::prepare_staged_file_replacement(
             self,
             staged,
@@ -136,23 +140,6 @@ impl UnixRootGuard {
             relative_destination,
             is_directory,
             revalidate,
-        )
-    }
-
-    /// Prepare a private macOS recovery copy without exposing any scratch
-    /// entry to the scanner. Publication remains a separate, revalidated step.
-    #[cfg(target_os = "macos")]
-    pub(crate) fn prepare_staged_file_replacement(
-        &self,
-        staged: &Path,
-        relative_destination: &Path,
-        expected_local: &shellx_drive_desktop_core::LocalEntry,
-    ) -> CoreResult<Option<MacOsPreparedReplacement>> {
-        mutation::prepare_staged_file_replacement(
-            self,
-            staged,
-            relative_destination,
-            expected_local,
         )
     }
 
@@ -285,33 +272,31 @@ impl UnixRootGuard {
         descriptor::local_entry_is_absent(self, relative)
     }
 
-    /// Nothing is at the destination, or only the source itself: macOS finds it
-    /// under its new name as well when only upper and lower case change. The
-    /// native rename refuses any other item there.
-    #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn move_destination_is_free(&self, from: &Path, to: &Path) -> CoreResult<bool> {
-        Ok(windows_paths_equal_ignore_case(from, to) || self.local_entry_is_absent(to)?)
-    }
-
-    /// Conservatively reserve a Windows-compatible destination on a
-    /// case-sensitive filesystem. The exact source may be excluded for a
-    /// case-only rename; every other case alias stops publication.
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn compatible_destination_is_absent(
+    /// What has the name of the destination in its folder, see `name_in_the_way` of the
+    /// core. The source may be excluded for a rename that changes only the case.
+    pub(crate) fn name_in_the_way(
         &self,
         relative: &Path,
         excluded_source: Option<&Path>,
-    ) -> CoreResult<bool> {
-        self.ensure_identity("compatible destination observation")?;
-        let inspection = shellx_drive_desktop_core::inspect_local_tree(&self.path)?;
-        self.ensure_identity("compatible destination observation")?;
-        if !inspection.issues.is_empty() {
-            return Ok(false);
-        }
-        Ok(inspection.entries.iter().all(|entry| {
-            excluded_source == Some(entry.relative_path.as_path())
-                || !windows_paths_equal_ignore_case(&entry.relative_path, relative)
-        }))
+    ) -> CoreResult<Option<std::path::PathBuf>> {
+        self.ensure_identity("destination name observation")?;
+        let (folder, _) = descriptor::destination_parent(self, relative)?;
+        let names = shellx_drive_desktop_core::names_in_folder(&folder)?;
+        Ok(name_in_the_way(names, relative, excluded_source))
+    }
+
+    /// One item with everything in it, as the plan saw it. A folder that is not
+    /// reached without a link is not there.
+    pub(crate) fn local_subtree(
+        &self,
+        item: &Path,
+        reads: &mut ReadBudget,
+    ) -> CoreResult<shellx_drive_desktop_core::LocalTreeInspection> {
+        self.require_parent(item)?;
+        let mut inspection =
+            shellx_drive_desktop_core::inspect_local_subtree(&self.path, item, reads)?;
+        self.observe_directory_identities(&mut inspection, || Ok(()))?;
+        Ok(inspection)
     }
 
     /// Return a descriptor-observed directory identity. Empty relative paths
@@ -337,7 +322,9 @@ impl UnixRootGuard {
             .filter(|entry| entry.is_directory)
         {
             check()?;
-            entry.directory_identity = Some(self.local_directory_identity(&entry.relative_path)?);
+            let identity = self.local_directory_identity(&entry.relative_path);
+            let identity = identity.map_err(|error| error.while_reading(&entry.relative_path))?;
+            entry.directory_identity = Some(identity);
         }
         Ok(())
     }
@@ -356,20 +343,23 @@ impl UnixRootGuard {
         marker::require_exact(self, marker)
     }
 
-    /// Remove a removed connection's marker from the exact folder it was written
-    /// to. When that folder is gone, or another one now has its path, nothing of
-    /// the connection is left there and the path stays untouched.
-    pub(crate) fn clean_disconnected_folder(cleanup: &DisconnectMarkerCleanup) -> CoreResult<()> {
-        let expected = cleanup.marker.local_root_identity.as_ref();
-        if descriptor::is_exact_folder(&cleanup.local_root, expected)? {
-            let guard = Self::acquire(&cleanup.local_root, expected)?;
-            guard.remove_exact_pair_marker(&cleanup.marker)?;
-        }
-        Ok(())
+    /// Remove what the app made in a folder that is no longer used, and its marker
+    /// only from the exact folder it was written to. When that folder is gone, or
+    /// another one now has its path, the path stays untouched. Files, links and
+    /// folders of the person are not looked at.
+    pub(crate) fn clean_disconnected_folder(cleanup: &DisconnectMarkerCleanup) {
+        remove_location(cleanup, || {
+            let expected = cleanup.marker.local_root_identity.as_ref();
+            let folder = descriptor::open_exact_folder(&cleanup.local_root, expected)?;
+            if let Some(folder) = &folder {
+                marker::remove_exact(folder, &cleanup.marker)?;
+            }
+            Ok(folder.is_some())
+        });
     }
 
     /// Remove only an exact, verified marker. User content is never removed.
     pub(crate) fn remove_exact_pair_marker(&self, marker: &PairMarker) -> CoreResult<bool> {
-        marker::remove_exact(self, marker)
+        marker::remove_exact(&self.root, marker)
     }
 }

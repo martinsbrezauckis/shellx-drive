@@ -1,10 +1,10 @@
 //! Durable, non-secret local cleanup work that remains after Disconnect.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DesktopError, PairMarker, Result, SyncPair};
+use crate::{DesktopError, DesktopState, PairMarker, Result, SyncPair};
 
 mod shape;
 
@@ -43,6 +43,37 @@ pub struct DisconnectCredentialSlot {
 pub struct DisconnectMarkerCleanup {
     pub local_root: PathBuf,
     pub marker: PairMarker,
+    /// The folder that the person chose. The app made the empty ones from there down
+    /// to the location. A removal that 0.1.17 began does not say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<PathBuf>,
+}
+
+impl DisconnectMarkerCleanup {
+    /// Every location of a connection, for when it uses another folder now.
+    pub fn for_locations(state: &DesktopState) -> Vec<Self> {
+        let mut locations = state.pairs().map(Self::from).collect::<Vec<_>>();
+        if let Some(base) = &state.sync_root_base {
+            locations.iter_mut().for_each(|it| it.set_base(base));
+        }
+        locations
+    }
+
+    fn set_base(&mut self, base: &Path) {
+        if self.local_root.starts_with(base) {
+            self.base = Some(base.to_path_buf());
+        }
+    }
+}
+
+impl From<&SyncPair> for DisconnectMarkerCleanup {
+    fn from(pair: &SyncPair) -> Self {
+        Self {
+            local_root: pair.local_root.clone(),
+            marker: PairMarker::from(pair),
+            base: None,
+        }
+    }
 }
 
 /// A bounded, non-secret journal for cleanup that follows confirmed remote
@@ -79,10 +110,7 @@ impl DisconnectCleanupIntent {
         credential_slots: Vec<DisconnectCredentialSlot>,
     ) -> Result<Self> {
         pairs.sort_by_key(|pair| pair.local_root.to_string_lossy().to_ascii_lowercase());
-        let mut markers = pairs.into_iter().map(|pair| DisconnectMarkerCleanup {
-            local_root: pair.local_root.clone(),
-            marker: PairMarker::from(&pair),
-        });
+        let mut markers = pairs.iter().map(DisconnectMarkerCleanup::from);
         let intent = Self {
             remote_retirement_confirmed: false,
             marker: markers.next(),
@@ -114,6 +142,12 @@ impl DisconnectCleanupIntent {
         } else {
             Some(self.additional_markers.remove(0))
         };
+    }
+
+    pub(crate) fn set_base(&mut self, base: &Path) {
+        for marker in self.marker.iter_mut().chain(&mut self.additional_markers) {
+            marker.set_base(base);
+        }
     }
 
     pub fn markers(&self) -> impl Iterator<Item = &DisconnectMarkerCleanup> {

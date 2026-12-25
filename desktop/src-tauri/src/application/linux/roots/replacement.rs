@@ -2,7 +2,9 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use shellx_drive_desktop_core::{SyncRootKind, SyncRootRole};
+use shellx_drive_desktop_core::{
+    DisconnectMarkerCleanup, LifecycleOperation, StateStore, SyncRootKind, SyncRootRole,
+};
 
 use super::*;
 
@@ -21,13 +23,13 @@ pub(crate) async fn replace_folder_impl(
         .ensure_disconnect_cleanup_complete()
         .map_err(present_error)?;
     let base = PathBuf::from(local_root.trim());
-    let id = manager
-        .id_for_runtime(runtime)
-        .ok_or_else(|| "Drive connection is no longer registered.".to_string())?;
+    let id = manager.id_for_runtime(runtime).ok_or_else(|| {
+        "This server is not in the app any more. Open Servers and try again.".to_string()
+    })?;
     manager
         .validate_local_folder(&id, &base)
         .map_err(present_error)?;
-    ensure_empty_local_root(&base).map_err(present_error)?;
+    ensure_only_leftovers(&base).map_err(present_error)?;
     let before = runtime.coordinator.snapshot();
     if before.pair.is_none() {
         return Err("Choose Drive content before replacing its folder.".to_string());
@@ -63,7 +65,7 @@ async fn replace_stopped(
         crate::application::request_disconnect_after_sync(runtime),
     )
     .await
-    .map_err(|_| "Drive is still stopping its active sync. Retry the folder change.".to_string())?
+    .map_err(|_| "This server is still finishing its sync, so the folder was not changed. Try again in a moment.".to_string())?
     .map_err(present_error)?;
     let _publication = runtime.auth_publication.lock().await;
     let mut operation = stopped.try_begin().map_err(present_error)?.ok_or_else(|| {
@@ -141,9 +143,8 @@ async fn replace_stopped(
     manager
         .validate_local_folder(id, &base)
         .map_err(present_error)?;
-    ensure_empty_local_root(&base).map_err(present_error)?;
+    remove_leftovers(&base).map_err(present_error)?;
     let guard = UnixRootGuard::acquire(&base, None).map_err(present_error)?;
-    guard.ensure_empty_root().map_err(present_error)?;
     let selected = current.pair.as_ref().map(remote_subject);
     let history = pair_history(&current);
     let mut candidate = fresh_folder_state(&current, base);
@@ -156,20 +157,43 @@ async fn replace_stopped(
         false,
     )
     .map_err(present_error)?;
-    let restored = restore_pair_history(&mut candidate, &history, selected);
-    if let Err(error) = restored.and_then(|()| runtime.store.save(&candidate)) {
-        rollback_created_markers(&created);
+    if let Err(error) = restore_pair_history(&mut candidate, &history, selected) {
+        rollback_created_markers(&created, candidate.sync_root_base.as_deref());
         return Err(present_error(error));
     }
-    // The lifecycle reservation keeps the in-memory old binding intact until
-    // the complete candidate has reached the protected state store.
-    operation
-        .publish_persisted_state(candidate.clone())
-        .map_err(present_error)?;
-    operation.finish_state(candidate);
+    use_new_folder(
+        &runtime.store,
+        &mut operation,
+        &current,
+        candidate,
+        &created,
+    )
+    .map_err(present_error)?;
     invalidate_pending_confirmation(runtime);
     runtime.local_usage_cache.invalidate();
     Ok(runtime.view())
+}
+
+/// The lifecycle reservation keeps the in-memory old binding intact until the complete
+/// candidate has reached the protected state store. Only then the old folder loses what
+/// the app made in it. The files of the person stay there.
+pub(super) fn use_new_folder(
+    store: &StateStore,
+    operation: &mut LifecycleOperation,
+    old: &DesktopState,
+    candidate: DesktopState,
+    created: &[SyncPair],
+) -> CoreResult<()> {
+    if let Err(error) = store.save(&candidate) {
+        rollback_created_markers(created, candidate.sync_root_base.as_deref());
+        return Err(error);
+    }
+    operation.publish_persisted_state(candidate.clone())?;
+    operation.finish_state(candidate);
+    for location in DisconnectMarkerCleanup::for_locations(old) {
+        UnixRootGuard::clean_disconnected_folder(&location);
+    }
+    Ok(())
 }
 
 type RemoteSubject = (String, Option<String>);
@@ -193,7 +217,7 @@ fn pair_history(state: &DesktopState) -> PairHistory {
         .collect()
 }
 
-fn fresh_folder_state(state: &DesktopState, base: PathBuf) -> DesktopState {
+pub(super) fn fresh_folder_state(state: &DesktopState, base: PathBuf) -> DesktopState {
     let mut candidate = state.clone();
     candidate.pair = None;
     candidate.inactive_pairs.clear();

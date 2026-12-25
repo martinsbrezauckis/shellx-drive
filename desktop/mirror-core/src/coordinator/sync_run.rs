@@ -1,19 +1,27 @@
 //! Scoped-root state and terminal projections for one serialized sync run.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use chrono::{DateTime, Utc};
 
 use crate::{
+    apply_sync_root_policy,
     conflicts::stabilize_pending_content_conflicts,
     mirror::{
         folder_may_be_another, plan_from_shared, LocalTreeInspection, ReconcilePlan, RemoteEntry,
     },
-    sync_pair_id, ActivityEntry, BaselineEntry, DesktopError, DesktopState, Result, ReviewItem,
-    ReviewKind, SyncRoot, SyncRootAccessRemovalReason, SyncRootMetadata, SyncRootReconciliation,
+    sync_pair_id, ActivityEntry, BaselineEntry, DesktopError, DesktopState, KeptListing,
+    KnownFiles, Result, ReviewItem, ReviewKind, SyncRoot, SyncRootAccessRemovalReason,
+    SyncRootMetadata, SyncRootReconciliation,
 };
 
-use super::SyncRun;
+use super::{
+    items::{tells_where_bytes_are, Items},
+    SyncRun,
+};
 
 impl SyncRun {
     pub fn state(&self) -> &DesktopState {
@@ -51,7 +59,10 @@ impl SyncRun {
         Ok(self.state.pairs().map(sync_pair_id).collect())
     }
 
-    /// Resume after the last root that exhausted a cycle, including after restart.
+    /// Resume after the last root that exhausted a cycle, including after restart. One
+    /// that is over waits for the answer to its question. A new one comes first: somebody
+    /// has just added it, and the ones before it could have hours of work. After its first
+    /// step it takes its turn like the others, so that a large one does not hold them back.
     pub fn cycle_pair_ids(&self) -> Result<Vec<String>> {
         let mut ids = self.cycle_order.clone();
         if ids.is_empty() {
@@ -63,6 +74,11 @@ impl SyncRun {
         {
             ids.rotate_left(offset);
         }
+        for pair in self.state.pairs().filter(|pair| self.state.is_over(pair)) {
+            ids.retain(|id| *id != sync_pair_id(pair));
+        }
+        let new = self.state.new_pair_ids();
+        ids.sort_by_key(|id| !new.contains(id));
         Ok(ids)
     }
 
@@ -72,6 +88,7 @@ impl SyncRun {
             DesktopError::InvalidState("deferred sync pair is no longer configured".to_string())
         })?;
         self.state.sync_cycle_resume_pair_id = Some(ids[(offset + 1) % ids.len()].clone());
+        self.cut = Default::default();
         Ok(())
     }
 
@@ -84,6 +101,32 @@ impl SyncRun {
             .as_ref()
             .map(sync_pair_id)
             .ok_or(DesktopError::NeedsSetup)
+    }
+
+    /// What the app knows of the files of the active location. See `KnownFiles`.
+    pub fn known_files(&self) -> KnownFiles {
+        let Some(pair) = &self.state.pair else {
+            return KnownFiles::default();
+        };
+        let inner = self.coordinator.inner.lock();
+        let mut inner = inner.expect("mirror coordinator lock");
+        inner
+            .known_files
+            .of(sync_pair_id(pair), pair.local_root.clone())
+    }
+
+    /// What Drive listed last for the active location. See `KeptListing`.
+    pub(crate) fn kept_listing(&self) -> KeptListing {
+        let location = self.selected_pair_id().unwrap_or_default();
+        let mut inner = self.coordinator.inner.lock();
+        let inner = inner.as_mut().expect("mirror coordinator lock");
+        inner.kept_listings.entry(location).or_default().clone()
+    }
+
+    /// The plan changes nothing, and asks nothing that the person was not asked before.
+    pub(crate) fn is_known_already(&self, plan: &ReconcilePlan) -> bool {
+        let known = &self.state.reviews;
+        plan.actions.is_empty() && plan.reviews.iter().all(|review| known.contains(review))
     }
 
     /// Switch the detached run snapshot to one already configured root. This
@@ -147,19 +190,52 @@ impl SyncRun {
     /// Take over what both sides already share, and plan the rest. A pass that
     /// ends early then still knows these files, and does not take them for new
     /// ones when Drive has renamed or trashed them by the next pass.
+    ///
+    /// The actions of the plan are right however its questions end. What the
+    /// scan could not list and what the role of the person does not permit are
+    /// in it already.
     pub fn plan(
         &mut self,
         remote: &[RemoteEntry],
         local: &LocalTreeInspection,
         now: DateTime<Utc>,
     ) -> Result<ReconcilePlan> {
+        self.items = Items::default();
+        self.settle_exchanges(local);
         let reviews = self.complete_identities(local);
-        if !reviews.is_empty() {
-            return Ok(ReconcilePlan {
+        let mut put_off = Vec::new();
+        let mut plan = if reviews.is_empty() {
+            let mut plan = self.plan_items(remote, local, now)?;
+            put_off = self.keep_questions(&mut plan, remote, local);
+            plan.wait_for_answers();
+            plan
+        } else {
+            let mut plan = ReconcilePlan {
                 reviews,
                 ..ReconcilePlan::default()
-            });
+            };
+            plan.waiting.add_everything();
+            plan
+        };
+        // Every desktop stops before it plans a location without an authority.
+        if let Ok(metadata) = self.sync_root_for_active_pair() {
+            plan = apply_sync_root_policy(metadata, plan, now);
         }
+        plan.leave_out_what_waits(&self.state.baseline);
+        plan.reviews.append(&mut put_off);
+        self.items.waiting = plan.waiting.clone();
+        self.items.asks_next = !plan.asked_later.is_empty();
+        self.note_exchanges(&plan.actions, remote);
+        self.note_unread_items(local);
+        Ok(plan)
+    }
+
+    fn plan_items(
+        &mut self,
+        remote: &[RemoteEntry],
+        local: &LocalTreeInspection,
+        now: DateTime<Utc>,
+    ) -> Result<ReconcilePlan> {
         let pair = self.state.pair.as_ref().ok_or(DesktopError::NeedsSetup)?;
         let (mut plan, baseline) = plan_from_shared(
             &self.state.baseline,
@@ -168,8 +244,15 @@ impl SyncRun {
             local,
             now,
         )?;
+        // Also after a pass that ended when a folder had just moved.
+        self.questions_follow(&baseline);
         self.state.baseline = baseline;
-        stabilize_pending_content_conflicts(&mut plan, &self.state.reviews);
+        let listed = local.entries.iter().map(|entry| &entry.relative_path);
+        let unread = local.issues.iter().map(|issue| &issue.path);
+        let here = listed.chain(unread).collect::<BTreeSet<_>>();
+        stabilize_pending_content_conflicts(&mut plan, &self.state.reviews, |path| {
+            here.contains(&path.to_path_buf())
+        });
         Ok(plan)
     }
 
@@ -227,19 +310,24 @@ impl SyncRun {
         baseline: BTreeMap<String, BaselineEntry>,
         now: DateTime<Utc>,
     ) {
-        self.forget_unfinished();
         self.state.baseline = baseline;
         self.state.reviews.clear();
+        self.complete(now);
+    }
+
+    /// Nothing is left that needs nobody. Questions may be open.
+    pub(super) fn complete(&mut self, now: DateTime<Utc>) {
+        self.forget_unfinished();
         self.state.work_left = false;
         self.state.last_successful_sync = Some(now);
         self.state.last_error = None;
     }
 
     /// Retain root-scoped reviews while continuing the same serialized cycle
-    /// with other accessible roots.
+    /// with other accessible roots. All of this root waits for them.
     pub fn record_reviews(&mut self, reviews: Vec<ReviewItem>) {
         self.forget_unfinished();
-        self.state.work_left = true;
+        self.state.work_left = reviews.is_empty();
         self.state.reviews = reviews;
         self.state.last_error = None;
     }
@@ -252,11 +340,13 @@ impl SyncRun {
         // Recheck writes no conflict copy, so a conflict it is first to see
         // stays out until the next sync writes the Drive copy it names.
         plan.reviews.retain(|review| {
-            review.kind != ReviewKind::ContentConflict || self.state.reviews.contains(review)
+            review.kind != ReviewKind::ContentConflict
+                || self.state.reviews.contains(review) && !tells_where_bytes_are(review)
         });
         let transfers_pending = plan.requires_transfer();
         let settled = plan.reviews.is_empty();
         self.record_reviews(plan.reviews);
+        self.state.work_left = transfers_pending;
         if !settled || transfers_pending {
             self.append_active_activity(ActivityEntry {
                 at: now,
@@ -283,8 +373,23 @@ impl SyncRun {
     /// reviews and failures remain on their owning profile; the aggregate
     /// projection derives its own status from all configured profiles.
     pub fn finalize_all_roots_state(&mut self, selected_pair_id: &str) -> Result<DesktopState> {
+        self.pass_the_turn_on()?;
         self.activate_configured_pair(selected_pair_id)?;
+        let mut inner = self.coordinator.inner.lock();
+        let inner = inner.as_mut().expect("mirror coordinator lock");
+        inner.goes_on = self.cut.goes_on;
         Ok(self.state.clone())
+    }
+
+    /// The last pass over this location left nothing to do.
+    pub(crate) fn is_complete(&self) -> bool {
+        let state = &self.state;
+        state.last_successful_sync.is_some() && !state.work_left && state.last_error.is_none()
+    }
+
+    /// Whether this pass has done anything, or ended what was not complete before.
+    pub(crate) fn did_more_than(&self, was_complete: bool) -> bool {
+        self.items.done || !was_complete
     }
 
     pub fn append_active_activity(&mut self, entry: ActivityEntry) {
@@ -341,6 +446,33 @@ impl SyncRun {
         Ok(())
     }
 
+    /// Save at any time. The time between two saves does not count from here.
+    pub(super) fn save_state(&mut self) -> bool {
+        let Some((store, _)) = &self.progress else {
+            #[cfg(test)]
+            {
+                self.saved_at_once = Some(self.state.clone());
+            }
+            return true;
+        };
+        let mut inner = self
+            .coordinator
+            .inner
+            .lock()
+            .expect("mirror coordinator lock");
+        let mut state = self.state.clone();
+        let displayed = inner.state.pair.as_ref().map(sync_pair_id);
+        let mut saved = false;
+        if displayed.is_some_and(|id| state.activate_pair(&id).is_ok()) {
+            keep_fields_of_others(&mut state, &inner.state);
+            saved = store.save(&state).is_ok();
+            if saved {
+                inner.state = state;
+            }
+        }
+        saved
+    }
+
     pub fn finish_success(
         &mut self,
         baseline: BTreeMap<String, BaselineEntry>,
@@ -369,7 +501,7 @@ impl SyncRun {
 
 /// The agent journal and the session locator belong to other operations, which
 /// go on during a sync, so what a sync publishes keeps their current values.
-pub(super) fn keep_fields_of_others(state: &mut DesktopState, published: &DesktopState) {
+fn keep_fields_of_others(state: &mut DesktopState, published: &DesktopState) {
     state.desktop_agent_control = published.desktop_agent_control.clone();
     state.active_remote_session = published.active_remote_session.clone();
 }

@@ -12,15 +12,17 @@ use std::{
 
 use chrono::Utc;
 use shellx_drive_desktop_core::{
-    converge_sync_roots, ensure_empty_local_root, plan_local_root_locations,
-    plan_selected_root_location, sync_pair_id, DesktopError, DesktopState, DriveHttpClient,
-    PairMarker, PairMarkerDisposition, Result as CoreResult, SyncPair, SyncRoot,
+    converge_sync_roots, ensure_only_leftovers, plan_local_root_locations,
+    plan_selected_root_location, remove_empty_folders, remove_leftovers, sync_pair_id,
+    DesktopError, DesktopState, DriveHttpClient, PairMarker, PairMarkerDisposition,
+    Result as CoreResult, SyncPair, SyncRoot,
 };
 use tauri::{AppHandle, Manager, State};
 
 use crate::{
     application::{
-        connections::ConnectionManager, invalidate_pending_confirmation,
+        begin_stopped, commands::present_error, connections::ConnectionManager,
+        invalidate_pending_confirmation, stop_sync,
         sync_terminal::session::admit_user_session_response_during_publication, DesktopView,
         Runtime,
     },
@@ -59,7 +61,7 @@ pub(crate) async fn refresh_authorized_roots(runtime: &Runtime) -> CoreResult<()
             client.normalized_url(),
         )?;
         if let Err(error) = runtime.store.save(&candidate) {
-            rollback_created_markers(&created);
+            rollback_created_markers(&created, candidate.sync_root_base.as_deref());
             return Err(error);
         }
         operation.finish_state(candidate);
@@ -114,20 +116,18 @@ pub(crate) async fn start_pair_impl(
         .auth_offboarding
         .admit_login()
         .map_err(present_error)?;
+    let mut stopped = stop_sync(runtime).await.map_err(present_error)?;
     let _publication = runtime.auth_publication.lock().await;
-    let mut operation = runtime
-        .coordinator
-        .begin_lifecycle_operation()
-        .map_err(present_error)?;
+    let mut operation = begin_stopped(&mut stopped).map_err(present_error)?;
     let current = runtime.coordinator.snapshot();
 
     // This is emitted only by the native folder dialog. Requiring an existing
     // empty, link-free folder prevents a guessed or existing sync tree from
-    // being repurposed as a new base.
+    // being repurposed as a new base. What a removed server left is no such tree.
     let base = PathBuf::from(local_root.trim());
-    let id = manager
-        .id_for_runtime(runtime)
-        .ok_or_else(|| "Drive connection is no longer registered.".to_string())?;
+    let id = manager.id_for_runtime(runtime).ok_or_else(|| {
+        "This server is not in the app any more. Open Servers and try again.".to_string()
+    })?;
     validate_pair_base(manager, &id, &current, &base).map_err(present_error)?;
     if current
         .sync_root_base
@@ -135,12 +135,12 @@ pub(crate) async fn start_pair_impl(
         .is_some_and(|configured| configured != &base)
     {
         return Err(
-            "All Drive locations use the existing local Drive folder; disconnect before choosing another."
+            "This server already has a local Drive folder, and its locations stay together there. To use another folder, choose Edit server."
                 .to_string(),
         );
     }
     if current.sync_root_base.is_none() {
-        ensure_empty_local_root(&base).map_err(present_error)?;
+        ensure_only_leftovers(&base).map_err(present_error)?;
     }
     let base_guard = UnixRootGuard::acquire(&base, None).map_err(present_error)?;
     let session = runtime.current_session().map_err(present_error)?;
@@ -171,7 +171,9 @@ pub(crate) async fn start_pair_impl(
     let roots = vec![selected.clone()];
 
     if !runtime.auth_offboarding.may_publish(pairing_generation) {
-        return Err("Pairing was canceled by a newer sign-in or Disconnect.".to_string());
+        return Err(
+            "This stopped, because you signed in again or are removing this server.".to_string(),
+        );
     }
     runtime
         .require_captured_setup_session_during_publication(&session, &token)
@@ -185,7 +187,7 @@ pub(crate) async fn start_pair_impl(
     let base_guard =
         UnixRootGuard::acquire(&base, Some(base_guard.identity())).map_err(present_error)?;
     if current.sync_root_base.is_none() {
-        base_guard.ensure_empty_root().map_err(present_error)?;
+        remove_leftovers(&base).map_err(present_error)?;
     }
 
     let mut candidate = current;
@@ -217,7 +219,7 @@ pub(crate) async fn start_pair_impl(
         .activate_pair(&selected_pair_id)
         .map_err(present_error)?;
     if let Err(error) = runtime.store.save(&candidate) {
-        rollback_created_markers(&created);
+        rollback_created_markers(&created, candidate.sync_root_base.as_deref());
         return Err(present_error(error));
     }
     operation
@@ -232,7 +234,12 @@ pub(crate) async fn start_pair_impl(
         return Ok(runtime.view());
     }
     sync::start_polling(app, runtime);
-    sync::sync_or_recheck(app, runtime, false).await
+    // The page waits for this answer, and the sync can take hours.
+    let (app, added) = (app.clone(), Arc::clone(runtime));
+    tauri::async_runtime::spawn(async move {
+        let _ = sync::sync_or_recheck(&app, &added, false).await;
+    });
+    Ok(runtime.view())
 }
 
 #[tauri::command]
@@ -259,22 +266,22 @@ pub(crate) async fn select_pair_impl(
     runtime
         .ensure_disconnect_cleanup_complete()
         .map_err(present_error)?;
+    let mut stopped = stop_sync(runtime).await.map_err(present_error)?;
     let _publication = runtime.auth_publication.lock().await;
-    let mut operation = runtime
-        .coordinator
-        .begin_lifecycle_operation()
-        .map_err(present_error)?;
+    let mut operation = begin_stopped(&mut stopped).map_err(present_error)?;
     let mut candidate = runtime.coordinator.snapshot();
     let selected = candidate
         .pairs()
         .find(|pair| sync_pair_id(pair) == pair_id.trim())
         .cloned()
-        .ok_or_else(|| "That Drive location is no longer configured.".to_string())?;
+        .ok_or_else(|| {
+            "This location is not in the app any more. Open Servers and try again.".to_string()
+        })?;
     let manager = app.state::<ConnectionManager>();
     manager.ensure_mutation_allowed().map_err(present_error)?;
-    let id = manager
-        .id_for_runtime(runtime)
-        .ok_or_else(|| "Drive connection is no longer registered.".to_string())?;
+    let id = manager.id_for_runtime(runtime).ok_or_else(|| {
+        "This server is not in the app any more. Open Servers and try again.".to_string()
+    })?;
     let _admission = manager.admission.lock().await;
     manager
         .validate_existing_connection_folder(&id, &selected.local_root)
@@ -331,11 +338,14 @@ fn materialize_discovered_roots(
         }
         (Some(current), _) => current.clone(),
         (None, Some(requested)) if state.pair_count() == 0 => {
-            ensure_empty_local_root(&requested)?;
+            remove_leftovers(&requested)?;
             state.sync_root_base = Some(requested.clone());
             requested
         }
-        (None, _) => return Ok(Vec::new()),
+        (None, _) => {
+            state.reconcile_sync_roots(&roots, Utc::now())?;
+            return Ok(Vec::new());
+        }
     };
     let guard = UnixRootGuard::acquire(&base, None)?;
     materialize_discovered_roots_with_guard(
@@ -371,7 +381,7 @@ fn materialize_discovered_roots_with_guard(
     let locations = if selected_only {
         vec![plan_selected_root_location(&working, &roots[0], &base)?]
     } else {
-        plan_local_root_locations(&roots)?
+        plan_local_root_locations(&working, &roots, &base)?
     };
     let mut created = Vec::new();
     for location in locations {
@@ -386,18 +396,19 @@ fn materialize_discovered_roots_with_guard(
             continue;
         }
         let local_root = base.join(&location.relative_path);
+        let take_back = |error| {
+            remove_empty_folders(&local_root, &base);
+            rollback_created_markers(&created, Some(&base));
+            Err(error)
+        };
         let root_guard = match base_guard.ensure_child_root(&location.relative_path) {
             Ok(guard) => guard,
-            Err(error) => {
-                rollback_created_markers(&created);
-                return Err(error);
-            }
+            Err(error) => return take_back(error),
         };
         // As on macOS and Windows: what is in a folder that is already there was
         // not put there for this location.
         if let Err(error) = root_guard.ensure_empty_root() {
-            rollback_created_markers(&created);
-            return Err(error);
+            return take_back(error);
         }
         let pair = SyncPair {
             server_url: normalized_server_url.to_string(),
@@ -406,7 +417,7 @@ fn materialize_discovered_roots_with_guard(
             workspace_name: root.label.clone(),
             remote_root_id: root.root_file_id.clone(),
             remote_root_name: root.root_file_id.as_ref().map(|_| root.label.clone()),
-            local_root,
+            local_root: local_root.clone(),
             local_root_identity: Some(root_guard.identity().clone()),
         };
         let mut next = working.clone();
@@ -414,8 +425,7 @@ fn materialize_discovered_roots_with_guard(
             .configure_pair(pair.clone())
             .and_then(|()| next.record_sync_root(&pair, root.clone()))
         {
-            rollback_created_markers(&created);
-            return Err(error);
+            return take_back(error);
         }
         match base_guard.write_or_recognize_child_pair_marker(
             &location.relative_path,
@@ -424,10 +434,7 @@ fn materialize_discovered_roots_with_guard(
         ) {
             Ok(PairMarkerDisposition::Created) => created.push(pair.clone()),
             Ok(PairMarkerDisposition::ExistingIdentical) => {}
-            Err(error) => {
-                rollback_created_markers(&created);
-                return Err(error);
-            }
+            Err(error) => return take_back(error),
         }
         working = next;
     }
@@ -438,20 +445,24 @@ fn materialize_discovered_roots_with_guard(
     Ok(created)
 }
 
-fn rollback_created_markers(created: &[SyncPair]) {
+/// These locations could not be saved, so everything that was made for them goes again.
+/// Otherwise the folder that the person chose would not be empty at the next try.
+fn rollback_created_markers(created: &[SyncPair], base: Option<&Path>) {
     for pair in created.iter().rev() {
         if let Ok(guard) =
             UnixRootGuard::acquire(&pair.local_root, pair.local_root_identity.as_ref())
         {
             let _ = guard.remove_exact_pair_marker(&PairMarker::from(pair));
         }
+        if let Some(base) = base {
+            remove_empty_folders(&pair.local_root, base);
+        }
     }
 }
 
-fn present_error(error: DesktopError) -> String {
-    error.to_string()
-}
-
+#[cfg(test)]
+#[path = "roots/removal_tests.rs"]
+mod removal_tests;
 #[cfg(test)]
 #[path = "roots/tests.rs"]
 mod tests;

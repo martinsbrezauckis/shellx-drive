@@ -19,6 +19,7 @@ pub(in crate::application) use canonical::complete_staged_candidate_promotion;
 use canonical::{canonical_candidate_state, publish_canonical_candidate, CanonicalCandidateState};
 use cleanup::{admit_candidate_publication, preserve_unpublished_candidate};
 
+#[allow(clippy::too_many_arguments)]
 pub(in crate::application) async fn publish_authenticated_session(
     runtime: &Runtime,
     stopped: &mut DisconnectRequest,

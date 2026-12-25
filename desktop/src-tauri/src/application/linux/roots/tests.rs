@@ -28,7 +28,7 @@ fn marker_rollback_never_deletes_the_selected_base() {
     guard
         .write_or_recognize_pair_marker(&PairMarker::from(&pair))
         .expect("marker");
-    rollback_created_markers(&[pair]);
+    rollback_created_markers(&[pair], None);
     assert!(base.is_dir());
     assert!(root.is_dir());
     assert!(!root.join(".shellx-drive-pair.json").exists());
@@ -108,7 +108,7 @@ fn a_new_location_never_takes_over_the_files_in_a_folder() {
         role: shellx_drive_desktop_core::SyncRootRole::Owner,
         access_generation: 1,
         expires_at: None,
-        label: "Files".to_string(),
+        label: "My files".to_string(),
     };
     let mut state = DesktopState {
         sync_root_base: Some(base.clone()),

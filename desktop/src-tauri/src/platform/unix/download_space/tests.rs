@@ -1,6 +1,4 @@
 use super::*;
-use shellx_drive_desktop_core::{download_staging_root, initialize_owned_staging_root};
-use std::fs;
 
 #[test]
 fn admission_counts_recovery_and_reserve() {
@@ -31,43 +29,23 @@ fn write_rejects_an_oversized_requirement_before_touching_payload() {
     );
 }
 
+/// A download is read back through the file that wrote it.
 #[test]
-fn terminal_remote_and_local_drift_do_not_retain_verified_downloads() {
+fn a_new_private_file_can_be_read_back_and_belongs_to_nobody_else() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().unwrap();
-    let pair = directory.path().join("paired");
-    fs::create_dir(&pair).unwrap();
-    let staging = download_staging_root(&pair).unwrap();
-    let owned = initialize_owned_staging_root(&pair, &staging, "download").unwrap();
-    // Repeated remote drift, local precondition drift, and a terminal manifest
-    // error have the same disposition: no local body was displaced.
-    for revision in 1..=3 {
-        let batch = owned.create_batch(revision).unwrap();
-        fs::write(batch.join("payload"), b"verified remote").unwrap();
-        finish_failed_download(&owned, &batch, false).unwrap();
-        assert!(!batch.exists());
-    }
-
-    let partial = owned.create_batch(4).unwrap();
-    fs::write(partial.join("payload"), b"partial").unwrap();
-    finish_failed_download(&owned, &partial, false).unwrap();
-    assert!(!partial.exists());
-}
-
-#[test]
-fn prepared_replacement_keeps_prior_local_body_for_recovery() {
-    let directory = tempfile::tempdir().unwrap();
-    let pair = directory.path().join("paired");
-    fs::create_dir(&pair).unwrap();
-    let staging = download_staging_root(&pair).unwrap();
-    let owned = initialize_owned_staging_root(&pair, &staging, "download").unwrap();
-
-    let verified = owned.create_batch(2).unwrap();
-    fs::write(verified.join("payload"), b"verified remote").unwrap();
-    fs::write(verified.join("local-recovery"), b"previous local").unwrap();
-    finish_failed_download(&owned, &verified, true).unwrap();
-    assert_eq!(
-        fs::read(verified.join("local-recovery")).unwrap(),
-        b"previous local"
+    let path = directory.path().join("payload");
+    let mut file = create_private_staged_file(&path).unwrap();
+    file.write_all(b"from Drive").unwrap();
+    file.sync_all().unwrap();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    let mut text = String::new();
+    file.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "from Drive");
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(
+        create_private_staged_file(&path).is_err(),
+        "never over another one"
     );
-    assert!(owned.remove_batch(&verified).is_err());
 }

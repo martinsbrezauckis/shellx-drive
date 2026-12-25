@@ -9,7 +9,6 @@ mod add_root;
 mod auth;
 mod candidate;
 pub(crate) mod disconnect;
-mod reconcile;
 pub(crate) mod roots;
 mod shell;
 pub(crate) mod sync;

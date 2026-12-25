@@ -82,3 +82,66 @@ fn replacement_preserves_each_roots_history_pause_and_active_selection() {
         PathBuf::from("/new/one")
     );
 }
+
+#[test]
+fn after_a_change_of_folder_the_old_one_has_only_the_files_of_the_person() {
+    use shellx_drive_desktop_core::{
+        download_staging_root, initialize_owned_staging_root, MirrorCoordinator,
+    };
+    let root = SyncRoot {
+        id: "workspace:one".to_string(),
+        kind: SyncRootKind::Workspace,
+        workspace_id: "one".to_string(),
+        root_file_id: None,
+        grant_id: None,
+        owner_label: "Owner".to_string(),
+        role: SyncRootRole::Owner,
+        access_generation: 1,
+        expires_at: None,
+        label: "My files".to_string(),
+    };
+    let server = "https://drive.example.test";
+    let session = SessionIdentity::new(server, "person@example.test");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let prepare = |state: &DesktopState, name: &str| {
+        let base = path.join(name);
+        std::fs::create_dir(&base).unwrap();
+        let mut candidate = fresh_folder_state(state, base.clone());
+        let guard = UnixRootGuard::acquire(&base, None).unwrap();
+        let roots = std::slice::from_ref(&root);
+        let created =
+            materialize_roots_with_guard(&mut candidate, roots, &session, server, &base, &guard)
+                .unwrap();
+        let location = base.join("My files");
+        let area = download_staging_root(&location).unwrap();
+        initialize_owned_staging_root(&location, &area, "download").unwrap();
+        (candidate, created)
+    };
+    let names = |folder: PathBuf| {
+        let entries = std::fs::read_dir(folder).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        names.collect::<Vec<_>>()
+    };
+    let (old, _) = prepare(&DesktopState::default(), "Drive");
+    std::fs::write(path.join("Drive/My files/mine.txt"), b"mine").unwrap();
+    let coordinator = MirrorCoordinator::new(old.clone());
+    let mut operation = coordinator.begin_lifecycle_operation().unwrap();
+
+    // The new folder could not be saved: the old one is used as before.
+    std::fs::write(path.join("a file"), b"").unwrap();
+    let blocked = StateStore::new(path.join("a file/state.json"));
+    let (candidate, created) = prepare(&old, "Refused");
+    use_new_folder(&blocked, &mut operation, &old, candidate, &created).unwrap_err();
+    assert_eq!(names(path.join("Drive")).len(), 2);
+    assert_eq!(names(path.join("Drive/My files")).len(), 2);
+
+    let store = StateStore::new(path.join("state.json"));
+    let (candidate, created) = prepare(&old, "New");
+    use_new_folder(&store, &mut operation, &old, candidate, &created).unwrap();
+    assert_eq!(names(path.join("Drive")), ["My files"]);
+    assert_eq!(names(path.join("Drive/My files")), ["mine.txt"]);
+    assert_eq!(names(path.join("New")).len(), 2);
+    let saved = store.load().unwrap();
+    assert_eq!(saved.sync_root_base, Some(path.join("New")));
+}

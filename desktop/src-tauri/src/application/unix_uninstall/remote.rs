@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use shellx_drive_desktop_core::{
     CredentialStore, DesktopError, DesktopState, DriveHttpClient, Result as CoreResult, StateStore,
+    SyncPair,
 };
 
 #[cfg(test)]
@@ -42,13 +43,27 @@ pub(crate) async fn retire_remote_credentials(
     state: &mut DesktopState,
     leave_session: bool,
 ) -> CoreResult<()> {
+    let (canonical, pending) = (&CanonicalStore, &PendingStore);
+    retire_remote_credentials_from(store, state, canonical, pending, leave_session).await
+}
+
+pub(crate) async fn retire_remote_credentials_from(
+    store: &StateStore,
+    state: &mut DesktopState,
+    canonical: &dyn CredentialStore,
+    pending: &dyn CredentialStore,
+    leave_session: bool,
+) -> CoreResult<()> {
     if state
         .pending_disconnect_cleanup()
         .is_some_and(|cleanup| cleanup.remote_retirement_confirmed())
     {
         return Ok(());
     }
-    let stored = load_stored_credentials(state)?;
+    let stored = load_stored_credentials_from(state, canonical, pending)?;
+    if let (Some(pair), Some(owner)) = (&state.pair, owner_of(state, &stored)) {
+        cancel_uploads(store, pair, &owner.token).await;
+    }
     revoke_desktop_agent_device(store, state, &stored, leave_session).await?;
     retire_stored_sessions(
         store,
@@ -73,6 +88,28 @@ pub(crate) async fn retire_remote_credentials(
     .await
 }
 
+/// Nobody will go on with them, and Drive would hold their space for a day.
+async fn cancel_uploads(store: &StateStore, pair: &SyncPair, token: &str) {
+    if let Ok(client) = DriveHttpClient::new(&pair.server_url) {
+        client.cancel_open_uploads(token, store, pair).await;
+    }
+}
+
+/// The sign-in of the account whose locations these are.
+fn owner_of<'a>(
+    state: &DesktopState,
+    stored: &'a [StoredCredential],
+) -> Option<&'a StoredCredential> {
+    let pair = state.pair.as_ref()?;
+    stored.iter().find(|credential| {
+        credential.identity.server_url == pair.server_url.trim_end_matches('/')
+            && credential
+                .identity
+                .email
+                .eq_ignore_ascii_case(pair.account_email.trim())
+    })
+}
+
 async fn revoke_desktop_agent_device(
     store: &StateStore,
     state: &mut DesktopState,
@@ -82,27 +119,9 @@ async fn revoke_desktop_agent_device(
     if !state.desktop_agent_control.enabled {
         return Ok(());
     }
-    let owner = state.pair.as_ref().and_then(|pair| {
-        stored.iter().find(|credential| {
-            credential.identity.server_url == pair.server_url.trim_end_matches('/')
-                && credential
-                    .identity
-                    .email
-                    .eq_ignore_ascii_case(pair.account_email.trim())
-        })
-    });
-    turn_off_for_pending_disconnect(
-        state,
-        owner.map(|owner| owner.token.as_str()),
-        &DeviceStore,
-        leave_session,
-    )
-    .await?;
+    let owner = owner_of(state, stored).map(|owner| owner.token.as_str());
+    turn_off_for_pending_disconnect(state, owner, &DeviceStore, leave_session).await?;
     store.save(state)
-}
-
-fn load_stored_credentials(state: &DesktopState) -> CoreResult<Vec<StoredCredential>> {
-    load_stored_credentials_from(state, &CanonicalStore, &PendingStore)
 }
 
 fn load_stored_credentials_from(

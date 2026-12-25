@@ -4,6 +4,7 @@ use shellx_drive_desktop_core::ensure_folder_for_new_location;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 
 use super::{
+    handle_relative_file::create_new_folder_at,
     transfer_execution::{
         local_target, open_checked_directory, pin_checked_rename_directory_chain,
     },
@@ -39,15 +40,15 @@ pub(super) fn ensure_local_directory_pinned(
             ));
         };
         let child = current.join(name);
-        match fs::create_dir(&child) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(DesktopError::Io(error)),
-        }
-        let folder = open_checked_directory(&child, READ_CONTROL)?;
         let above = pins.last().ok_or_else(|| {
             DesktopError::UnsafePath("Drive folder has no pinned parent".to_string())
         })?;
+        match create_new_folder_at(above, name) {
+            Ok(_) => {}
+            Err(DesktopError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let folder = open_checked_directory(&child, READ_CONTROL)?;
         // Both handles keep their folders where they are until the marker is
         // written, so what is checked here is what the location gets.
         ensure_folder_for_new_location(&folder, above, name)?;

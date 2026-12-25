@@ -304,6 +304,14 @@ Other session routes: `GET /uploads/resumable/{upload_id}` (inspect),
 `POST /uploads/resumable/{upload_id}/cancel`,
 `GET /workspaces/{workspace_id}/uploads` (list the caller's sessions; administrators can list all sessions).
 
+After an interruption ask for the session and go on at its `received_bytes`; every
+confirmed chunk is on the server's disk. When the answer to the final chunk is lost,
+the server may still be at work: it answers `409` to another request for that
+session until it is done, and the session looks unfinished meanwhile. Do not open a
+second session for the same file before that is settled, or it exists twice. Once
+`completed` is `true`, a final chunk without content at `offset` = `total_size`
+returns the file again.
+
 An account can have 8 open sessions; a further one gets `429`. When there is no
 room, a session that received nothing for 15 minutes is cancelled to make some.
 An open session is cancelled after 24 hours without a chunk in any case.

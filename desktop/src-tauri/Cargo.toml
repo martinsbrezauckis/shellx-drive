@@ -14,7 +14,7 @@ required-features = ["desktop-shell"]
 
 [features]
 default = []
-desktop-shell = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-notification", "dep:tauri-plugin-updater", "dep:tauri-build"]
+desktop-shell = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-notification", "dep:tauri-plugin-updater", "dep:tauri-build", "dep:gtk", "dep:gdkx11", "dep:objc2-foundation"]
 
 [dependencies]
 chrono.workspace = true
@@ -36,6 +36,14 @@ uuid.workspace = true
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+# The versions of Tauri itself. They are in every build of the app anyway.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", optional = true }
+gdkx11 = { version = "0.18", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3", optional = true }
 
 [build-dependencies]
 tauri-build = { version = "2.6.3", optional = true, features = [] }

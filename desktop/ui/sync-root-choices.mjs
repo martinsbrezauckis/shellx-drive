@@ -8,10 +8,10 @@ export function rootLocationLabel(workspaceName, rootLabel, ownerLabel, role) {
     const workspace = String(workspaceName ?? "").trim()
       || String(rootLabel ?? "").trim()
       || "My files";
-    return `${workspace} / Workspace root`;
+    return workspace;
   }
   const owner = ownerLabel || "Unknown owner";
-  return `Shared with me / ${owner} / ${rootLabel || "Shared root"} — ${roleCopy}`;
+  return `Shared with me / ${owner} / ${rootLabel || "Shared folder"} — ${roleCopy}`;
 }
 
 export function driveLocationChoices(workspaces) {
@@ -32,7 +32,7 @@ export function driveLocationChoices(workspaces) {
         label: syncRootId
           ? rootLocationLabel(workspace.name, rootLabel, ownerLabel, role)
           : remoteRootId === null
-            ? `${workspace.name} — Entire workspace`
+            ? workspace.name
             : rootLabel,
       };
     });

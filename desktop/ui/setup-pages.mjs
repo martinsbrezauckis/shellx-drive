@@ -4,7 +4,7 @@ export function completeWorkspacePage(setup, page, requestedCursor = null) {
   const workspaces = Array.isArray(page?.workspaces) ? page.workspaces : [];
   const nextRootCursor = page?.nextCursor ?? page?.next_cursor ?? null;
   if (nextRootCursor !== null && (typeof nextRootCursor !== "string" || !nextRootCursor || nextRootCursor.length > 2048)) {
-    throw new Error("Drive returned an invalid root page cursor");
+    throw new Error("Drive gave an unclear answer. Try again.");
   }
   return {
     ...setup,
